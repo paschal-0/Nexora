@@ -1,0 +1,9 @@
+# Files that run or are read on Linux hosts must keep LF line endings even
+# in a Windows checkout: a CR breaks bash, systemd and the configs.
+*.sh       text eol=lf
+*.service  text eol=lf
+*.alloy    text eol=lf
+*.yml      text eol=lf
+*.yaml     text eol=lf
+*.tf       text eol=lf
+*.tfvars.example text eol=lf
