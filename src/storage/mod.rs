@@ -1,0 +1,517 @@
+//! Storage abstraction for chain data.
+//!
+//! The blockchain kernel talks to the [`Storage`] trait. Backends:
+//!
+//! - [`InMemoryStorage`]: tests and throwaway chains.
+//! - [`RedbStorage`]: durable, pure Rust. The node's default.
+//! - `RocksDbStorage`: durable, behind the `rocksdb-storage` feature (needs a
+//!   C++ toolchain and libclang to build).
+//!
+//! Every backend runs the same conformance suite ([`conformance`]).
+
+mod redb_store;
+#[cfg(feature = "rocksdb-storage")]
+mod rocksdb_store;
+
+pub use redb_store::RedbStorage;
+#[cfg(feature = "rocksdb-storage")]
+pub use rocksdb_store::RocksDbStorage;
+
+use crate::config::ChainConfig;
+use crate::consensus::{ActivityScorer, RandomnessBeacon};
+use crate::crypto::Hash;
+use crate::execution::TransactionReceipt;
+use crate::state::WorldState;
+use crate::types::block::{Block, CommitInfo};
+use crate::validators::ValidatorSet;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt;
+
+/// Chain-level state stored alongside each committed block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainMetadata {
+    pub chain_id: String,
+    pub tip_height: u64,
+    pub tip_hash: Hash,
+    pub state_root: Hash,
+    pub beacon: RandomnessBeacon,
+    pub total_burned: u128,
+    /// Highest height proven final by a verified BFT commit.
+    pub finalized_height: u64,
+    /// Verified commit for the tip block, once one has been collected. The
+    /// next block must carry it as `last_commit`.
+    pub tip_commit: Option<CommitInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    Empty,
+    NotFound(String),
+    Conflict(String),
+    Corrupt(String),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StorageError::Empty => write!(f, "Storage is empty"),
+            StorageError::NotFound(msg) => write!(f, "Not found: {msg}"),
+            StorageError::Conflict(msg) => write!(f, "Storage conflict: {msg}"),
+            StorageError::Corrupt(msg) => write!(f, "Corrupt storage: {msg}"),
+        }
+    }
+}
+
+impl Error for StorageError {}
+
+pub type StorageResult<T> = Result<T, StorageError>;
+
+/// Reject a snapshot whose metadata disagrees with the block and state it is
+/// stored with. Shared by every backend.
+pub(crate) fn check_snapshot(
+    block: &Block,
+    state: &WorldState,
+    metadata: &ChainMetadata,
+) -> StorageResult<()> {
+    if metadata.tip_height != block.header.height || metadata.tip_hash != block.hash() {
+        return Err(StorageError::Conflict(
+            "snapshot metadata does not match block tip".to_string(),
+        ));
+    }
+    if metadata.state_root != state.state_root() {
+        return Err(StorageError::Conflict(
+            "snapshot metadata state root does not match state".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub trait Storage: Clone {
+    fn is_initialized(&self) -> bool;
+
+    fn put_block(&mut self, block: Block) -> StorageResult<()>;
+    fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>>;
+    fn get_block_by_hash(&self, hash: Hash) -> StorageResult<Option<Block>>;
+    fn put_receipts(
+        &mut self,
+        block_hash: Hash,
+        receipts: Vec<TransactionReceipt>,
+    ) -> StorageResult<()>;
+    fn get_receipts_by_block_hash(
+        &self,
+        block_hash: Hash,
+    ) -> StorageResult<Option<Vec<TransactionReceipt>>>;
+    fn set_canonical_tip(&mut self, height: u64, hash: Hash) -> StorageResult<()>;
+    fn canonical_tip(&self) -> StorageResult<Option<(u64, Hash)>>;
+
+    fn save_state(&mut self, state: WorldState) -> StorageResult<()>;
+    fn load_state(&self) -> StorageResult<WorldState>;
+
+    fn save_validators(&mut self, validators: ValidatorSet) -> StorageResult<()>;
+    fn load_validators(&self) -> StorageResult<ValidatorSet>;
+
+    fn save_activity_scorer(&mut self, scorer: ActivityScorer) -> StorageResult<()>;
+    fn load_activity_scorer(&self) -> StorageResult<ActivityScorer>;
+
+    fn save_metadata(&mut self, metadata: ChainMetadata) -> StorageResult<()>;
+    fn load_metadata(&self) -> StorageResult<ChainMetadata>;
+
+    fn commit_chain_snapshot(
+        &mut self,
+        block: Block,
+        receipts: Vec<TransactionReceipt>,
+        state: WorldState,
+        validators: ValidatorSet,
+        scorer: ActivityScorer,
+        metadata: ChainMetadata,
+    ) -> StorageResult<()> {
+        check_snapshot(&block, &state, &metadata)?;
+        let height = block.header.height;
+        let hash = block.hash();
+        self.put_block(block)?;
+        self.put_receipts(hash, receipts)?;
+        self.set_canonical_tip(height, hash)?;
+        self.save_state(state)?;
+        self.save_validators(validators)?;
+        self.save_activity_scorer(scorer)?;
+        self.save_metadata(metadata)?;
+        Ok(())
+    }
+
+    fn get_receipts_by_height(
+        &self,
+        height: u64,
+    ) -> StorageResult<Option<Vec<TransactionReceipt>>> {
+        let Some(block) = self.get_block_by_height(height)? else {
+            return Ok(None);
+        };
+        self.get_receipts_by_block_hash(block.hash())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InMemoryStorage {
+    blocks_by_height: HashMap<u64, Hash>,
+    blocks_by_hash: HashMap<Hash, Block>,
+    receipts_by_block_hash: HashMap<Hash, Vec<TransactionReceipt>>,
+    canonical_tip: Option<(u64, Hash)>,
+    state: Option<WorldState>,
+    validators: Option<ValidatorSet>,
+    activity_scorer: Option<ActivityScorer>,
+    metadata: Option<ChainMetadata>,
+}
+
+impl InMemoryStorage {
+    pub fn new() -> Self {
+        InMemoryStorage {
+            blocks_by_height: HashMap::new(),
+            blocks_by_hash: HashMap::new(),
+            receipts_by_block_hash: HashMap::new(),
+            canonical_tip: None,
+            state: None,
+            validators: None,
+            activity_scorer: None,
+            metadata: None,
+        }
+    }
+
+    pub fn initialized_from(
+        config: &ChainConfig,
+        block: Block,
+        state: WorldState,
+        validators: ValidatorSet,
+        scorer: ActivityScorer,
+        beacon: RandomnessBeacon,
+        total_burned: u128,
+    ) -> StorageResult<Self> {
+        let mut storage = Self::new();
+        let metadata = ChainMetadata {
+            chain_id: config.chain_id.clone(),
+            tip_height: block.header.height,
+            tip_hash: block.hash(),
+            state_root: state.state_root(),
+            beacon,
+            total_burned,
+            finalized_height: 0,
+            tip_commit: None,
+        };
+        storage.commit_chain_snapshot(block, Vec::new(), state, validators, scorer, metadata)?;
+        Ok(storage)
+    }
+
+    fn require_initialized<T>(value: Option<T>, label: &str) -> StorageResult<T> {
+        value.ok_or_else(|| StorageError::NotFound(label.to_string()))
+    }
+}
+
+impl Default for InMemoryStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Storage for InMemoryStorage {
+    fn is_initialized(&self) -> bool {
+        self.canonical_tip.is_some()
+            && self.state.is_some()
+            && self.validators.is_some()
+            && self.activity_scorer.is_some()
+            && self.metadata.is_some()
+    }
+
+    fn put_block(&mut self, block: Block) -> StorageResult<()> {
+        let height = block.header.height;
+        let hash = block.hash();
+
+        if let Some(existing_hash) = self.blocks_by_height.get(&height) {
+            if *existing_hash != hash {
+                return Err(StorageError::Conflict(format!(
+                    "height {height} already stores a different block"
+                )));
+            }
+        }
+
+        self.blocks_by_height.insert(height, hash);
+        self.blocks_by_hash.insert(hash, block);
+        Ok(())
+    }
+
+    fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {
+        let Some(hash) = self.blocks_by_height.get(&height) else {
+            return Ok(None);
+        };
+        Ok(self.blocks_by_hash.get(hash).cloned())
+    }
+
+    fn get_block_by_hash(&self, hash: Hash) -> StorageResult<Option<Block>> {
+        Ok(self.blocks_by_hash.get(&hash).cloned())
+    }
+
+    fn put_receipts(
+        &mut self,
+        block_hash: Hash,
+        receipts: Vec<TransactionReceipt>,
+    ) -> StorageResult<()> {
+        if !self.blocks_by_hash.contains_key(&block_hash) {
+            return Err(StorageError::NotFound(format!(
+                "receipt block {block_hash}"
+            )));
+        }
+        self.receipts_by_block_hash.insert(block_hash, receipts);
+        Ok(())
+    }
+
+    fn get_receipts_by_block_hash(
+        &self,
+        block_hash: Hash,
+    ) -> StorageResult<Option<Vec<TransactionReceipt>>> {
+        Ok(self.receipts_by_block_hash.get(&block_hash).cloned())
+    }
+
+    fn set_canonical_tip(&mut self, height: u64, hash: Hash) -> StorageResult<()> {
+        match self.blocks_by_height.get(&height) {
+            Some(stored_hash) if *stored_hash == hash => {
+                self.canonical_tip = Some((height, hash));
+                Ok(())
+            }
+            Some(_) => Err(StorageError::Conflict(format!(
+                "canonical tip height {height} points at a different block"
+            ))),
+            None => Err(StorageError::NotFound(format!(
+                "canonical tip block at height {height}"
+            ))),
+        }
+    }
+
+    fn canonical_tip(&self) -> StorageResult<Option<(u64, Hash)>> {
+        Ok(self.canonical_tip)
+    }
+
+    fn save_state(&mut self, state: WorldState) -> StorageResult<()> {
+        self.state = Some(state);
+        Ok(())
+    }
+
+    fn load_state(&self) -> StorageResult<WorldState> {
+        Self::require_initialized(self.state.clone(), "world state")
+    }
+
+    fn save_validators(&mut self, validators: ValidatorSet) -> StorageResult<()> {
+        self.validators = Some(validators);
+        Ok(())
+    }
+
+    fn load_validators(&self) -> StorageResult<ValidatorSet> {
+        Self::require_initialized(self.validators.clone(), "validator set")
+    }
+
+    fn save_activity_scorer(&mut self, scorer: ActivityScorer) -> StorageResult<()> {
+        self.activity_scorer = Some(scorer);
+        Ok(())
+    }
+
+    fn load_activity_scorer(&self) -> StorageResult<ActivityScorer> {
+        Self::require_initialized(self.activity_scorer.clone(), "activity scorer")
+    }
+
+    fn save_metadata(&mut self, metadata: ChainMetadata) -> StorageResult<()> {
+        self.metadata = Some(metadata);
+        Ok(())
+    }
+
+    fn load_metadata(&self) -> StorageResult<ChainMetadata> {
+        Self::require_initialized(self.metadata.clone(), "chain metadata")
+    }
+}
+
+/// Behavioural tests every backend must pass.
+#[cfg(test)]
+pub(crate) mod conformance {
+    use super::*;
+    use crate::config::ChainConfig;
+    use crate::consensus::{ActivityScorer, RandomnessBeacon};
+    use crate::crypto::keys::PrivateKey;
+    use crate::crypto::Address;
+    use crate::types::account::Account;
+    use crate::types::activity::ActivityProof;
+    use crate::types::cluster::ClusterId;
+    use crate::types::validator::ValidatorInfo;
+
+    pub fn genesis_block() -> Block {
+        let scorer = ActivityScorer::new(ChainConfig::dev(), &[ClusterId::AFRICA]);
+        let proof = ActivityProof::new(0, scorer.scores().to_vec(), Hash::ZERO);
+        Block::genesis("nexora-dev", 1_000, proof)
+    }
+
+    pub fn test_receipts() -> Vec<TransactionReceipt> {
+        vec![TransactionReceipt {
+            tx_hash: Hash::compute(b"tx"),
+            success: true,
+            gas_used: 21_000,
+            error: None,
+        }]
+    }
+
+    pub fn put_and_get<S: Storage>(mut storage: S) {
+        let block = genesis_block();
+        let hash = block.hash();
+        assert!(storage.get_block_by_height(0).unwrap().is_none());
+
+        storage.put_block(block).unwrap();
+        storage.put_receipts(hash, test_receipts()).unwrap();
+        assert_eq!(
+            storage.get_block_by_height(0).unwrap().unwrap().hash(),
+            hash
+        );
+        assert_eq!(
+            storage
+                .get_block_by_hash(hash)
+                .unwrap()
+                .unwrap()
+                .header
+                .height,
+            0
+        );
+        assert_eq!(
+            storage.get_receipts_by_height(0).unwrap().unwrap(),
+            test_receipts()
+        );
+        assert!(storage
+            .put_receipts(Hash::compute(b"nope"), Vec::new())
+            .is_err());
+    }
+
+    pub fn rejects_conflicting_block<S: Storage>(mut storage: S) {
+        storage.put_block(genesis_block()).unwrap();
+        // Re-putting the identical block is idempotent.
+        storage.put_block(genesis_block()).unwrap();
+
+        let mut conflicting = genesis_block();
+        conflicting.header.timestamp = 2_000;
+        assert!(matches!(
+            storage.put_block(conflicting),
+            Err(StorageError::Conflict(_))
+        ));
+    }
+
+    pub fn canonical_tip_requires_block<S: Storage>(mut storage: S) {
+        assert_eq!(storage.canonical_tip().unwrap(), None);
+        assert!(matches!(
+            storage.set_canonical_tip(1, Hash::compute(b"missing")),
+            Err(StorageError::NotFound(_))
+        ));
+        let block = genesis_block();
+        let hash = block.hash();
+        storage.put_block(block).unwrap();
+        assert!(matches!(
+            storage.set_canonical_tip(0, Hash::compute(b"other")),
+            Err(StorageError::Conflict(_))
+        ));
+        storage.set_canonical_tip(0, hash).unwrap();
+        assert_eq!(storage.canonical_tip().unwrap(), Some((0, hash)));
+    }
+
+    fn snapshot_parts() -> (
+        Block,
+        WorldState,
+        ValidatorSet,
+        ActivityScorer,
+        ChainMetadata,
+    ) {
+        let block = genesis_block();
+        let hash = block.hash();
+        let account = Address::from_public_key(&PrivateKey::from_bytes(&[7; 32]).public_key());
+        let state = WorldState::with_genesis_accounts(vec![(account, Account::nxr_to_base(1))]);
+        let validator = ValidatorInfo::new(
+            PrivateKey::from_bytes(&[8; 32]).public_key(),
+            ClusterId::AFRICA,
+            ValidatorInfo::MIN_STAKE,
+            1_000,
+        );
+        let validators = ValidatorSet::from_validators(vec![validator]);
+        let scorer = ActivityScorer::new(ChainConfig::dev(), &[ClusterId::AFRICA]);
+        let metadata = ChainMetadata {
+            chain_id: "nexora-dev".to_string(),
+            tip_height: 0,
+            tip_hash: hash,
+            state_root: state.state_root(),
+            beacon: RandomnessBeacon::new(&hash),
+            total_burned: 5,
+            finalized_height: 0,
+            tip_commit: None,
+        };
+        (block, state, validators, scorer, metadata)
+    }
+
+    /// Commit a full snapshot, pass the storage through `reopen` (drop and
+    /// reopen for durable backends), and check everything came back.
+    pub fn snapshot_roundtrip<S: Storage>(mut storage: S, reopen: impl FnOnce(S) -> S) {
+        assert!(!storage.is_initialized());
+        let (block, state, validators, scorer, metadata) = snapshot_parts();
+        let hash = block.hash();
+        storage
+            .commit_chain_snapshot(
+                block,
+                test_receipts(),
+                state.clone(),
+                validators.clone(),
+                scorer,
+                metadata.clone(),
+            )
+            .unwrap();
+
+        let reopened = reopen(storage);
+        assert!(reopened.is_initialized());
+        assert_eq!(reopened.canonical_tip().unwrap(), Some((0, hash)));
+        assert_eq!(reopened.load_metadata().unwrap(), metadata);
+        assert_eq!(reopened.load_state().unwrap(), state);
+        assert_eq!(reopened.load_validators().unwrap(), validators);
+        assert_eq!(reopened.load_activity_scorer().unwrap().current_epoch(), 0);
+        assert_eq!(
+            reopened.get_receipts_by_block_hash(hash).unwrap().unwrap(),
+            test_receipts()
+        );
+    }
+
+    pub fn rejects_inconsistent_snapshot<S: Storage>(mut storage: S) {
+        let (block, state, validators, scorer, mut metadata) = snapshot_parts();
+        metadata.state_root = Hash::compute(b"wrong");
+        assert!(matches!(
+            storage.commit_chain_snapshot(block, Vec::new(), state, validators, scorer, metadata),
+            Err(StorageError::Conflict(_))
+        ));
+        assert!(!storage.is_initialized());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_memory_put_and_get() {
+        conformance::put_and_get(InMemoryStorage::new());
+    }
+
+    #[test]
+    fn test_memory_rejects_conflicting_block() {
+        conformance::rejects_conflicting_block(InMemoryStorage::new());
+    }
+
+    #[test]
+    fn test_memory_canonical_tip_requires_block() {
+        conformance::canonical_tip_requires_block(InMemoryStorage::new());
+    }
+
+    #[test]
+    fn test_memory_snapshot_roundtrip() {
+        conformance::snapshot_roundtrip(InMemoryStorage::new(), |storage| storage);
+    }
+
+    #[test]
+    fn test_memory_rejects_inconsistent_snapshot() {
+        conformance::rejects_inconsistent_snapshot(InMemoryStorage::new());
+    }
+}

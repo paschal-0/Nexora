@@ -1,0 +1,197 @@
+//! `genesis.json`: the file that defines a chain.
+//!
+//! ```json
+//! {
+//!   "config": { "chain_id": "nexora-devnet-1", "slot_duration_ms": 3000, ... },
+//!   "genesis_time_ms": 1767225600000,
+//!   "accounts": [
+//!     { "address": "0x…", "balance": "1000000000000000" }
+//!   ],
+//!   "validators": [
+//!     { "public_key": "0x…", "cluster": "africa", "stake": "1000000000000" }
+//!   ]
+//! }
+//! ```
+//!
+//! Balances and stakes are strings in base units (1 NXR = 10^9), because
+//! u128 values do not survive JSON number parsing in most clients.
+
+use super::format::{hex0x, parse_address, parse_base_units, parse_public_key};
+use crate::config::ChainConfig;
+use crate::genesis::GenesisConfig;
+use crate::types::validator::ValidatorInfo;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenesisAccountEntry {
+    pub address: String,
+    pub balance: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenesisValidatorEntry {
+    pub public_key: String,
+    pub cluster: String,
+    pub stake: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenesisFile {
+    pub config: ChainConfig,
+    pub genesis_time_ms: u64,
+    pub accounts: Vec<GenesisAccountEntry>,
+    pub validators: Vec<GenesisValidatorEntry>,
+}
+
+impl GenesisFile {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read genesis file {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("invalid genesis file {}: {e}", path.display()))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, json + "\n")
+            .map_err(|e| format!("cannot write genesis file {}: {e}", path.display()))
+    }
+
+    /// Build a file from in-memory genesis values.
+    pub fn from_parts(config: ChainConfig, genesis: &GenesisConfig) -> Self {
+        GenesisFile {
+            config,
+            genesis_time_ms: genesis.timestamp,
+            accounts: genesis
+                .accounts
+                .iter()
+                .map(|a| GenesisAccountEntry {
+                    address: a.address.to_hex(),
+                    balance: a.balance.to_string(),
+                })
+                .collect(),
+            validators: genesis
+                .validators
+                .iter()
+                .map(|v| GenesisValidatorEntry {
+                    public_key: hex0x(v.public_key.to_bytes()),
+                    cluster: v.cluster_id.name().to_lowercase(),
+                    stake: v.stake.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Validate and convert into the values `Blockchain::bootstrap` takes.
+    pub fn into_parts(self) -> Result<(ChainConfig, GenesisConfig), String> {
+        if self.config.chain_id.trim().is_empty() {
+            return Err("genesis: chain_id is empty".to_string());
+        }
+        if self.validators.is_empty() {
+            return Err("genesis: at least one validator is required".to_string());
+        }
+
+        let mut genesis = GenesisConfig::new(self.config.chain_id.clone(), self.genesis_time_ms);
+
+        let mut seen_accounts = HashSet::new();
+        for (i, entry) in self.accounts.iter().enumerate() {
+            let address = parse_address(&entry.address)
+                .map_err(|e| format!("genesis: accounts[{i}]: {e}"))?;
+            if !seen_accounts.insert(address) {
+                return Err(format!("genesis: accounts[{i}]: duplicate address"));
+            }
+            let balance = parse_base_units(&entry.balance)
+                .map_err(|e| format!("genesis: accounts[{i}]: {e}"))?;
+            genesis = genesis.with_account(address, balance);
+        }
+
+        let mut seen_keys = HashSet::new();
+        for (i, entry) in self.validators.iter().enumerate() {
+            let context = |e: String| format!("genesis: validators[{i}]: {e}");
+            let public_key = parse_public_key(&entry.public_key).map_err(context)?;
+            if !seen_keys.insert(public_key.to_bytes()) {
+                return Err(context("duplicate public key".to_string()));
+            }
+            let cluster = entry.cluster.parse().map_err(context)?;
+            let stake = parse_base_units(&entry.stake).map_err(context)?;
+            if stake < ValidatorInfo::MIN_STAKE {
+                return Err(context(format!(
+                    "stake {stake} is below the minimum {}",
+                    ValidatorInfo::MIN_STAKE
+                )));
+            }
+            genesis = genesis.with_validator(public_key, cluster, stake);
+        }
+
+        Ok((self.config, genesis))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{Address, PrivateKey};
+    use crate::types::cluster::ClusterId;
+
+    fn sample() -> GenesisFile {
+        let validator = PrivateKey::from_bytes(&[3; 32]).public_key();
+        let account = Address::from_public_key(&PrivateKey::from_bytes(&[4; 32]).public_key());
+        let config = ChainConfig::dev();
+        let genesis = GenesisConfig::new(config.chain_id.clone(), 1_000)
+            .with_account(account, 5_000)
+            .with_validator(validator, ClusterId::ASIA, ValidatorInfo::MIN_STAKE);
+        GenesisFile::from_parts(config, &genesis)
+    }
+
+    #[test]
+    fn test_roundtrip_through_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("genesis.json");
+        sample().save(&path).unwrap();
+
+        let (config, genesis) = GenesisFile::load(&path).unwrap().into_parts().unwrap();
+        assert_eq!(config.chain_id, "nexora-dev");
+        assert_eq!(genesis.timestamp, 1_000);
+        assert_eq!(genesis.accounts[0].balance, 5_000);
+        assert_eq!(genesis.validators[0].cluster_id, ClusterId::ASIA);
+        assert_eq!(genesis.validators[0].stake, ValidatorInfo::MIN_STAKE);
+    }
+
+    #[test]
+    fn test_human_readable_fields() {
+        let json = serde_json::to_string(&sample()).unwrap();
+        assert!(json.contains(r#""cluster":"asia""#));
+        assert!(json.contains(r#""balance":"5000""#));
+        assert!(json.contains(r#""address":"0x"#));
+    }
+
+    #[test]
+    fn test_rejects_bad_entries() {
+        let mut no_validators = sample();
+        no_validators.validators.clear();
+        assert!(no_validators
+            .into_parts()
+            .unwrap_err()
+            .contains("validator"));
+
+        let mut low_stake = sample();
+        low_stake.validators[0].stake = "1".to_string();
+        assert!(low_stake.into_parts().unwrap_err().contains("minimum"));
+
+        let mut bad_cluster = sample();
+        bad_cluster.validators[0].cluster = "atlantis".to_string();
+        assert!(bad_cluster
+            .into_parts()
+            .unwrap_err()
+            .contains("validators[0]"));
+
+        let mut duplicate = sample();
+        duplicate.accounts.push(duplicate.accounts[0].clone());
+        assert!(duplicate.into_parts().unwrap_err().contains("duplicate"));
+    }
+}

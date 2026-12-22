@@ -1,8 +1,322 @@
 //! Nexora node binary.
+//!
+//! ```text
+//! nexora --dev                      # one-validator dev chain, RPC on :8545
+//! nexora --genesis genesis.json --validator-key key.hex
+//! nexora status                     # query a running node
+//! nexora transfer --key <hex> --to 0x… --amount 1.5
+//! nexora keygen --out key.hex
+//! ```
 
-fn main() {
-    env_logger::init();
-    log::info!("Nexora node starting...");
-    println!("🌍 Nexora — Proof of Regional Activity Blockchain");
-    println!("   Version: {}", env!("CARGO_PKG_VERSION"));
+use clap::{Args, Parser, Subcommand};
+use jsonrpsee::core::client::ClientT;
+use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee::rpc_params;
+use nexora::chain::Blockchain;
+use nexora::crypto::{Address, PrivateKey};
+use nexora::node::format::{
+    format_nxr, hex0x, load_private_key, parse_address, parse_nxr, parse_private_key,
+};
+use nexora::node::rpc::{AccountJson, HeadJson, TransactionJson};
+use nexora::node::{dev, now_ms, rpc, GenesisFile, Node};
+use nexora::storage::{RedbStorage, Storage};
+use nexora::types::cluster::ClusterId;
+use nexora::types::transaction::TransactionBuilder;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const DEFAULT_RPC: &str = "http://127.0.0.1:8545";
+
+#[derive(Parser)]
+#[command(
+    name = "nexora",
+    version,
+    about = "Nexora — Proof of Regional Activity blockchain node"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+/// Running a node (the default when no subcommand is given).
+#[derive(Args)]
+struct RunArgs {
+    /// Run a single-validator development chain with well-known keys.
+    #[arg(long)]
+    dev: bool,
+
+    /// Genesis file. Required the first time a non-dev data directory is used.
+    #[arg(long)]
+    genesis: Option<PathBuf>,
+
+    /// Where the chain database lives [default: .nexora, or .nexora-dev with --dev].
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// File holding this node's validator key (32-byte hex seed).
+    #[arg(long)]
+    validator_key: Option<PathBuf>,
+
+    /// JSON-RPC listen address.
+    #[arg(long, default_value = "127.0.0.1:8545")]
+    rpc_addr: SocketAddr,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate a new key and print its address.
+    Keygen {
+        /// Write the key seed to this file instead of printing it.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Show a running node's chain head.
+    Status {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
+    /// Sign and submit an NXR transfer to a running node.
+    Transfer {
+        /// Sender key: a 32-byte hex seed, or a path to a file containing one.
+        #[arg(long)]
+        key: String,
+        /// Recipient address (0x…).
+        #[arg(long)]
+        to: String,
+        /// Amount in NXR, e.g. 1.5
+        #[arg(long)]
+        amount: String,
+        /// Cluster to submit through.
+        #[arg(long, default_value = "africa")]
+        cluster: ClusterId,
+        #[arg(long, default_value_t = 1)]
+        gas_price: u64,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let cli = Cli::parse();
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: cannot start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(async {
+        match cli.command {
+            None => run_node(cli.run).await,
+            Some(Command::Keygen { out }) => keygen(out.as_deref()),
+            Some(Command::Status { rpc }) => status(&rpc).await,
+            Some(Command::Transfer {
+                key,
+                to,
+                amount,
+                cluster,
+                gas_price,
+                rpc,
+            }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
+        }
+    });
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_node(args: RunArgs) -> Result<(), String> {
+    let data_dir = args
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(if args.dev { ".nexora-dev" } else { ".nexora" }));
+    let genesis_copy = data_dir.join("genesis.json");
+    let storage = RedbStorage::open(data_dir.join("chain.redb")).map_err(|e| e.to_string())?;
+
+    let chain = if storage.is_initialized() {
+        let genesis = GenesisFile::load(&genesis_copy)?;
+        if let Some(path) = &args.genesis {
+            let given = GenesisFile::load(path)?;
+            if given.config.chain_id != genesis.config.chain_id {
+                return Err(format!(
+                    "{} is for chain '{}', but {} holds chain '{}'",
+                    path.display(),
+                    given.config.chain_id,
+                    data_dir.display(),
+                    genesis.config.chain_id
+                ));
+            }
+        }
+        let chain = Blockchain::open(genesis.config, storage)?;
+        log::info!(
+            "opened chain '{}' at height {} from {}",
+            chain.config.chain_id,
+            chain.height(),
+            data_dir.display()
+        );
+        chain
+    } else {
+        let genesis = match (&args.genesis, args.dev) {
+            (Some(path), _) => GenesisFile::load(path)?,
+            (None, true) => dev::genesis(now_ms()),
+            (None, false) => return Err("first run needs --genesis <file> (or --dev)".to_string()),
+        };
+        genesis.save(&genesis_copy)?;
+        let (config, genesis) = genesis.into_parts()?;
+        let chain = Blockchain::bootstrap(config, genesis, storage)?;
+        log::info!(
+            "initialized chain '{}' in {}",
+            chain.config.chain_id,
+            data_dir.display()
+        );
+        chain
+    };
+
+    let key = match (&args.validator_key, args.dev) {
+        (Some(path), _) => Some(load_private_key(path)?),
+        (None, true) => Some(dev::validator_key()),
+        (None, false) => None,
+    };
+    if let Some(key) = &key {
+        let id = Address::from_public_key(&key.public_key());
+        if chain
+            .validators
+            .get(&nexora::types::ValidatorId(id))
+            .is_none()
+        {
+            log::warn!("validator key {} is not in this chain's validator set", id);
+        }
+    }
+
+    if args.dev {
+        let faucet = dev::faucet_key();
+        println!();
+        println!("  Nexora dev chain — DO NOT USE THESE KEYS ON A REAL NETWORK");
+        println!(
+            "  faucet address : {}",
+            Address::from_public_key(&faucet.public_key())
+        );
+        println!("  faucet key     : {}", hex::encode(faucet.to_bytes()));
+        println!("  balance        : {} NXR at genesis", dev::DEV_FAUCET_NXR);
+        println!("  rpc            : http://{}", args.rpc_addr);
+        println!();
+    }
+
+    let node = Node::new(chain, key);
+    let (rpc_handle, rpc_addr) = rpc::start(args.rpc_addr, node.chain())
+        .await
+        .map_err(|e| format!("cannot start RPC on {}: {e}", args.rpc_addr))?;
+    log::info!("JSON-RPC listening on http://{rpc_addr}");
+
+    node.run(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+
+    log::info!("shutting down");
+    let _ = rpc_handle.stop();
+    rpc_handle.stopped().await;
+    Ok(())
+}
+
+fn keygen(out: Option<&Path>) -> Result<(), String> {
+    let key = PrivateKey::generate();
+    let seed = hex::encode(key.to_bytes());
+    println!(
+        "address    : {}",
+        Address::from_public_key(&key.public_key())
+    );
+    println!("public key : {}", hex0x(key.public_key().to_bytes()));
+    match out {
+        Some(path) => {
+            if path.exists() {
+                return Err(format!(
+                    "{} already exists; refusing to overwrite",
+                    path.display()
+                ));
+            }
+            std::fs::write(path, seed + "\n").map_err(|e| e.to_string())?;
+            println!("key written to {}", path.display());
+        }
+        None => println!("private key: {seed}"),
+    }
+    Ok(())
+}
+
+fn client(url: &str) -> Result<HttpClient, String> {
+    HttpClientBuilder::default()
+        .build(url)
+        .map_err(|e| format!("bad RPC url {url}: {e}"))
+}
+
+async fn status(url: &str) -> Result<(), String> {
+    let head: HeadJson = client(url)?
+        .request("nexora_head", rpc_params![])
+        .await
+        .map_err(|e| format!("RPC {url}: {e}"))?;
+    println!("chain     : {}", head.chain_id);
+    println!(
+        "height    : {} (finalized {})",
+        head.height, head.finalized_height
+    );
+    println!("slot      : {} (epoch {})", head.slot, head.epoch);
+    println!("tip       : {}", head.hash);
+    println!("mempool   : {} txs", head.mempool_size);
+    Ok(())
+}
+
+async fn transfer(
+    key: &str,
+    to: &str,
+    amount: &str,
+    cluster: ClusterId,
+    gas_price: u64,
+    url: &str,
+) -> Result<(), String> {
+    let key = match parse_private_key(key) {
+        Ok(key) => key,
+        Err(_) => load_private_key(Path::new(key))?,
+    };
+    let to = parse_address(to)?;
+    let value = parse_nxr(amount)?;
+    let from = Address::from_public_key(&key.public_key());
+
+    let client = client(url)?;
+    let rpc_err = |e: jsonrpsee::core::ClientError| format!("RPC {url}: {e}");
+    let head: HeadJson = client
+        .request("nexora_head", rpc_params![])
+        .await
+        .map_err(rpc_err)?;
+    let account: AccountJson = client
+        .request("nexora_getAccount", rpc_params![from.to_hex()])
+        .await
+        .map_err(rpc_err)?;
+
+    let tx = TransactionBuilder::new(account.nonce, cluster)
+        .chain_id(head.chain_id)
+        .to(to)
+        .value(value)
+        .gas_price(gas_price)
+        .sign(&key);
+    let hash: String = client
+        .request(
+            "nexora_sendTransaction",
+            rpc_params![TransactionJson::from(&tx)],
+        )
+        .await
+        .map_err(rpc_err)?;
+    println!("sent {} NXR {} -> {}", format_nxr(value), from, to);
+    println!("tx hash: {hash}");
+    Ok(())
 }

@@ -1,0 +1,411 @@
+//! Durable storage on [redb](https://docs.rs/redb): a pure-Rust, ACID,
+//! crash-safe embedded database. The default node backend because it builds
+//! anywhere with plain `cargo`, without a C++ toolchain.
+//!
+//! Layout:
+//!
+//! | table           | key            | value                    |
+//! |-----------------|----------------|--------------------------|
+//! | `blocks`        | block hash     | bincode `Block`          |
+//! | `block_heights` | height (`u64`) | block hash               |
+//! | `receipts`      | block hash     | bincode `Vec<Receipt>`   |
+//! | `singletons`    | name           | tip, metadata, state, …  |
+//!
+//! bincode is fine here: this is local storage, never hashed by consensus.
+
+use super::{ChainMetadata, Storage, StorageError, StorageResult};
+use crate::consensus::ActivityScorer;
+use crate::crypto::Hash;
+use crate::execution::TransactionReceipt;
+use crate::state::WorldState;
+use crate::types::block::Block;
+use crate::validators::ValidatorSet;
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks");
+const HEIGHTS: TableDefinition<u64, &[u8]> = TableDefinition::new("block_heights");
+const RECEIPTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("receipts");
+const SINGLETONS: TableDefinition<&str, &[u8]> = TableDefinition::new("singletons");
+
+const KEY_CANONICAL_TIP: &str = "canonical_tip";
+const KEY_METADATA: &str = "metadata";
+const KEY_STATE: &str = "state";
+const KEY_VALIDATORS: &str = "validators";
+const KEY_SCORER: &str = "activity_scorer";
+
+fn db_err(err: impl fmt::Display) -> StorageError {
+    StorageError::Corrupt(err.to_string())
+}
+
+/// Durable redb-backed storage. Cheap to clone: clones share one database.
+#[derive(Clone)]
+pub struct RedbStorage {
+    db: Arc<Database>,
+    path: PathBuf,
+}
+
+impl fmt::Debug for RedbStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedbStorage")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl RedbStorage {
+    /// Open the database at `path`, creating it (and its parent directory)
+    /// if missing.
+    pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(db_err)?;
+        }
+        let db = Database::create(&path).map_err(db_err)?;
+
+        // Create every table up front so read transactions never fail on a
+        // missing table.
+        let txn = db.begin_write().map_err(db_err)?;
+        txn.open_table(BLOCKS).map_err(db_err)?;
+        txn.open_table(HEIGHTS).map_err(db_err)?;
+        txn.open_table(RECEIPTS).map_err(db_err)?;
+        txn.open_table(SINGLETONS).map_err(db_err)?;
+        txn.commit().map_err(db_err)?;
+
+        Ok(RedbStorage {
+            db: Arc::new(db),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn encode<T: Serialize>(value: &T) -> StorageResult<Vec<u8>> {
+        bincode::serialize(value).map_err(db_err)
+    }
+
+    fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> StorageResult<T> {
+        bincode::deserialize(bytes)
+            .map_err(|err| StorageError::Corrupt(format!("failed to decode {label}: {err}")))
+    }
+
+    fn encode_tip(height: u64, hash: Hash) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(40);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(hash.as_bytes());
+        bytes
+    }
+
+    fn decode_tip(bytes: &[u8]) -> StorageResult<(u64, Hash)> {
+        if bytes.len() != 40 {
+            return Err(StorageError::Corrupt(format!(
+                "canonical tip must be 40 bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let height = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+        let hash = Hash(bytes[8..].try_into().unwrap());
+        Ok((height, hash))
+    }
+
+    fn decode_hash(bytes: &[u8], label: &str) -> StorageResult<Hash> {
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| StorageError::Corrupt(format!("{label} must be 32 bytes")))?;
+        Ok(Hash(arr))
+    }
+
+    fn singleton(&self, key: &str) -> StorageResult<Option<Vec<u8>>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(SINGLETONS).map_err(db_err)?;
+        let value = table.get(key).map_err(db_err)?.map(|v| v.value().to_vec());
+        Ok(value)
+    }
+
+    fn read_singleton<T: for<'de> Deserialize<'de>>(&self, key: &str) -> StorageResult<T> {
+        let bytes = self
+            .singleton(key)?
+            .ok_or_else(|| StorageError::NotFound(key.to_string()))?;
+        Self::decode(&bytes, key)
+    }
+
+    fn write_singleton<T: Serialize>(&self, key: &str, value: &T) -> StorageResult<()> {
+        let bytes = Self::encode(value)?;
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(SINGLETONS)
+            .map_err(db_err)?
+            .insert(key, bytes.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    fn hash_at_height(&self, height: u64) -> StorageResult<Option<Hash>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(HEIGHTS).map_err(db_err)?;
+        let result = match table.get(height).map_err(db_err)? {
+            Some(v) => Ok(Some(Self::decode_hash(v.value(), "height index")?)),
+            None => Ok(None),
+        };
+        result
+    }
+
+    fn ensure_height_free(&self, height: u64, hash: Hash) -> StorageResult<()> {
+        match self.hash_at_height(height)? {
+            Some(existing) if existing != hash => Err(StorageError::Conflict(format!(
+                "height {height} already stores a different block"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Storage for RedbStorage {
+    fn is_initialized(&self) -> bool {
+        self.canonical_tip().ok().flatten().is_some()
+            && self.load_metadata().is_ok()
+            && self.load_state().is_ok()
+            && self.load_validators().is_ok()
+            && self.load_activity_scorer().is_ok()
+    }
+
+    fn put_block(&mut self, block: Block) -> StorageResult<()> {
+        let height = block.header.height;
+        let hash = block.hash();
+        self.ensure_height_free(height, hash)?;
+        let bytes = Self::encode(&block)?;
+
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut heights = txn.open_table(HEIGHTS).map_err(db_err)?;
+            heights
+                .insert(height, hash.as_bytes().as_slice())
+                .map_err(db_err)?;
+            let mut blocks = txn.open_table(BLOCKS).map_err(db_err)?;
+            blocks
+                .insert(hash.as_bytes().as_slice(), bytes.as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {
+        let Some(hash) = self.hash_at_height(height)? else {
+            return Ok(None);
+        };
+        self.get_block_by_hash(hash)?.map(Some).ok_or_else(|| {
+            StorageError::Corrupt(format!("height {height} points to missing block"))
+        })
+    }
+
+    fn get_block_by_hash(&self, hash: Hash) -> StorageResult<Option<Block>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(BLOCKS).map_err(db_err)?;
+        let result = match table.get(hash.as_bytes().as_slice()).map_err(db_err)? {
+            Some(v) => Ok(Some(Self::decode(v.value(), "block")?)),
+            None => Ok(None),
+        };
+        result
+    }
+
+    fn put_receipts(
+        &mut self,
+        block_hash: Hash,
+        receipts: Vec<TransactionReceipt>,
+    ) -> StorageResult<()> {
+        if self.get_block_by_hash(block_hash)?.is_none() {
+            return Err(StorageError::NotFound(format!(
+                "receipt block {block_hash}"
+            )));
+        }
+        let bytes = Self::encode(&receipts)?;
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(RECEIPTS)
+            .map_err(db_err)?
+            .insert(block_hash.as_bytes().as_slice(), bytes.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    fn get_receipts_by_block_hash(
+        &self,
+        block_hash: Hash,
+    ) -> StorageResult<Option<Vec<TransactionReceipt>>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(RECEIPTS).map_err(db_err)?;
+        let result = match table
+            .get(block_hash.as_bytes().as_slice())
+            .map_err(db_err)?
+        {
+            Some(v) => Ok(Some(Self::decode(v.value(), "receipts")?)),
+            None => Ok(None),
+        };
+        result
+    }
+
+    fn set_canonical_tip(&mut self, height: u64, hash: Hash) -> StorageResult<()> {
+        match self.hash_at_height(height)? {
+            Some(stored) if stored == hash => {}
+            Some(_) => {
+                return Err(StorageError::Conflict(format!(
+                    "canonical tip height {height} points at a different block"
+                )))
+            }
+            None => {
+                return Err(StorageError::NotFound(format!(
+                    "canonical tip block at height {height}"
+                )))
+            }
+        }
+        let bytes = Self::encode_tip(height, hash);
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(SINGLETONS)
+            .map_err(db_err)?
+            .insert(KEY_CANONICAL_TIP, bytes.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    fn canonical_tip(&self) -> StorageResult<Option<(u64, Hash)>> {
+        self.singleton(KEY_CANONICAL_TIP)?
+            .map(|bytes| Self::decode_tip(&bytes))
+            .transpose()
+    }
+
+    fn save_state(&mut self, state: WorldState) -> StorageResult<()> {
+        self.write_singleton(KEY_STATE, &state)
+    }
+
+    fn load_state(&self) -> StorageResult<WorldState> {
+        self.read_singleton(KEY_STATE)
+    }
+
+    fn save_validators(&mut self, validators: ValidatorSet) -> StorageResult<()> {
+        self.write_singleton(KEY_VALIDATORS, &validators)
+    }
+
+    fn load_validators(&self) -> StorageResult<ValidatorSet> {
+        self.read_singleton(KEY_VALIDATORS)
+    }
+
+    fn save_activity_scorer(&mut self, scorer: ActivityScorer) -> StorageResult<()> {
+        self.write_singleton(KEY_SCORER, &scorer)
+    }
+
+    fn load_activity_scorer(&self) -> StorageResult<ActivityScorer> {
+        self.read_singleton(KEY_SCORER)
+    }
+
+    fn save_metadata(&mut self, metadata: ChainMetadata) -> StorageResult<()> {
+        self.write_singleton(KEY_METADATA, &metadata)
+    }
+
+    fn load_metadata(&self) -> StorageResult<ChainMetadata> {
+        self.read_singleton(KEY_METADATA)
+    }
+
+    /// Everything for one block in a single ACID write transaction.
+    fn commit_chain_snapshot(
+        &mut self,
+        block: Block,
+        receipts: Vec<TransactionReceipt>,
+        state: WorldState,
+        validators: ValidatorSet,
+        scorer: ActivityScorer,
+        metadata: ChainMetadata,
+    ) -> StorageResult<()> {
+        super::check_snapshot(&block, &state, &metadata)?;
+        let height = block.header.height;
+        let hash = block.hash();
+        self.ensure_height_free(height, hash)?;
+
+        let block_bytes = Self::encode(&block)?;
+        let receipts_bytes = Self::encode(&receipts)?;
+        let singletons = [
+            (KEY_CANONICAL_TIP, Self::encode_tip(height, hash)),
+            (KEY_METADATA, Self::encode(&metadata)?),
+            (KEY_STATE, Self::encode(&state)?),
+            (KEY_VALIDATORS, Self::encode(&validators)?),
+            (KEY_SCORER, Self::encode(&scorer)?),
+        ];
+
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let key = hash.as_bytes().as_slice();
+            txn.open_table(HEIGHTS)
+                .map_err(db_err)?
+                .insert(height, key)
+                .map_err(db_err)?;
+            txn.open_table(BLOCKS)
+                .map_err(db_err)?
+                .insert(key, block_bytes.as_slice())
+                .map_err(db_err)?;
+            txn.open_table(RECEIPTS)
+                .map_err(db_err)?
+                .insert(key, receipts_bytes.as_slice())
+                .map_err(db_err)?;
+            let mut table = txn.open_table(SINGLETONS).map_err(db_err)?;
+            for (name, bytes) in &singletons {
+                table.insert(*name, bytes.as_slice()).map_err(db_err)?;
+            }
+        }
+        txn.commit().map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::conformance;
+
+    fn fresh() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        (dir, path)
+    }
+
+    #[test]
+    fn test_redb_put_and_get() {
+        let (_dir, path) = fresh();
+        conformance::put_and_get(RedbStorage::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_redb_rejects_conflicting_block() {
+        let (_dir, path) = fresh();
+        conformance::rejects_conflicting_block(RedbStorage::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_redb_canonical_tip_requires_block() {
+        let (_dir, path) = fresh();
+        conformance::canonical_tip_requires_block(RedbStorage::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_redb_snapshot_survives_reopen() {
+        let (_dir, path) = fresh();
+        conformance::snapshot_roundtrip(RedbStorage::open(&path).unwrap(), |storage| {
+            drop(storage);
+            RedbStorage::open(&path).unwrap()
+        });
+    }
+
+    #[test]
+    fn test_redb_rejects_inconsistent_snapshot() {
+        let (_dir, path) = fresh();
+        conformance::rejects_inconsistent_snapshot(RedbStorage::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_redb_creates_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/deeper/chain.redb");
+        RedbStorage::open(&path).unwrap();
+        assert!(path.exists());
+    }
+}

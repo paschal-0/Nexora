@@ -30,6 +30,25 @@ impl ClusterId {
     }
 }
 
+impl std::str::FromStr for ClusterId {
+    type Err = String;
+
+    /// Parse a cluster name ("africa", case-insensitive) or numeric id ("0").
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Ok(id) = s.parse::<u8>() {
+            return Ok(ClusterId(id));
+        }
+        Self::default_clusters()
+            .into_iter()
+            .find(|c| c.name().eq_ignore_ascii_case(s))
+            .ok_or_else(|| {
+                format!(
+                    "unknown cluster '{s}' (expected africa, europe, asia, americas or a number)"
+                )
+            })
+    }
+}
+
 impl fmt::Display for ClusterId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name())

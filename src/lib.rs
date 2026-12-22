@@ -12,9 +12,10 @@
 //! - `mempool`    — Transaction pool with cluster-aware ordering
 //! - `execution`  — Transaction processing and state transitions
 //! - `chain`      — Block production, validation and import
-//! - `storage`    — In-memory and RocksDB persistence
+//! - `storage`    — In-memory, redb and RocksDB persistence
 //! - `validators` — Validator set and lifecycle
 //! - `genesis`    — Genesis configuration
+//! - `node`       — Genesis files, block producer loop, JSON-RPC API
 //! - `config`     — Chain configuration
 
 pub mod chain;
@@ -25,6 +26,7 @@ pub mod encoding;
 pub mod execution;
 pub mod genesis;
 pub mod mempool;
+pub mod node;
 pub mod state;
 pub mod storage;
 pub mod types;
