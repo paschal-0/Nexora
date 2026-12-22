@@ -31,6 +31,8 @@ pub mod domain {
     pub const BEACON_ABSORB: &str = "nexora/beacon-absorb/v1";
     pub const BEACON_EPOCH: &str = "nexora/beacon-epoch/v1";
     pub const BEACON_SKIP: &str = "nexora/beacon-skip/v1";
+    pub const PROPOSAL: &str = "nexora/proposal/v1";
+    pub const PROPOSER_SEED: &str = "nexora/proposer-seed/v1";
 }
 
 /// Builds a canonical, domain-separated byte string.

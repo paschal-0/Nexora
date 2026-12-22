@@ -17,7 +17,9 @@
 use nexora::chain::{vrf_input, vrf_output, Blockchain};
 use nexora::config::ChainConfig;
 use nexora::consensus::finality::vote_sign_bytes;
+use nexora::consensus::machine::{proposal_sign_bytes, ProposerSchedule};
 use nexora::consensus::{ActivityScorer, RandomnessBeacon, SlotScheduler, Vote, VoteType};
+use nexora::consensus::{StakeWeightedSchedule, VoterSet};
 use nexora::crypto::hash::merkle_root;
 use nexora::crypto::{Address, Hash, PrivateKey};
 use nexora::execution::{ExecutionEngine, TransactionReceipt};
@@ -253,6 +255,39 @@ fn compute_vectors() -> BTreeMap<String, String> {
     };
     put("commit.hash", commit_hash(Some(&commit)).to_hex());
     put("commit.hash_none", commit_hash(None).to_hex());
+
+    // --- proposals & proposer selection --------------------------------
+    put(
+        "proposal.sign_bytes",
+        hex::encode(proposal_sign_bytes(
+            CHAIN_ID,
+            9,
+            2,
+            &h("block9"),
+            Some(1),
+            77,
+        )),
+    );
+    put(
+        "proposal.sign_bytes_fresh",
+        hex::encode(proposal_sign_bytes(CHAIN_ID, 9, 0, &h("block9"), None, 77)),
+    );
+    let voters = VoterSet::new([
+        (ValidatorId(addr(1)), 10),
+        (ValidatorId(addr(2)), 30),
+        (ValidatorId(addr(3)), 60),
+    ]);
+    let schedule = StakeWeightedSchedule::new(CHAIN_ID);
+    let proposers: Vec<String> = (0..8)
+        .map(|round| {
+            let p = schedule.proposer(5, round, &voters).expect("non-empty set");
+            (1..=3u8)
+                .find(|i| ValidatorId(addr(*i)) == p)
+                .expect("known validator")
+                .to_string()
+        })
+        .collect();
+    put("proposer.height5_rounds0to7", proposers.join(","));
 
     // --- block header ---------------------------------------------------
     let mut header = BlockHeader {

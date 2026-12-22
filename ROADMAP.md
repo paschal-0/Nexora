@@ -72,6 +72,21 @@ See §5. The short answer: **change `slot_duration_ms` from 2000 to 3000 today.*
 
 ## 3. Phases
 
+### Progress
+
+| Phase | Status |
+|---|---|
+| P0 | **Done.** Canonical encoding, power-weighted quorum, golden vectors, CI (Linux + Windows). The GNU toolchain turned out to work; MSVC is not required. |
+| P1 | **Done.** `nexora --dev` produces blocks, survives a hard kill, serves JSON-RPC. Storage defaults to **redb** (pure Rust); RocksDB remains behind `--features rocksdb-storage` and needs libclang to build. |
+| P2 | **Done.** `consensus::machine` (pure Tendermint state machine), `consensus::sim` (seeded simulator, Byzantine harness, continuous invariants). 10,000 seeds with up to ⅓ Byzantine power: zero violations. 1,000 seeds per push, 20,000 nightly. Not yet driving the node; that is P3. |
+
+Two places where the implementation deliberately goes beyond the paper, both
+found by the simulator and explained in `consensus/machine.rs`: votes are
+tallied per value (an equivocator counts toward each block it voted for), and
+a node adopts the *valid value* from a proof of lock of any earlier round, not
+just the current one. Without them, single locked honest nodes stalled the
+chain in about 1 seed in 100.
+
 ### P0 — Foundations & determinism · 2 weeks
 
 Everything here is cheap now and catastrophic to retrofit after launch.
@@ -436,12 +451,14 @@ network to show is where projects die.
 
 ## 8. Start here, this week
 
-1. **Fix the toolchain.** Install VS Build Tools with the "Desktop development with
-   C++" workload, then `rustup default stable-msvc`. Confirm the existing 81 tests
-   actually run — they have never been executed.
-2. **Commit what exists.** The repository has zero commits. 3,000 lines of good code
-   with no history is not survivable; do this before anything else.
-3. **Set `slot_duration_ms` to 3000** (§5).
-4. **Stand up CI** — GitHub Actions, Linux + Windows, tests + clippy + fmt.
-5. **Begin the determinism sweep** (P0). The `f64` scoring and `StdRng` selection are
-   an afternoon's work now and a chain halt later.
+P0–P2 are done (see §3, Progress). Next is **P3: networking & multi-node.**
+
+1. Pick the transport (libp2p with Noise + Yamux) and stand up two nodes that
+   exchange `consensus::machine::Message`s over a direct connection.
+2. Write the driver that P2 left as an interface: verify signatures, feed
+   `Event`s, carry out `Action`s against the real clock, gossip the current and
+   previous round plus the proof of lock, and answer peers at old heights with
+   commit certificates — exactly what `consensus::sim` does in-process.
+3. Map rounds to PoRA slots: round `r` is proposed by the leader of the `r`-th
+   slot after the parent's, replacing `StakeWeightedSchedule`.
+4. Block sync, header first, so a restarted node catches up unattended.

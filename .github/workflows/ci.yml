@@ -50,6 +50,17 @@ jobs:
       # bytes fails here.
       - run: cargo test --locked
 
+  simulate:
+    name: Consensus simulator (1,000 seeds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo run --release --locked -- simulate --seeds 1000
+
   rocksdb:
     name: Test (RocksDB storage)
     runs-on: ubuntu-latest

@@ -98,6 +98,21 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
+    /// Run the deterministic consensus simulator over many random seeds.
+    Simulate {
+        /// Replay one seed and print its scenario and per-node state.
+        #[arg(long, conflicts_with_all = ["seeds", "start"])]
+        seed: Option<u64>,
+        /// How many seeds to run.
+        #[arg(long, default_value_t = 1000)]
+        seeds: u64,
+        /// First seed.
+        #[arg(long, default_value_t = 0)]
+        start: u64,
+        /// Worker threads (default: all cores).
+        #[arg(long)]
+        threads: Option<usize>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -124,6 +139,12 @@ fn main() -> ExitCode {
                 gas_price,
                 rpc,
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
+            Some(Command::Simulate {
+                seed,
+                seeds,
+                start,
+                threads,
+            }) => simulate(seed, start, seeds, threads),
         }
     });
 
@@ -319,4 +340,88 @@ async fn transfer(
     println!("sent {} NXR {} -> {}", format_nxr(value), from, to);
     println!("tx hash: {hash}");
     Ok(())
+}
+
+fn simulate(
+    seed: Option<u64>,
+    start: u64,
+    count: u64,
+    threads: Option<usize>,
+) -> Result<(), String> {
+    use nexora::consensus::sim;
+
+    if let Some(seed) = seed {
+        let config = sim::SimConfig::random(seed);
+        println!(
+            "seed {seed}: {} validators, stakes {:?}",
+            config.stakes.len(),
+            config.stakes
+        );
+        println!("behaviours: {:?}", config.behaviors);
+        println!(
+            "GST at {} ms; before: {:?}; after: {:?}",
+            config.gst_ms, config.before_gst, config.after_gst
+        );
+        println!("partitions: {:?}", config.partitions);
+        return match sim::run(&config) {
+            Ok(report) => {
+                println!("ok: {report:?}");
+                Ok(())
+            }
+            Err(failure) => {
+                println!("{:?}", failure.report);
+                for node in &failure.nodes {
+                    println!("  {node}");
+                }
+                Err(failure.to_string())
+            }
+        };
+    }
+
+    let threads = threads.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
+    let started = std::time::Instant::now();
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| "seed range overflows u64".to_string())?;
+    let summary = sim::run_seeds(start..end, threads);
+    let elapsed = started.elapsed();
+
+    println!(
+        "{} seeds ({start}..{end}) in {:.1}s on {threads} threads",
+        summary.runs,
+        elapsed.as_secs_f64()
+    );
+    println!(
+        "  with Byzantine validators: {} (max {:.2}% of voting power)",
+        summary.runs_with_byzantine,
+        summary.max_byzantine_power_bps as f64 / 100.0
+    );
+    println!("  with partitions:           {}", summary.partitioned_runs);
+    println!(
+        "  heights decided:           {} (highest commit round {})",
+        summary.heights_decided, summary.max_commit_round
+    );
+    println!(
+        "  messages:                  {} sent, {} dropped",
+        summary.messages_sent, summary.messages_dropped
+    );
+    println!(
+        "  equivocations reported:    {}",
+        summary.equivocations_reported
+    );
+    if summary.failures.is_empty() {
+        println!("  violations:                0");
+        return Ok(());
+    }
+    println!("  violations:                {}", summary.failures.len());
+    for failure in summary.failures.iter().take(20) {
+        println!("    {failure}");
+    }
+    Err(format!(
+        "{} of {} seeds violated an invariant; replay one with `nexora simulate --seed <seed>`",
+        summary.failures.len(),
+        summary.runs
+    ))
 }

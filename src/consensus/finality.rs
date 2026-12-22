@@ -53,7 +53,7 @@ pub fn vote_sign_bytes(
 }
 
 /// A signed BFT vote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vote {
     pub vote_type: VoteType,
     pub height: u64,

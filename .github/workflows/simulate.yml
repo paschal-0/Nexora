@@ -1,0 +1,48 @@
+name: Nightly consensus simulation
+
+# Thousands of fresh seeds every night. Seeds 0..1000 run on every push (see
+# ci.yml); each night explores a different 20,000-seed window, so coverage
+# keeps growing. A failure prints the seed: replay it locally with
+#   cargo run --release -- simulate --seed <seed>
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      start:
+        description: First seed (default: derived from the date)
+        required: false
+      seeds:
+        description: Number of seeds
+        required: false
+        default: "20000"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  simulate:
+    name: Simulate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Pick the seed window
+        id: window
+        run: |
+          start="${{ inputs.start }}"
+          if [ -z "$start" ]; then
+            # Days since the epoch × 1,000,000: a fresh, reproducible window.
+            start=$(( $(date -u +%s) / 86400 * 1000000 ))
+          fi
+          echo "start=$start" >> "$GITHUB_OUTPUT"
+          echo "seeds=${{ inputs.seeds || '20000' }}" >> "$GITHUB_OUTPUT"
+      - run: >-
+          cargo run --release --locked --
+          simulate --start ${{ steps.window.outputs.start }}
+          --seeds ${{ steps.window.outputs.seeds }}
