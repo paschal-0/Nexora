@@ -12,19 +12,22 @@ use clap::{Args, Parser, Subcommand};
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::http_client::{HttpClient, HttpClientBuilder};
 use jsonrpsee::rpc_params;
+use libp2p::Multiaddr;
 use nexora::chain::Blockchain;
 use nexora::crypto::{Address, PrivateKey};
 use nexora::node::format::{
     format_nxr, hex0x, load_private_key, parse_address, parse_nxr, parse_private_key,
 };
+use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
 use nexora::node::rpc::{AccountJson, HeadJson, TransactionJson};
-use nexora::node::{dev, now_ms, rpc, GenesisFile, Node};
+use nexora::node::{dev, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, SharedChain};
 use nexora::storage::{RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
 use nexora::types::transaction::TransactionBuilder;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_RPC: &str = "http://127.0.0.1:8545";
 
@@ -64,6 +67,15 @@ struct RunArgs {
     /// JSON-RPC listen address.
     #[arg(long, default_value = "127.0.0.1:8545")]
     rpc_addr: SocketAddr,
+
+    /// Peer-to-peer listen address.
+    #[arg(long, default_value = "/ip4/0.0.0.0/tcp/30333")]
+    p2p_listen: Multiaddr,
+
+    /// A peer to stay connected to (repeatable), e.g.
+    /// /ip4/10.0.0.2/tcp/30333/p2p/12D3KooW…
+    #[arg(long = "peer")]
+    peers: Vec<Multiaddr>,
 }
 
 #[derive(Subcommand)]
@@ -97,6 +109,21 @@ enum Command {
         gas_price: u64,
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
+    },
+    /// Create a multi-validator network that runs on this machine.
+    Testnet {
+        /// Number of validators.
+        #[arg(long, default_value_t = 4)]
+        validators: usize,
+        /// Output directory.
+        #[arg(long, default_value = "testnet")]
+        out: PathBuf,
+        /// First node's p2p port; node i listens on this + i.
+        #[arg(long, default_value_t = 30333)]
+        p2p_port: u16,
+        /// First node's RPC port; node i serves on this + i.
+        #[arg(long, default_value_t = 8545)]
+        rpc_port: u16,
     },
     /// Run the deterministic consensus simulator over many random seeds.
     Simulate {
@@ -139,6 +166,12 @@ fn main() -> ExitCode {
                 gas_price,
                 rpc,
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
+            Some(Command::Testnet {
+                validators,
+                out,
+                p2p_port,
+                rpc_port,
+            }) => testnet(&out, validators, p2p_port, rpc_port),
             Some(Command::Simulate {
                 seed,
                 seeds,
@@ -234,16 +267,32 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         println!();
     }
 
-    let node = Node::new(chain, key);
-    let (rpc_handle, rpc_addr) = rpc::start(args.rpc_addr, node.chain())
+    let driver_config =
+        DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
+    let chain: SharedChain<_> = Arc::new(Mutex::new(chain));
+    let driver = Driver::new(chain.clone(), key, driver_config);
+
+    let (gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (rpc_handle, rpc_addr) = rpc::start(args.rpc_addr, chain, Some(gossip_tx))
         .await
         .map_err(|e| format!("cannot start RPC on {}: {e}", args.rpc_addr))?;
     log::info!("JSON-RPC listening on http://{rpc_addr}");
 
-    node.run(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
+    let identity = load_or_create_identity(&data_dir.join("node.key"))?;
+    let network = NetworkConfig {
+        identity,
+        listen: vec![args.p2p_listen.clone()],
+        peers: args.peers.clone(),
+    };
+    let (service, _) = NetworkService::start(network, driver)
+        .await
+        .map_err(|e| format!("cannot start p2p on {}: {e}", args.p2p_listen))?;
+    log::info!("node id {}", service.local_peer_id());
+    service
+        .run(gossip_rx, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
 
     log::info!("shutting down");
     let _ = rpc_handle.stop();
@@ -424,4 +473,51 @@ fn simulate(
         summary.failures.len(),
         summary.runs
     ))
+}
+
+fn testnet(out: &Path, validators: usize, p2p_port: u16, rpc_port: u16) -> Result<(), String> {
+    let net = testnet::generate(out, validators, p2p_port, rpc_port, now_ms())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let quote = |arg: &str| {
+        if arg.contains(' ') {
+            format!("\"{arg}\"")
+        } else {
+            arg.to_string()
+        }
+    };
+    // POSIX shells treat `\` as an escape; Windows accepts `/` too.
+    let sh_quote = |arg: &str| format!("'{}'", arg.replace('\\', "/").replace('\'', "'\\''"));
+    for (i, node) in net.nodes.iter().enumerate() {
+        let args = net.node_args(i);
+        let exe = exe.display().to_string();
+        let cmd_line = std::iter::once(exe.as_str())
+            .chain(args.iter().map(String::as_str))
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sh_line = std::iter::once(exe.as_str())
+            .chain(args.iter().map(String::as_str))
+            .map(sh_quote)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let cmd = out.join(format!("run-node{i}.cmd"));
+        std::fs::write(&cmd, format!("@echo off\r\n{cmd_line}\r\n")).map_err(|e| e.to_string())?;
+        let sh = out.join(format!("run-node{i}.sh"));
+        std::fs::write(&sh, format!("#!/bin/sh\nexec {sh_line}\n")).map_err(|e| e.to_string())?;
+        println!(
+            "node{i}: {} in {}, p2p {}, rpc http://{}",
+            node.address,
+            node.cluster.name(),
+            node.p2p_addr,
+            node.rpc_addr
+        );
+    }
+    println!();
+    println!("genesis    : {}", net.genesis.display());
+    println!("faucet key : {}", net.faucet_key.display());
+    println!(
+        "start each node in its own terminal: {}",
+        out.join("run-node<i>.cmd (or .sh)").display()
+    );
+    Ok(())
 }

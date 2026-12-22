@@ -17,7 +17,7 @@ use crate::validators::ValidatorSet;
 use std::collections::{HashMap, HashSet};
 
 /// BFT vote phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum VoteType {
     Prevote,
     Precommit,
@@ -53,7 +53,7 @@ pub fn vote_sign_bytes(
 }
 
 /// A signed BFT vote.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Vote {
     pub vote_type: VoteType,
     pub height: u64,

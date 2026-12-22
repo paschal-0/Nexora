@@ -1,0 +1,734 @@
+//! The consensus driver: runs the P2 state machine against the real chain.
+//!
+//! [`Driver`] owns a [`ConsensusState`] and does everything the state machine
+//! leaves to its caller, exactly as `consensus::sim` does in-process:
+//!
+//! - **Authenticates** every proposal and vote against the validator set
+//!   before the machine sees it.
+//! - **Validates** proposed blocks with the chain, building ours when we lead.
+//! - **Runs timers** and paces heights: after a commit it waits
+//!   `commit_wait_ms` before starting the next height, which sets block time.
+//! - **Gossips**: it re-sends its messages for the current and previous round
+//!   and its proof of lock, and announces its height.
+//! - **Syncs**: a node that falls behind fetches blocks with their commits.
+//!
+//! It does no I/O. Inputs are method calls stamped with the current time;
+//! outputs are [`Outbound`] messages the caller delivers. The network service
+//! (`node::network`) and the in-memory test network both drive it this way.
+//! `P` identifies a peer, whatever the transport calls it.
+//!
+//! ## Slots and rounds
+//!
+//! Round `r` of the next height is proposed by the PoRA leader of slot
+//! `tip.slot + 1 + r` (see `Blockchain::leader_for_round`): a failed round
+//! hands over to the next slot's leader.
+
+use crate::chain::Blockchain;
+use crate::consensus::machine::{
+    Action, ConsensusConfig, ConsensusState, Event, Message, Proposal, ProposerSchedule, Timeout,
+    VoterSet,
+};
+use crate::consensus::Vote;
+use crate::crypto::{Hash, PrivateKey, PublicKey, Signature};
+use crate::node::runtime::SharedChain;
+use crate::storage::Storage;
+use crate::types::block::{Block, CommitInfo};
+use crate::types::transaction::SignedTransaction;
+use crate::types::validator::ValidatorId;
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fmt::Debug;
+use std::hash::Hash as StdHash;
+use std::sync::{Mutex, MutexGuard};
+
+/// Most blocks one sync response carries.
+pub const MAX_SYNC_BLOCKS: u32 = 64;
+
+/// Proposals for the height after next that we hold until we get there.
+const MAX_EARLY_MESSAGES: usize = 256;
+
+// ── Wire types ──────────────────────────────────────────────────────────────
+
+/// Gossip between nodes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum NetMessage {
+    /// A proposal, with the block it proposes.
+    Proposal {
+        proposal: Proposal,
+        block: Block,
+    },
+    Vote(Vote),
+    /// A proof of lock (see `consensus::machine::Event::Polka`).
+    Polka {
+        proposal: Proposal,
+        block: Block,
+        prevotes: Vec<Vote>,
+    },
+    /// The sender's last committed height.
+    Status {
+        height: u64,
+    },
+    Transaction(SignedTransaction),
+}
+
+impl NetMessage {
+    fn round(&self) -> Option<u32> {
+        match self {
+            NetMessage::Proposal { proposal, .. } | NetMessage::Polka { proposal, .. } => {
+                Some(proposal.round)
+            }
+            NetMessage::Vote(vote) => Some(vote.round),
+            _ => None,
+        }
+    }
+}
+
+/// Ask a peer for committed blocks starting at `from_height`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncRequest {
+    pub from_height: u64,
+    pub max_blocks: u32,
+}
+
+/// Committed blocks in height order. Each block's commit is in the next
+/// block's `last_commit`; `commit` proves the last one.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SyncResponse {
+    pub blocks: Vec<Block>,
+    pub commit: Option<CommitInfo>,
+}
+
+/// What the driver wants sent.
+#[derive(Debug, Clone)]
+pub enum Outbound<P> {
+    Broadcast(NetMessage),
+    Send(P, NetMessage),
+    Sync(P, SyncRequest),
+}
+
+// ── Configuration ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverConfig {
+    pub consensus: ConsensusConfig,
+    /// Pause after a commit before the next height starts: the block time.
+    pub commit_wait_ms: u64,
+    pub gossip_interval_ms: u64,
+    /// Sync from a peer that is exactly one height ahead only once we have
+    /// been stuck this long (one height ahead is normal: it committed first).
+    pub sync_patience_ms: u64,
+}
+
+impl DriverConfig {
+    /// Timeouts derived from the chain's slot duration.
+    pub fn for_chain(chain_id: &str, slot_duration_ms: u64) -> Self {
+        let slot = slot_duration_ms.max(100);
+        DriverConfig {
+            consensus: ConsensusConfig {
+                chain_id: chain_id.to_string(),
+                timeout_propose_ms: slot,
+                timeout_propose_delta_ms: slot / 2,
+                timeout_prevote_ms: slot / 2,
+                timeout_prevote_delta_ms: slot / 4,
+                timeout_precommit_ms: slot / 2,
+                timeout_precommit_delta_ms: slot / 4,
+            },
+            commit_wait_ms: slot,
+            gossip_interval_ms: (slot / 2).clamp(100, 1_000),
+            sync_patience_ms: slot * 4,
+        }
+    }
+}
+
+// ── Proposer schedule ───────────────────────────────────────────────────────
+
+/// PoRA proposer for `(height, round)`, read from the chain and cached.
+struct PoraSchedule<S: Storage> {
+    chain: SharedChain<S>,
+    cache: Mutex<(u64, HashMap<u32, Option<ValidatorId>>)>,
+}
+
+impl<S: Storage + Send + 'static> ProposerSchedule for PoraSchedule<S> {
+    fn proposer(&self, height: u64, round: u32, _voters: &VoterSet) -> Option<ValidatorId> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != height {
+            *cache = (height, HashMap::new());
+        }
+        if let Some(leader) = cache.1.get(&round) {
+            return *leader;
+        }
+        let chain = self.chain.lock().unwrap_or_else(|e| e.into_inner());
+        if chain.height() + 1 != height {
+            // Not our next height: don't cache a guess.
+            return None;
+        }
+        let leader = chain.leader_for_round(round);
+        drop(chain);
+        cache.1.insert(round, leader);
+        leader
+    }
+}
+
+// ── Driver ──────────────────────────────────────────────────────────────────
+
+pub struct Driver<S: Storage, P> {
+    chain: SharedChain<S>,
+    key: Option<PrivateKey>,
+    machine: ConsensusState,
+    config: DriverConfig,
+
+    /// Blocks proposed at the current height, by hash.
+    blocks: HashMap<Hash, Block>,
+    validity: HashMap<Hash, bool>,
+    /// Digests of messages whose signatures we already checked.
+    verified: HashSet<Hash>,
+    /// Proposals for a later height, replayed when we get there.
+    early: Vec<(P, NetMessage)>,
+    /// A decision whose block we have not received yet.
+    pending_commit: Option<CommitInfo>,
+
+    timers: BinaryHeap<Reverse<(u64, u64, Timeout)>>,
+    timer_seq: u64,
+    /// When the next height starts (during the commit wait).
+    next_height_at: Option<u64>,
+    next_gossip: u64,
+    /// Our messages at the current height.
+    sent: Vec<NetMessage>,
+
+    peer_heights: HashMap<P, u64>,
+    height_since: u64,
+    sync_in_flight: Option<u64>,
+
+    outbox: Vec<Outbound<P>>,
+}
+
+impl<S, P> Driver<S, P>
+where
+    S: Storage + Send + 'static,
+    P: Clone + Eq + StdHash + Debug,
+{
+    /// `key` is our validator key, or `None` for a node that follows
+    /// consensus without voting.
+    pub fn new(chain: SharedChain<S>, key: Option<PrivateKey>, config: DriverConfig) -> Self {
+        let schedule = PoraSchedule {
+            chain: chain.clone(),
+            cache: Mutex::new((0, HashMap::new())),
+        };
+        let machine = ConsensusState::new(
+            config.consensus.clone(),
+            key.clone(),
+            std::sync::Arc::new(schedule),
+        );
+        Driver {
+            chain,
+            key,
+            machine,
+            config,
+            blocks: HashMap::new(),
+            validity: HashMap::new(),
+            verified: HashSet::new(),
+            early: Vec::new(),
+            pending_commit: None,
+            timers: BinaryHeap::new(),
+            timer_seq: 0,
+            next_height_at: None,
+            next_gossip: 0,
+            sent: Vec::new(),
+            peer_heights: HashMap::new(),
+            height_since: 0,
+            sync_in_flight: None,
+            outbox: Vec::new(),
+        }
+    }
+
+    pub fn chain(&self) -> SharedChain<S> {
+        self.chain.clone()
+    }
+
+    pub fn machine(&self) -> &ConsensusState {
+        &self.machine
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Blockchain<S>> {
+        self.chain.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Begin consensus on the height after our tip.
+    pub fn start(&mut self, now: u64) {
+        self.height_since = now;
+        self.start_next_height(now);
+    }
+
+    /// Messages to deliver, in order.
+    pub fn take_outbox(&mut self) -> Vec<Outbound<P>> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// The earliest time `tick` has work to do.
+    pub fn next_wakeup(&self) -> u64 {
+        let timer = self.timers.peek().map(|Reverse((at, _, _))| *at);
+        [timer, self.next_height_at, Some(self.next_gossip)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+
+    /// A new peer: tell it where we are.
+    pub fn peer_connected(&mut self, peer: P) {
+        let height = self.lock().height();
+        self.outbox
+            .push(Outbound::Send(peer, NetMessage::Status { height }));
+    }
+
+    pub fn peer_disconnected(&mut self, peer: &P) {
+        self.peer_heights.remove(peer);
+    }
+
+    /// Add a transaction to our mempool and gossip it.
+    pub fn submit_transaction(&mut self, tx: SignedTransaction) -> Result<Hash, String> {
+        let hash = self.lock().add_transaction(tx.clone())?;
+        self.outbox
+            .push(Outbound::Broadcast(NetMessage::Transaction(tx)));
+        Ok(hash)
+    }
+
+    /// Forward a transaction already in our mempool (accepted by RPC).
+    pub fn gossip_transaction(&mut self, tx: SignedTransaction) {
+        self.outbox
+            .push(Outbound::Broadcast(NetMessage::Transaction(tx)));
+    }
+
+    /// Fire due timers, start the next height, gossip, and sync if behind.
+    pub fn tick(&mut self, now: u64) {
+        while let Some(Reverse((at, _, timeout))) = self.timers.peek().copied() {
+            if at > now {
+                break;
+            }
+            self.timers.pop();
+            self.step(now, Event::Timeout(timeout));
+        }
+        if self.next_height_at.is_some_and(|at| at <= now) {
+            self.start_next_height(now);
+        }
+        if now >= self.next_gossip {
+            self.gossip();
+            self.next_gossip = now + self.config.gossip_interval_ms;
+        }
+        self.maybe_sync(now);
+    }
+
+    // ── Incoming ────────────────────────────────────────────────────────────
+
+    pub fn handle_message(&mut self, now: u64, from: P, msg: NetMessage) {
+        match msg {
+            NetMessage::Status { height } => {
+                self.peer_heights.insert(from, height);
+                self.maybe_sync(now);
+            }
+            NetMessage::Transaction(tx) => {
+                // Duplicates and invalid transactions are simply refused.
+                let _ = self.lock().add_transaction(tx);
+            }
+            NetMessage::Vote(vote) => {
+                if self.vote_is_authentic(&vote) {
+                    self.step(now, Event::Vote(vote));
+                }
+            }
+            NetMessage::Proposal { proposal, block } => {
+                let next = self.lock().height() + 1;
+                if proposal.height > next {
+                    self.hold_early(from, NetMessage::Proposal { proposal, block });
+                    return;
+                }
+                if proposal.height < next
+                    || block.hash() != proposal.block_hash
+                    || !self.proposal_is_authentic(&proposal)
+                {
+                    return;
+                }
+                let valid = self.check_proposed_block(now, &proposal, &block);
+                self.remember_block(now, block);
+                self.step(now, Event::Proposal { proposal, valid });
+            }
+            NetMessage::Polka {
+                proposal,
+                block,
+                prevotes,
+            } => {
+                let next = self.lock().height() + 1;
+                if proposal.height > next {
+                    let msg = NetMessage::Polka {
+                        proposal,
+                        block,
+                        prevotes,
+                    };
+                    self.hold_early(from, msg);
+                    return;
+                }
+                if proposal.height < next
+                    || block.hash() != proposal.block_hash
+                    || !self.proposal_is_authentic(&proposal)
+                    || !prevotes.clone().iter().all(|v| self.vote_is_authentic(v))
+                {
+                    return;
+                }
+                let valid = self.check_proposed_block(now, &proposal, &block);
+                self.remember_block(now, block);
+                self.step(
+                    now,
+                    Event::Polka {
+                        proposal,
+                        valid,
+                        prevotes,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Serve a peer's sync request from our chain.
+    pub fn handle_sync_request(&self, request: &SyncRequest) -> SyncResponse {
+        let chain = self.lock();
+        let tip = chain.height();
+        let first = request.from_height.max(1);
+        if first > tip {
+            return SyncResponse::default();
+        }
+        let count = request.max_blocks.clamp(1, MAX_SYNC_BLOCKS) as u64;
+        let last = tip.min(first + count - 1);
+        let mut blocks = Vec::new();
+        for height in first..=last {
+            match chain.block_by_height(height) {
+                Ok(Some(block)) => blocks.push(block),
+                _ => break,
+            }
+        }
+        let Some(last_block) = blocks.last() else {
+            return SyncResponse::default();
+        };
+        let last_height = last_block.header.height;
+        let commit = if last_height == tip {
+            chain.tip_commit().cloned()
+        } else {
+            chain
+                .block_by_height(last_height + 1)
+                .ok()
+                .flatten()
+                .and_then(|b| b.last_commit)
+        };
+        SyncResponse { blocks, commit }
+    }
+
+    /// Import synced blocks. A block is imported only together with a
+    /// verified commit for it, so sync can never put an undecided block on
+    /// our chain.
+    pub fn handle_sync_response(&mut self, now: u64, response: SyncResponse) {
+        self.sync_in_flight = None;
+        let before = self.lock().height();
+        let count = response.blocks.len();
+        for (i, block) in response.blocks.iter().enumerate() {
+            let commit = if i + 1 < count {
+                response.blocks[i + 1].last_commit.clone()
+            } else {
+                response.commit.clone()
+            };
+            let Some(commit) = commit else { break };
+            if !self.import_committed(now, block.clone(), commit) {
+                break;
+            }
+        }
+        let after = self.lock().height();
+        if after > before {
+            log::info!("synced heights {}..={}", before + 1, after);
+            self.start_next_height(now);
+        }
+    }
+
+    // ── Machine plumbing ────────────────────────────────────────────────────
+
+    fn step(&mut self, now: u64, event: Event) {
+        let mut work: std::collections::VecDeque<Action> = self.machine.step(now, event).into();
+        while let Some(action) = work.pop_front() {
+            match action {
+                Action::Broadcast(Message::Vote(vote)) => {
+                    let msg = NetMessage::Vote(vote);
+                    self.sent.push(msg.clone());
+                    self.outbox.push(Outbound::Broadcast(msg));
+                }
+                Action::Broadcast(Message::Proposal(proposal)) => {
+                    let Some(block) = self.blocks.get(&proposal.block_hash).cloned() else {
+                        log::error!("proposing a block we do not hold: {}", proposal.block_hash);
+                        continue;
+                    };
+                    let msg = NetMessage::Proposal { proposal, block };
+                    self.sent.push(msg.clone());
+                    self.outbox.push(Outbound::Broadcast(msg));
+                }
+                Action::RequestValue { height, round } => {
+                    let Some(key) = &self.key else { continue };
+                    let built = self.lock().propose_block(key, round, now);
+                    match built {
+                        Ok(block) => {
+                            let block_hash = block.hash();
+                            log::debug!(
+                                "proposing block {block_hash} at height {height} round {round}"
+                            );
+                            self.validity.insert(block_hash, true);
+                            self.remember_block(now, block);
+                            work.extend(self.machine.step(
+                                now,
+                                Event::ProposeValue {
+                                    height,
+                                    round,
+                                    block_hash,
+                                },
+                            ));
+                        }
+                        Err(err) => log::warn!("cannot propose at round {round}: {err}"),
+                    }
+                }
+                Action::SetTimer { timeout, after_ms } => {
+                    self.timer_seq += 1;
+                    self.timers
+                        .push(Reverse((now + after_ms, self.timer_seq, timeout)));
+                }
+                Action::Commit {
+                    height,
+                    block_hash,
+                    commit,
+                } => match self.blocks.get(&block_hash).cloned() {
+                    Some(block) => {
+                        if self.import_committed(now, block, commit) {
+                            self.next_height_at = Some(now + self.config.commit_wait_ms);
+                        }
+                    }
+                    None => {
+                        log::info!("decided height {height} without its block; syncing it");
+                        self.pending_commit = Some(commit);
+                        self.request_sync(now, true);
+                    }
+                },
+                Action::Equivocation(evidence) => {
+                    log::warn!("validator {:?} equivocated", evidence.offender());
+                }
+            }
+        }
+    }
+
+    /// Apply `block` with its verified `commit` if it is our next block.
+    fn import_committed(&mut self, now: u64, block: Block, commit: CommitInfo) -> bool {
+        let mut chain = self.lock();
+        if block.header.height != chain.height() + 1 || commit.block_hash != block.hash() {
+            return false;
+        }
+        let height = block.header.height;
+        let txs = block.transactions.len();
+        let round = commit.round;
+        // `apply_block` checks the parent commit inside `block`; the block's
+        // own commit is checked by `record_commit`. A block whose commit
+        // fails is still the valid next block, but we only take it decided.
+        if let Err(err) =
+            crate::consensus::verify_commit(&commit, &chain.config.chain_id, &chain.validators)
+        {
+            log::warn!("refusing block {height}: bad commit: {err}");
+            return false;
+        }
+        // Fully validated, but not against our clock: a block with a quorum
+        // commit is decided, and refusing it because our clock disagrees
+        // would stall us for good. Clock drift is checked when voting
+        // (`check_proposed_block`), which is where it matters.
+        if let Err(err) = chain.apply_block(block) {
+            log::warn!("refusing block {height}: {err}");
+            return false;
+        }
+        if let Err(err) = chain.record_commit(commit) {
+            log::error!("block {height} applied but its commit was refused: {err}");
+            return false;
+        }
+        drop(chain);
+        log::info!("finalized height {height} (round {round}, {txs} txs)");
+        self.height_since = now;
+        self.pending_commit = None;
+        self.outbox
+            .push(Outbound::Broadcast(NetMessage::Status { height }));
+        true
+    }
+
+    fn start_next_height(&mut self, now: u64) {
+        self.next_height_at = None;
+        self.sent.clear();
+        self.timers.clear();
+        self.verified.clear();
+        let (height, voters) = {
+            let chain = self.lock();
+            (
+                chain.height() + 1,
+                VoterSet::from_validator_set(&chain.validators),
+            )
+        };
+        // Proposals for this height may have arrived during the commit wait.
+        self.blocks.retain(|_, b| b.header.height == height);
+        let blocks = &self.blocks;
+        self.validity.retain(|hash, _| blocks.contains_key(hash));
+        self.step(now, Event::NewHeight { height, voters });
+        let early = std::mem::take(&mut self.early);
+        for (from, msg) in early {
+            self.handle_message(now, from, msg);
+        }
+    }
+
+    // ── Checks ──────────────────────────────────────────────────────────────
+
+    fn public_key(&self, id: &ValidatorId) -> Option<PublicKey> {
+        self.lock().validators.get(id).map(|v| v.public_key)
+    }
+
+    /// Verify a signature once: gossip repeats messages, and Ed25519
+    /// verification dominates the cost of handling them. The digest covers
+    /// the signed bytes, the signature and the signer, so a known signature
+    /// cannot vouch for different content.
+    fn verify_once(&mut self, signer: &ValidatorId, bytes: Vec<u8>, sig: &Signature) -> bool {
+        let signed_len = bytes.len();
+        let mut material = bytes;
+        material.extend_from_slice(&sig.to_bytes());
+        material.extend_from_slice(&signer.0 .0);
+        let digest = Hash::compute(&material);
+        if self.verified.contains(&digest) {
+            return true;
+        }
+        let ok = self
+            .public_key(signer)
+            .is_some_and(|key| key.verify(&material[..signed_len], sig));
+        if ok {
+            self.verified.insert(digest);
+        }
+        ok
+    }
+
+    fn vote_is_authentic(&mut self, vote: &Vote) -> bool {
+        let bytes = vote.sign_bytes(&self.config.consensus.chain_id);
+        self.verify_once(&vote.validator, bytes, &vote.signature)
+    }
+
+    fn proposal_is_authentic(&mut self, proposal: &Proposal) -> bool {
+        let bytes = proposal.sign_bytes(&self.config.consensus.chain_id);
+        self.verify_once(&proposal.proposer, bytes, &proposal.signature)
+    }
+
+    /// Is `block` a valid proposal in `proposal.round`? A fresh block must be
+    /// for that round's slot; a re-proposed one (with a proof of lock) was
+    /// built in an earlier round, so its slot may be earlier.
+    fn check_proposed_block(&mut self, now: u64, proposal: &Proposal, block: &Block) -> bool {
+        let hash = block.hash();
+        let chain = self.lock();
+        let round_slot = chain.slot_for_round(proposal.round);
+        let slot_ok = match proposal.pol_round {
+            None => block.header.slot == round_slot,
+            Some(_) => block.header.slot <= round_slot,
+        };
+        let drift_ok = block.header.timestamp <= now + chain.config.slot_duration_ms;
+        let cached = self.validity.get(&hash).copied();
+        let valid = slot_ok
+            && drift_ok
+            && cached.unwrap_or_else(|| match chain.validate_block(block) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::debug!("invalid proposal {hash}: {err}");
+                    false
+                }
+            });
+        drop(chain);
+        if cached.is_none() && slot_ok && drift_ok {
+            self.validity.insert(hash, valid);
+        }
+        valid
+    }
+
+    /// Keep a proposed block; if it is the one we already decided, apply it.
+    fn remember_block(&mut self, now: u64, block: Block) {
+        let hash = block.hash();
+        if self
+            .pending_commit
+            .as_ref()
+            .is_some_and(|c| c.block_hash == hash)
+        {
+            let commit = self.pending_commit.take().expect("checked");
+            if self.import_committed(now, block, commit) {
+                self.next_height_at = Some(now + self.config.commit_wait_ms);
+            }
+            return;
+        }
+        self.blocks.insert(hash, block);
+    }
+
+    fn hold_early(&mut self, from: P, msg: NetMessage) {
+        if self.early.len() < MAX_EARLY_MESSAGES {
+            self.early.push((from, msg));
+        }
+    }
+
+    // ── Gossip and sync ─────────────────────────────────────────────────────
+
+    fn gossip(&mut self) {
+        let round = self.machine.round();
+        let resend: Vec<NetMessage> = self
+            .sent
+            .iter()
+            .filter(|m| m.round().is_some_and(|r| r + 1 >= round))
+            .cloned()
+            .collect();
+        for msg in resend {
+            self.outbox.push(Outbound::Broadcast(msg));
+        }
+        if let Some((proposal, prevotes)) = self.machine.proof_of_lock() {
+            if let Some(block) = self.blocks.get(&proposal.block_hash).cloned() {
+                self.outbox.push(Outbound::Broadcast(NetMessage::Polka {
+                    proposal,
+                    block,
+                    prevotes,
+                }));
+            }
+        }
+        let height = self.lock().height();
+        self.outbox
+            .push(Outbound::Broadcast(NetMessage::Status { height }));
+    }
+
+    fn maybe_sync(&mut self, now: u64) {
+        let ours = self.lock().height();
+        let behind = self.peer_heights.values().any(|h| *h > ours + 1)
+            || (self.peer_heights.values().any(|h| *h > ours)
+                && now >= self.height_since + self.config.sync_patience_ms);
+        if behind {
+            self.request_sync(now, false);
+        }
+    }
+
+    fn request_sync(&mut self, now: u64, urgent: bool) {
+        if self
+            .sync_in_flight
+            .is_some_and(|since| now < since + 2 * self.config.gossip_interval_ms.max(500))
+        {
+            return;
+        }
+        let ours = self.lock().height();
+        // The most advanced peer, or any peer if we only need one block.
+        let peer = self
+            .peer_heights
+            .iter()
+            .filter(|(_, h)| urgent || **h > ours)
+            .max_by_key(|(_, h)| **h)
+            .map(|(p, _)| p.clone());
+        let Some(peer) = peer else { return };
+        self.sync_in_flight = Some(now);
+        self.outbox.push(Outbound::Sync(
+            peer,
+            SyncRequest {
+                from_height: ours + 1,
+                max_blocks: MAX_SYNC_BLOCKS,
+            },
+        ));
+    }
+}

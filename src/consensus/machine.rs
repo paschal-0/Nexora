@@ -173,7 +173,7 @@ pub fn proposal_sign_bytes(
 }
 
 /// A signed block proposal for `(height, round)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Proposal {
     pub height: u64,
     pub round: u32,

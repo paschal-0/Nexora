@@ -1,15 +1,18 @@
-//! The Nexora node: genesis files, the slot-driven block producer, and the
-//! JSON-RPC API.
+//! The Nexora node: genesis files, the consensus driver, the peer-to-peer
+//! network and the JSON-RPC API.
 //!
-//! Single-process for now. With one validator, the node commits its own
-//! blocks. With several, it needs the P3 network to collect precommits from
-//! the others.
+//! `consensus` runs the P2 state machine against the chain with no I/O;
+//! `network` connects it to peers over libp2p.
 
+pub mod consensus;
 pub mod dev;
 pub mod format;
 pub mod genesis_file;
+pub mod network;
 pub mod rpc;
 mod runtime;
+pub mod testnet;
 
+pub use consensus::{Driver, DriverConfig, NetMessage, Outbound, SyncRequest, SyncResponse};
 pub use genesis_file::GenesisFile;
-pub use runtime::{now_ms, Node, SharedChain, TickOutcome};
+pub use runtime::{now_ms, SharedChain};

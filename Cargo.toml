@@ -30,6 +30,20 @@ redb = "5"
 clap = { version = "4", features = ["derive"] }
 jsonrpsee = { version = "0.26", features = ["server", "http-client"] }
 
+# Peer-to-peer networking
+libp2p = { version = "0.57", features = [
+    "tokio",
+    "tcp",
+    "noise",
+    "yamux",
+    "identify",
+    "request-response",
+    "json",
+    "macros",
+    "ed25519",
+] }
+futures = "0.3"
+
 [features]
 default = []
 rocksdb-storage = ["dep:rocksdb"]
@@ -37,3 +51,9 @@ rocksdb-storage = ["dep:rocksdb"]
 [dev-dependencies]
 assert_matches = "1"
 tempfile = "3"
+
+# Optimise dependencies (crypto, hashing, storage) even in dev builds: tests
+# that run consensus over many blocks are dominated by them. Our own crate
+# stays at opt-level 0 so rebuilds remain fast.
+[profile.dev.package."*"]
+opt-level = 2

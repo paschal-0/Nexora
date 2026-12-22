@@ -348,17 +348,59 @@ impl<S: Storage> Blockchain<S> {
         Ok(())
     }
 
+    /// The slot whose PoRA leader proposes in BFT `round` of the next
+    /// height: a failed round hands over to the next slot's leader.
+    pub fn slot_for_round(&self, round: u32) -> u64 {
+        self.tip()
+            .header
+            .slot
+            .saturating_add(1)
+            .saturating_add(round as u64)
+    }
+
+    /// The validator that proposes in BFT `round` of the next height.
+    pub fn leader_for_round(&self, round: u32) -> Option<ValidatorId> {
+        self.expected_producer(self.slot_for_round(round))
+            .map(|(_, id)| id)
+    }
+
+    /// Build the block we propose in `round` of the next height. Its
+    /// timestamp is `now_ms`, nudged past the parent's if clocks disagree.
+    pub fn propose_block(
+        &self,
+        producer_key: &PrivateKey,
+        round: u32,
+        now_ms: u64,
+    ) -> Result<Block, String> {
+        let timestamp = now_ms.max(self.tip().header.timestamp + 1);
+        self.produce_block(producer_key, self.slot_for_round(round), timestamp)
+    }
+
+    /// Build a block for the wall-clock slot containing `timestamp`.
     pub fn produce_next_block(
         &self,
         producer_key: &PrivateKey,
         timestamp: u64,
     ) -> Result<Block, String> {
-        let public_key = producer_key.public_key();
-        let producer = ValidatorId::from_address(Address::from_public_key(&public_key));
-        let height = self.height() + 1;
         let slot = self
             .slot_at(timestamp)
             .ok_or_else(|| "Timestamp is before genesis".to_string())?;
+        self.produce_block(producer_key, slot, timestamp)
+    }
+
+    /// Build the next block for `slot`, if `producer_key` leads it.
+    pub fn produce_block(
+        &self,
+        producer_key: &PrivateKey,
+        slot: u64,
+        timestamp: u64,
+    ) -> Result<Block, String> {
+        let public_key = producer_key.public_key();
+        let producer = ValidatorId::from_address(Address::from_public_key(&public_key));
+        let height = self.height() + 1;
+        if timestamp <= self.tip().header.timestamp {
+            return Err("Timestamp is not after the tip's timestamp".to_string());
+        }
         if slot <= self.tip().header.slot {
             return Err("Slot is not after the tip's slot".to_string());
         }
@@ -511,8 +553,11 @@ impl<S: Storage> Blockchain<S> {
         if header.slot <= tip.header.slot {
             return Err("Block slot must be after its parent's slot".to_string());
         }
-        if self.slot_at(header.timestamp) != Some(header.slot) {
-            return Err("Block timestamp is outside its slot".to_string());
+        // Slots are leader-election ticks (one per BFT round), not wall-clock
+        // windows; timestamps only have to move forward. `import_block`
+        // bounds how far ahead of our clock they may be.
+        if header.timestamp <= tip.header.timestamp {
+            return Err("Block timestamp must be after its parent's".to_string());
         }
         if block.transactions.len() > self.config.max_txs_per_block {
             return Err("Block has too many transactions".to_string());
@@ -960,16 +1005,35 @@ mod tests {
     }
 
     #[test]
-    fn test_reject_timestamp_outside_slot() {
+    fn test_reject_timestamp_not_after_parent() {
         let net = Net::single();
         let mut block = net.produce(3);
-        block.header.timestamp = net.chain.slot_start(4);
+        block.header.timestamp = net.chain.tip().header.timestamp;
         resign(&mut block, &net.validators[0]);
         assert!(net
             .chain
             .validate_block(&block)
             .unwrap_err()
-            .contains("outside its slot"));
+            .contains("after its parent"));
+    }
+
+    #[test]
+    fn test_rounds_map_to_consecutive_slots() {
+        let mut net = Net::new(&[ClusterId::AFRICA, ClusterId::EUROPE, ClusterId::ASIA]);
+        net.advance(1);
+        net.finalize_tip();
+        let tip_slot = net.chain.tip().header.slot;
+        for round in 0..6 {
+            let slot = net.chain.slot_for_round(round);
+            assert_eq!(slot, tip_slot + 1 + round as u64);
+            let leader = net.chain.leader_for_round(round).unwrap();
+            let key = net.producer_key(slot).clone();
+            assert_eq!(ValidatorId::from_address(addr_of(&key)), leader);
+            let block = net.chain.propose_block(&key, round, 1).unwrap();
+            assert_eq!(block.header.slot, slot);
+            assert!(block.header.timestamp > net.chain.tip().header.timestamp);
+            net.chain.validate_block(&block).unwrap();
+        }
     }
 
     #[test]

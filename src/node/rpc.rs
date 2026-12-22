@@ -16,6 +16,7 @@ use super::format::{
     hex0x, parse_address, parse_base_units, parse_hash, parse_hex_bytes, parse_public_key,
     parse_signature,
 };
+use super::network::TxGossip;
 use super::SharedChain;
 use crate::chain::Blockchain;
 use crate::execution::TransactionReceipt;
@@ -276,7 +277,9 @@ fn block_json<S: Storage>(
 }
 
 /// Build the RPC method table over a shared chain.
-pub fn rpc_module<S>(chain: SharedChain<S>) -> RpcModule<SharedChain<S>>
+/// `gossip`, when given, receives every transaction `nexora_sendTransaction`
+/// accepts, so the network service can forward it to peers.
+pub fn rpc_module<S>(chain: SharedChain<S>, gossip: Option<TxGossip>) -> RpcModule<SharedChain<S>>
 where
     S: Storage + Send + 'static,
 {
@@ -348,11 +351,16 @@ where
         .expect("unique method name");
 
     module
-        .register_method("nexora_sendTransaction", |params, chain, _| {
+        .register_method("nexora_sendTransaction", move |params, chain, _| {
             let json: TransactionJson = params.one()?;
             let tx = SignedTransaction::try_from(json).map_err(invalid_params)?;
-            let mut chain = lock(chain);
-            let hash = chain.add_transaction(tx).map_err(chain_error)?;
+            let hash = lock(chain)
+                .add_transaction(tx.clone())
+                .map_err(chain_error)?;
+            if let Some(gossip) = &gossip {
+                // The receiver only goes away at shutdown.
+                let _ = gossip.send(tx);
+            }
             Ok::<_, ErrorObjectOwned>(hash.to_hex_0x())
         })
         .expect("unique method name");
@@ -366,13 +374,14 @@ where
 pub async fn start<S>(
     addr: SocketAddr,
     chain: SharedChain<S>,
+    gossip: Option<TxGossip>,
 ) -> std::io::Result<(ServerHandle, SocketAddr)>
 where
     S: Storage + Send + 'static,
 {
     let server = Server::builder().build(addr).await?;
     let local_addr = server.local_addr()?;
-    Ok((server.start(rpc_module(chain)), local_addr))
+    Ok((server.start(rpc_module(chain, gossip)), local_addr))
 }
 
 #[cfg(test)]
