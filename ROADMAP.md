@@ -1,0 +1,447 @@
+# Nexora — Roadmap to a Live Cross-Region Network
+
+Supersedes the phase ordering in `implementation_plan.md.resolved`. The protocol
+design in that document still stands; what changes here is **sequence**, plus the
+parts that only become real once validators run on physical machines in different
+continents.
+
+---
+
+## 1. The sequencing change
+
+The original roadmap is: primitives → storage → consensus → networking → API →
+integration. That defers the two riskiest things — BFT correctness and real
+network conditions — to the last third of the project.
+
+That order fails predictably. In month 15 you finally run 16 nodes across four
+continents and discover (a) consensus deadlocks under partition and (b) the 2-second
+slot time is not physically achievable between Lagos and Singapore. Both findings
+invalidate work already built on top of them.
+
+**Replace it with a walking skeleton:** get a multi-node network producing and
+finalizing blocks end-to-end as early as possible, then deepen each layer. Every
+expensive assumption gets tested while it is still cheap to change.
+
+Concretely, two phases move much earlier:
+
+- **Consensus testing before consensus deployment.** Build the BFT state machine as
+  a pure function and drive it with a deterministic network simulator. A global
+  16-node network reproduces a partition bug about once a week. The simulator
+  reproduces it a thousand times a minute, from a seed, in CI.
+- **Cross-region deployment before feature completeness.** Stand up the real 16-VM
+  fleet at week 15, not week 60, running a deliberately incomplete protocol. The
+  purpose is to measure latency and operational reality, and to set slot timing
+  from data rather than from a guess.
+
+---
+
+## 2. Three decisions to settle before P0
+
+### 2.1 End state: permissionless or consortium?
+
+This is the single biggest branch point.
+
+- **Permissionless** (anyone can bond and validate) requires trustless region
+  attestation — Phase 6, the hardest and least proven part of the whole project.
+- **Consortium** (a known set of vetted operators per region) lets region membership
+  be handled by governance and legal attestation. Phase 6 shrinks from four weeks of
+  novel protocol work to a signed operator registry.
+
+You can ship consortium first and add attestation later without rework, provided
+the cluster-assignment interface is designed as a pluggable module from the start.
+Recommend doing exactly that.
+
+### 2.2 Who operates the VMs, and when that changes
+
+While you operate all 16 machines, Nexora is a **distributed testbed, not a
+decentralized network** — geographically distributed, but a single point of control.
+That is the correct stage 1. Just don't conflate the two.
+
+- Stage 1 (P4–P7): you run all validators. Devnet.
+- Stage 2 (P8): external operators, ≥2 per cluster, recruited per region. Testnet.
+- Stage 3: permissionless bonding with attestation and slashing. Mainnet.
+
+Decentralization is a recruiting and documentation problem, not a code problem.
+Budget real calendar time for it.
+
+### 2.3 Slot time
+
+See §5. The short answer: **change `slot_duration_ms` from 2000 to 3000 today.**
+
+---
+
+## 3. Phases
+
+### P0 — Foundations & determinism · 2 weeks
+
+Everything here is cheap now and catastrophic to retrofit after launch.
+
+- **Fix the build.** Neither toolchain currently links. Install VS Build Tools with
+  the "Desktop development with C++" workload and `rustup default stable-msvc`.
+  (The GNU toolchain fails for a different reason — no MinGW `dlltool.exe` — and
+  MSVC is better supported for RocksDB anyway.)
+- **CI from day one.** GitHub Actions on Linux + Windows: `cargo test`,
+  `cargo clippy -D warnings`, `cargo fmt --check`, `cargo deny check`.
+- **Purge `f64` from consensus.** `ClusterScore::compute_raw_score` and
+  `SlashReason::penalty_fraction` are floating point. Floating point is not
+  guaranteed bit-identical across platforms and compiler versions — two honest nodes
+  can compute different scores and fork the chain. Rewrite in integer basis points.
+- **Remove `StdRng` from the selection path.** `rand` explicitly does not guarantee
+  value-stability of `StdRng` across versions; a dependency bump would silently split
+  the network. Don't swap in another RNG — derive selection directly from the seed
+  hash: interpret the first 16 bytes as a big-endian `u128` and take
+  `target = seed % total_weight`. Zero dependency on any RNG's internals.
+- **Canonical encoding.** Define one `Encode` trait for all consensus-visible types.
+  Length-prefix every variable-length field. Ban `bincode` from consensus paths — its
+  output is configuration-dependent. Add a domain-separation tag per message type so
+  a transaction hash can never collide with a vote hash.
+- **Add `chain_id` to every signed payload.** A transaction signed on testnet
+  currently replays verbatim on mainnet.
+- **Fix quorum accounting.** `CommitInfo::has_quorum` counts signatures rather than
+  voting power and does not deduplicate validators — the existing test passes quorum
+  using the same address twice.
+- **Lock it down.** Property tests for encode/decode round-trips, plus a committed
+  `test_vectors.json` of known-good hashes that must never change.
+
+**Exit:** CI green on two platforms; golden test vectors committed and enforced.
+
+---
+
+### P1 — Node runtime & storage · 3 weeks
+
+Today every module works in isolation and nothing calls anything else. This phase
+makes it a program.
+
+- `Blockchain` struct: genesis loading, block import, head tracking, linear chain.
+- RocksDB store: blocks by height and by hash, headers, receipts, state, metadata.
+  One atomic write batch per block.
+- Block producer loop on tokio: slot ticker → drain mempool → execute → seal → import.
+- `genesis.json`: chain id, initial validator set with clusters and stake, prefunded
+  accounts, chain parameters.
+- Minimal read-only RPC via `jsonrpsee`: `chain_head`, `get_block`, `get_balance`,
+  `get_validators`, `submit_tx`. You need this to debug everything that follows.
+- Fee and reward accounting. Fees currently vanish — nothing is credited to anyone
+  and no block reward exists. Implement the 70/20/10 producer / cluster-peer / burn
+  split so balances actually move.
+
+**Exit:** `nexora --dev` produces blocks on a timer, survives restart with the chain
+intact, and RPC reports a growing height.
+
+---
+
+### P2 — Consensus as a testable state machine · 5 weeks
+
+The highest-value phase in the project. Do not skip the harness to save time; it
+pays for itself several times over in P3–P8.
+
+- **Pure state machine.** `fn step(state: &mut ConsensusState, event: Event) -> Vec<Action>`
+  with no I/O, no sockets, and no clock. Events: `Propose`, `Prevote`, `Precommit`,
+  `Timeout`, `NewHeight`. Actions: `Broadcast`, `SetTimer`, `Commit`.
+- **Deterministic simulator.** N in-process nodes, a virtual clock, and a network
+  model that drops, delays, duplicates, reorders, and partitions. Seeded — any
+  failure reproduces exactly from its seed.
+- **Byzantine harness.** Equivocating nodes, silent nodes, late nodes, nodes voting
+  for invalid blocks.
+- **Invariants checked continuously.** Safety: no two nodes ever commit different
+  blocks at the same height. Liveness: with >⅔ honest voting power and eventual
+  synchrony, height strictly increases.
+- Thousands of seeds nightly in CI.
+
+**Exit:** 10,000 randomized seeds with up to ⅓ Byzantine voting power, zero safety
+violations, and liveness restored after every healed partition.
+
+---
+
+### P3 — Networking & multi-node · 4 weeks
+
+- libp2p: Noise, Yamux, identify, Kademlia discovery.
+- **Two separate channels, deliberately.** Gossipsub for transactions and block
+  bodies; **direct full-mesh connections for consensus votes.** At ≤100 validators a
+  full mesh is trivially small and cuts vote delivery from roughly two gossip-mesh
+  hops to one. At a 300ms worst-case RTT that difference decides whether a 3-second
+  slot works. This is what Tendermint does, and it matters here more than it does
+  for most chains.
+- Block sync: header-first, then bodies. Catch-up on restart.
+- Wire the P2 state machine to the real network and real clock. **The state machine
+  code itself does not change** — that is the point of building it pure.
+- Peer scoring, rate limits, message size caps.
+
+**Exit:** 4 nodes local, then 4 on separate cloud VMs, finalizing continuously for
+24 hours. Kill a node; it rejoins and syncs unattended.
+
+---
+
+### P4 — First cross-region devnet · 3 weeks
+
+Moved forward roughly 40 weeks from the original plan. The goal is to learn the
+truth about latency and operations while both are still cheap to act on.
+
+- Terraform: 16 validator VMs across 4 regions, 4 per region.
+- Ansible or systemd + a deploy script. One command to roll a new binary fleet-wide.
+- Prometheus + Grafana + Loki. Dashboards for height, finality lag, missed slots,
+  mempool depth, peer count, the full inter-node RTT matrix, and — most importantly —
+  **slot wins per cluster**. That last panel is the live proof of the entire PoRA
+  thesis, including whether the 5% floor actually holds.
+- Continuous RTT measurement between all 16 nodes.
+- Retune `slot_duration_ms` and `finality_timeout_ms` from measured data.
+
+**Exit:** 16 nodes on 4 continents finalizing for 7 unbroken days, with per-cluster
+slot share visible on a dashboard.
+
+---
+
+### P5 — Making PoRA real · 6 weeks
+
+Everything PoRA-specific in the codebase today is either a placeholder or a
+simulation. This is where the consensus mechanism becomes the one described in the
+spec.
+
+- **Real VRF.** Adopt `schnorrkel` (sr25519 VRF, as used by Polkadot/BABE) rather
+  than hand-rolling. Separate the consensus key from the account key. Add
+  `vrf_output` and `vrf_proof` to the block header — the spec calls for this and the
+  current `BlockHeader` has no such field, so nothing today lets a node verify that a
+  producer was actually entitled to its slot.
+- **Randomness beacon.** Accumulate VRF outputs across epoch N, hash them, and use
+  the result at epoch **N+2**. The two-epoch delay prevents the last producer of an
+  epoch from biasing the next one by choosing whether to publish.
+- **Activity scoring from chain data.** Recompute scores from finalized blocks rather
+  than from a passed-in transaction slice.
+  - `UniqueSigners` must enforce the minimum bond. Today it counts any distinct
+    sender, which means the Sybil resistance the spec is built on does not exist.
+  - `CrossClusterTx` is currently a stub that counts any transfer with a recipient —
+    15% of the score weight doing nothing. Implement it properly by resolving the
+    recipient's cluster, which requires a cluster field on accounts or a registry.
+- **Score agreement.** Every node recomputes independently; a producer whose
+  `ActivityProof` disagrees has its block rejected and evidence recorded.
+- **Validator lifecycle.** Register / bond / unbond / jail / unjail as real state
+  transitions, with validator set changes applied at epoch boundaries. Today only the
+  enum exists; nothing transitions.
+- **Slashing.** Double-sign evidence collection, verification, stake burn, jailing.
+  Downtime tracking against the missed-slot threshold.
+
+**Exit:** over 10,000 slots on devnet, a zero-activity cluster wins ≈5% of slots
+(the floor holds), and a deliberately equivocating validator is slashed
+automatically.
+
+---
+
+### P6 — Region attestation · 4 weeks
+
+See §4. Skip or shrink this if §2.1 resolves to consortium.
+
+**Exit:** a validator running in `us-east-1` cannot successfully claim the Africa
+cluster, and a false claim is slashable.
+
+---
+
+### P7 — Production hardening · 5 weeks
+
+- **Replace the state root.** `WorldState::state_root()` re-hashes every account on
+  every block — O(n) per block, which dies somewhere around 100k accounts. Use an
+  incremental **binary sparse Merkle tree**: far simpler to implement correctly than
+  a Merkle Patricia Trie and it gives the same inclusion proofs. Defer the MPT
+  indefinitely; you likely never need it.
+- State pruning, snapshots, and snapshot-based fast sync.
+- Full RPC surface plus WebSocket subscriptions for new blocks and transactions.
+- **Sentry architecture.** Validators get no public IP and peer only with sentry
+  nodes. Standard practice for exactly the DDoS reason it sounds like.
+- Key management: consensus key hot on the box, owner/account key cold and offline.
+  Optional remote signer.
+- Fuzzing on every decoder; `cargo audit` in CI.
+
+**Exit:** fresh node syncs from snapshot in under 30 minutes; validators are
+unreachable from the public internet; fuzzers run 24 hours clean.
+
+---
+
+### P8 — Economics & public testnet · 6 weeks
+
+- EIP-1559-style base fee with burn; finalize the reward split and halving schedule.
+- Genesis distribution and a faucet.
+- Operator documentation, one-command installer, published hardware spec.
+- **Recruit external validators**, at least two per cluster, with no more than two
+  per ASN. This is the step that turns a testbed into a network.
+- Public block explorer.
+- Incentivized testnet and bug bounty.
+
+**Exit:** 30 days of public testnet with at least half of validators operated by
+people other than you.
+
+---
+
+### Before mainnet
+
+External security audit — budget **$60k–150k and 6–10 weeks**, plus remediation
+time. For a chain holding real value with a novel consensus mechanism, this is not
+optional. Novel consensus is precisely what auditors are most useful for and what
+has no prior art to inherit safety from.
+
+---
+
+## 4. Region attestation
+
+### The threat
+
+The Africa cluster has a guaranteed 5% slot floor and, initially, the fewest
+validators. That makes per-validator revenue there the highest on the network — a
+direct financial incentive to claim Africa while running in Virginia.
+
+If region claims are unverified, **PoRA degenerates into ordinary proof-of-stake
+with extra steps**: every rational validator claims whichever cluster is emptiest,
+all clusters converge to equal population, and the geographic property the entire
+protocol exists to provide disappears. Cluster assignment is currently self-declared
+(`ValidatorInfo::cluster_id`, set at construction, never checked), so this is the
+live state of the design.
+
+### The physics that makes it solvable
+
+Light in fiber travels ≈200,000 km/s, so 1ms of round-trip time corresponds to
+roughly 100km of path, and real routes run 1.5–2× the great-circle distance.
+
+The asymmetry that matters: **you can always add delay; you can never remove it.**
+A low RTT is therefore an unforgeable proof of proximity, while a high RTT proves
+nothing at all.
+
+That yields one design rule, and everything else follows from it:
+
+> Attest a region by proving **closeness to that region's own anchors**.
+> Never by proving distance from another region's.
+
+### Mechanism
+
+1. **Five or more anchor nodes per cluster**, in distinct facilities and distinct
+   ASNs — for Africa, something like Lagos, Accra, Nairobi, Johannesburg, Cape Town.
+2. Each epoch, anchors send signed nonce challenges to every validator claiming their
+   region. The validator signs the nonce **with its consensus key** and returns it.
+   Anchors record RTT across many samples.
+3. Anchors publish signed observations on-chain:
+   `(validator_id, epoch, median_rtt, sample_count)`.
+4. A region claim holds only if **≥⅔ of that cluster's anchors** report a median RTT
+   below the regional threshold — e.g. ≤30ms for West Africa, ≤45ms Africa-wide.
+5. Failing for K consecutive epochs moves the validator out of the cluster and
+   triggers slashing.
+
+A VM in Virginia cannot pass. Virginia↔Lagos is ~8,900km great-circle; the physics
+floor alone is ~89ms RTT and real routes measure 110–140ms. No amount of software
+turns that into 30ms.
+
+### The honest limitation
+
+This proves that *a machine holding the validator's consensus key is in-region*. It
+does not prove the block-production compute is there — someone could run a thin
+signing relay in Lagos with the real node elsewhere.
+
+Two things blunt that, and both should be stated in the spec rather than papered
+over. The relay must hold the consensus key, so the key genuinely is in-region,
+which is most of what the property was for. And a relay in Lagos costs about the
+same as simply running the node in Lagos, so the attack buys almost nothing.
+
+Do not oversell this guarantee in protocol documentation. Overstating it is how
+novel consensus mechanisms lose credibility.
+
+### Two things to add alongside it
+
+- **ASN diversity cap.** No more than ~⅓ of a cluster's validators may share an ASN.
+  Otherwise "the Africa cluster" is sixteen VMs in `af-south-1` — geographically in
+  Africa, and a single point of failure and control.
+- **A decentralization path for anchors.** Anchors are the trust root of the whole
+  mechanism, so treat them like one: foundation-operated at first, then staked and
+  slashable, then rotated by governance.
+
+---
+
+## 5. Latency budget and slot time
+
+This is the finding that should change a config value today.
+
+Approximate real-world RTTs between candidate regions:
+
+| Pair | RTT |
+|---|---|
+| Frankfurt ↔ Virginia | ~90ms |
+| Frankfurt ↔ Lagos | ~95ms |
+| Frankfurt ↔ Singapore | ~170ms |
+| Virginia ↔ Singapore | ~230ms |
+| Lagos ↔ Singapore | ~270ms |
+| Cape Town ↔ Singapore | ~290ms |
+| São Paulo ↔ Cape Town | ~340ms |
+| São Paulo ↔ Singapore | ~350ms |
+
+A Tendermint-style commit needs three sequential message delays — propose →
+prevote → precommit. At a 300ms worst-case pair that is ~900ms of pure propagation
+before any block validation, processing, or retransmission. Route consensus votes
+over a gossip mesh instead of direct links and you roughly double it.
+
+**The planned 2-second slot is not safe for a genuinely global validator set.**
+
+- Start at **3s slots / 9s finality timeout**; tune down using P4 measurements.
+- Use direct validator-to-validator links for votes (P3).
+- Including São Paulo pushes the worst pair to ~350ms — budget 4s if you do.
+  Capping at Lagos / Frankfurt / Singapore / Virginia keeps 3s comfortable.
+- For calibration: Cosmos chains with globally distributed validator sets typically
+  run 5–6 second blocks for exactly this reason. 3s is already ambitious.
+
+---
+
+## 6. The regional fleet
+
+**Minimum viable:** `min_validators_per_cluster = 4` × 4 clusters = **16 validator
+VMs**, plus 5 anchors × 4 regions = 20 small anchor VMs. Sentries (2 per validator)
+arrive in P7.
+
+Prefer genuine regional presence over "the nearest hyperscaler region":
+
+| Cluster | Primary | Secondary | Note |
+|---|---|---|---|
+| Africa | AWS `af-south-1` (Cape Town) | Local providers in Lagos / Nairobi | `af-south-1` alone is one region and one ASN — mix in local capacity or the cluster isn't meaningfully distributed |
+| Europe | AWS `eu-central-1` (Frankfurt) | Hetzner Falkenstein, OVH Gravelines | Cheapest region; good place for anchors |
+| Asia | AWS `ap-southeast-1` (Singapore) | `ap-northeast-1` (Tokyo) | |
+| Americas | AWS `us-east-1` (Virginia) | `sa-east-1` (São Paulo) | São Paulo adds ~100ms to the worst pair — see §5 |
+
+**Sizing to start:** 4 vCPU / 8 GB / 200 GB NVMe per validator; 2 vCPU / 4 GB per
+anchor.
+
+**Rough monthly cost:** validators $50–90 each (`af-south-1` runs noticeably higher
+than `us-east-1`), anchors $10–20 each — roughly **$1,100–1,700/month** for the full
+fleet before egress. Using Hetzner or OVH for Europe and local African providers
+instead of all-AWS cuts this substantially.
+
+---
+
+## 7. Timeline
+
+| Phase | Scope | Duration |
+|---|---|---|
+| P0 | Foundations & determinism | 2 wks |
+| P1 | Node runtime & storage | 3 wks |
+| P2 | Consensus state machine & simulator | 5 wks |
+| P3 | Networking & multi-node | 4 wks |
+| P4 | First cross-region devnet | 3 wks |
+| P5 | Making PoRA real | 6 wks |
+| P6 | Region attestation | 4 wks |
+| P7 | Production hardening | 5 wks |
+| P8 | Economics & public testnet | 6 wks |
+| | **Total to public testnet** | **38 wks ≈ 9 months** |
+| — | External audit + remediation | +6–10 wks |
+
+That figure assumes **one developer, full-time**. With 2–3 developers, expect 5–6
+months: P2 (simulator), P4 (infrastructure), and P7 (storage) parallelize well,
+while P0 and P5 are mostly serial.
+
+Part-time, the honest estimate is 18 months or more, and the risk shifts from
+technical to motivational — nine months of solo protocol work without a running
+network to show is where projects die.
+
+---
+
+## 8. Start here, this week
+
+1. **Fix the toolchain.** Install VS Build Tools with the "Desktop development with
+   C++" workload, then `rustup default stable-msvc`. Confirm the existing 81 tests
+   actually run — they have never been executed.
+2. **Commit what exists.** The repository has zero commits. 3,000 lines of good code
+   with no history is not survivable; do this before anything else.
+3. **Set `slot_duration_ms` to 3000** (§5).
+4. **Stand up CI** — GitHub Actions, Linux + Windows, tests + clippy + fmt.
+5. **Begin the determinism sweep** (P0). The `f64` scoring and `StdRng` selection are
+   an afternoon's work now and a chain halt later.
