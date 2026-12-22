@@ -6,6 +6,8 @@
 //! nexora status                     # query a running node
 //! nexora transfer --key <hex> --to 0x… --amount 1.5
 //! nexora keygen --out key.hex
+//! nexora testnet --validators 4                 # local multi-node network
+//! nexora testnet --hosts hosts.txt --out devnet # one node per machine
 //! ```
 
 use clap::{Args, Parser, Subcommand};
@@ -20,7 +22,9 @@ use nexora::node::format::{
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
 use nexora::node::rpc::{AccountJson, HeadJson, TransactionJson};
-use nexora::node::{dev, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, SharedChain};
+use nexora::node::{
+    dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
+};
 use nexora::storage::{RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
 use nexora::types::transaction::TransactionBuilder;
@@ -76,6 +80,14 @@ struct RunArgs {
     /// /ip4/10.0.0.2/tcp/30333/p2p/12D3KooW…
     #[arg(long = "peer")]
     peers: Vec<Multiaddr>,
+
+    /// Name shown to peers and on dashboards, e.g. af-1 [default: the p2p peer id].
+    #[arg(long, default_value = "")]
+    node_name: String,
+
+    /// Serve Prometheus metrics at http://<addr>/metrics, e.g. 0.0.0.0:9615.
+    #[arg(long)]
+    metrics_addr: Option<SocketAddr>,
 }
 
 #[derive(Subcommand)]
@@ -110,20 +122,34 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
-    /// Create a multi-validator network that runs on this machine.
+    /// Create a multi-validator network: on this machine, or one node per
+    /// host with --hosts.
     Testnet {
-        /// Number of validators.
-        #[arg(long, default_value_t = 4)]
+        /// Number of validators (local layout).
+        #[arg(long, default_value_t = 4, conflicts_with = "hosts")]
         validators: usize,
+        /// Hosts file, one `name address cluster` line per node: generate a
+        /// devnet with one node per machine (see deploy/README.md).
+        #[arg(long)]
+        hosts: Option<PathBuf>,
         /// Output directory.
         #[arg(long, default_value = "testnet")]
         out: PathBuf,
-        /// First node's p2p port; node i listens on this + i.
+        /// Chain id [default: nexora-local-testnet, or nexora-devnet-1 with --hosts].
+        #[arg(long)]
+        chain_id: Option<String>,
+        /// Slot duration in ms [default: 1000 locally, 3000 with --hosts].
+        #[arg(long)]
+        slot_ms: Option<u64>,
+        /// First node's p2p port; node i listens on this + i (local layout).
         #[arg(long, default_value_t = 30333)]
         p2p_port: u16,
-        /// First node's RPC port; node i serves on this + i.
+        /// First node's RPC port; node i serves on this + i (local layout).
         #[arg(long, default_value_t = 8545)]
         rpc_port: u16,
+        /// First node's metrics port; node i serves on this + i (local layout).
+        #[arg(long, default_value_t = 9615)]
+        metrics_port: u16,
     },
     /// Run the deterministic consensus simulator over many random seeds.
     Simulate {
@@ -168,10 +194,30 @@ fn main() -> ExitCode {
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
             Some(Command::Testnet {
                 validators,
+                hosts,
                 out,
+                chain_id,
+                slot_ms,
                 p2p_port,
                 rpc_port,
-            }) => testnet(&out, validators, p2p_port, rpc_port),
+                metrics_port,
+            }) => {
+                let layout = match hosts {
+                    Some(path) => {
+                        let text = std::fs::read_to_string(&path)
+                            .map_err(|e| format!("{}: {e}", path.display()));
+                        text.and_then(|t| testnet::parse_hosts(&t))
+                            .map(testnet::Layout::Hosts)
+                    }
+                    None => Ok(testnet::Layout::Local {
+                        validators,
+                        p2p_base_port: p2p_port,
+                        rpc_base_port: rpc_port,
+                        metrics_base_port: metrics_port,
+                    }),
+                };
+                layout.and_then(|layout| testnet(&out, layout, chain_id.as_deref(), slot_ms))
+            }
             Some(Command::Simulate {
                 seed,
                 seeds,
@@ -242,14 +288,12 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         (None, true) => Some(dev::validator_key()),
         (None, false) => None,
     };
+    let mut our_cluster = None;
     if let Some(key) = &key {
         let id = Address::from_public_key(&key.public_key());
-        if chain
-            .validators
-            .get(&nexora::types::ValidatorId(id))
-            .is_none()
-        {
-            log::warn!("validator key {} is not in this chain's validator set", id);
+        match chain.validators.get(&nexora::types::ValidatorId(id)) {
+            Some(v) => our_cluster = Some(v.cluster_id),
+            None => log::warn!("validator key {} is not in this chain's validator set", id),
         }
     }
 
@@ -279,15 +323,37 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
     log::info!("JSON-RPC listening on http://{rpc_addr}");
 
     let identity = load_or_create_identity(&data_dir.join("node.key"))?;
+    let node_name = if args.node_name.is_empty() {
+        identity.public().to_peer_id().to_string()
+    } else {
+        args.node_name.clone()
+    };
     let network = NetworkConfig {
         identity,
         listen: vec![args.p2p_listen.clone()],
         peers: args.peers.clone(),
+        node_name: node_name.clone(),
     };
     let (service, _) = NetworkService::start(network, driver)
         .await
         .map_err(|e| format!("cannot start p2p on {}: {e}", args.p2p_listen))?;
-    log::info!("node id {}", service.local_peer_id());
+    log::info!("node {node_name}, id {}", service.local_peer_id());
+
+    let _metrics_task = match args.metrics_addr {
+        Some(addr) => {
+            let info = NodeInfo {
+                name: node_name,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                cluster: our_cluster,
+            };
+            let (bound, task) = metrics::serve(addr, service.metrics(), service.chain(), info)
+                .await
+                .map_err(|e| format!("cannot serve metrics on {addr}: {e}"))?;
+            log::info!("metrics on http://{bound}/metrics");
+            Some(task)
+        }
+        None => None,
+    };
     service
         .run(gossip_rx, async {
             let _ = tokio::signal::ctrl_c().await;
@@ -475,8 +541,35 @@ fn simulate(
     ))
 }
 
-fn testnet(out: &Path, validators: usize, p2p_port: u16, rpc_port: u16) -> Result<(), String> {
-    let net = testnet::generate(out, validators, p2p_port, rpc_port, now_ms())?;
+fn testnet(
+    out: &Path,
+    layout: testnet::Layout,
+    chain_id: Option<&str>,
+    slot_ms: Option<u64>,
+) -> Result<(), String> {
+    let net = testnet::generate(out, layout, chain_id, slot_ms, now_ms())?;
+    for node in &net.nodes {
+        println!(
+            "{:<10} {} in {:<8} p2p {}",
+            node.name,
+            node.address,
+            node.cluster.name(),
+            node.p2p_addr,
+        );
+    }
+    println!();
+    println!("genesis    : {}", net.genesis.display());
+    println!("faucet key : {}", net.faucet_key.display());
+    println!("inventory  : {}", out.join("inventory.tsv").display());
+
+    if net.remote {
+        println!();
+        println!("Each host's directory holds its keys and a nexora.env for the systemd unit.");
+        println!("Install them with deploy/fleet.sh (see deploy/README.md):");
+        println!("  deploy/fleet.sh {} setup", out.display());
+        return Ok(());
+    }
+
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let quote = |arg: &str| {
         if arg.contains(' ') {
@@ -490,34 +583,27 @@ fn testnet(out: &Path, validators: usize, p2p_port: u16, rpc_port: u16) -> Resul
     for (i, node) in net.nodes.iter().enumerate() {
         let args = net.node_args(i);
         let exe = exe.display().to_string();
-        let cmd_line = std::iter::once(exe.as_str())
-            .chain(args.iter().map(String::as_str))
-            .map(quote)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let sh_line = std::iter::once(exe.as_str())
-            .chain(args.iter().map(String::as_str))
-            .map(sh_quote)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let cmd = out.join(format!("run-node{i}.cmd"));
-        std::fs::write(&cmd, format!("@echo off\r\n{cmd_line}\r\n")).map_err(|e| e.to_string())?;
-        let sh = out.join(format!("run-node{i}.sh"));
-        std::fs::write(&sh, format!("#!/bin/sh\nexec {sh_line}\n")).map_err(|e| e.to_string())?;
+        let line = |q: &dyn Fn(&str) -> String| {
+            std::iter::once(exe.as_str())
+                .chain(args.iter().map(String::as_str))
+                .map(q)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let cmd = out.join(format!("run-{}.cmd", node.name));
+        std::fs::write(&cmd, format!("@echo off\r\n{}\r\n", line(&quote)))
+            .map_err(|e| e.to_string())?;
+        let sh = out.join(format!("run-{}.sh", node.name));
+        std::fs::write(&sh, format!("#!/bin/sh\nexec {}\n", line(&sh_quote)))
+            .map_err(|e| e.to_string())?;
         println!(
-            "node{i}: {} in {}, p2p {}, rpc http://{}",
-            node.address,
-            node.cluster.name(),
-            node.p2p_addr,
-            node.rpc_addr
+            "{}: rpc http://{}, metrics http://{}/metrics",
+            node.name, node.rpc_addr, node.metrics_addr
         );
     }
-    println!();
-    println!("genesis    : {}", net.genesis.display());
-    println!("faucet key : {}", net.faucet_key.display());
     println!(
         "start each node in its own terminal: {}",
-        out.join("run-node<i>.cmd (or .sh)").display()
+        out.join("run-<node>.cmd (or .sh)").display()
     );
     Ok(())
 }

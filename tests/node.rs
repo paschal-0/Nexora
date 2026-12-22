@@ -284,6 +284,12 @@ fn four_validators_agree_and_include_a_transfer() {
         );
         assert!(chain.height() >= 8, "node {i} at {}", chain.height());
     }
+
+    // The slot-wins-per-cluster metric accounts for every block, and with
+    // one validator in each cluster, more than one cluster wins.
+    let wins = net.nodes[0].metrics().blocks_by_cluster();
+    assert_eq!(wins.values().sum::<u64>(), net.height(0), "{wins:?}");
+    assert!(wins.values().filter(|w| **w > 0).count() >= 2, "{wins:?}");
 }
 
 #[test]

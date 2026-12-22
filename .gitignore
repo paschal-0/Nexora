@@ -1,2 +1,15 @@
 /target
 /.tmp
+
+# Generated networks hold private keys: never commit them.
+/testnet
+/devnet
+/.nexora
+/.nexora-dev
+
+# Terraform state and secrets
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+/deploy/.build

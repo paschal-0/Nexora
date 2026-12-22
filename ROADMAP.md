@@ -79,6 +79,8 @@ See §5. The short answer: **change `slot_duration_ms` from 2000 to 3000 today.*
 | P0 | **Done.** Canonical encoding, power-weighted quorum, golden vectors, CI (Linux + Windows). The GNU toolchain turned out to work; MSVC is not required. |
 | P1 | **Done.** `nexora --dev` produces blocks, survives a hard kill, serves JSON-RPC. Storage defaults to **redb** (pure Rust); RocksDB remains behind `--features rocksdb-storage` and needs libclang to build. |
 | P2 | **Done.** `consensus::machine` (pure Tendermint state machine), `consensus::sim` (seeded simulator, Byzantine harness, continuous invariants). 10,000 seeds with up to ⅓ Byzantine power: zero violations. 1,000 seeds per push, 20,000 nightly. Not yet driving the node; that is P3. |
+| P3 | **Core done.** `node::consensus::Driver` runs the P2 machine against the chain and real clock; `node::network` connects validators over libp2p (TCP + Noise + Yamux) as a direct full mesh; block sync with commit certificates; `nexora testnet`. Four local processes finalize ~1 block/s and recover from a hard kill. **Still open:** Kademlia discovery, gossipsub for non-validators, peer scoring and rate limits, and the 24-hour run on separate VMs. |
+| P4 | **Tooling done; awaiting the cloud run.** Prometheus metrics in the node (slot wins and missed slots per cluster, finality lag, block interval, RTT matrix via libp2p ping, peers, mempool). `nexora testnet --hosts` generates a multi-host devnet. `deploy/`: Terraform for 4 regions, systemd unit, `fleet.sh` (setup, build, deploy, rolling upgrade), Prometheus + Loki + Grafana with the devnet dashboard and alert rules. See `deploy/README.md`. **Open:** provision it, run 7 days, retune the slot from measured RTT. |
 
 Two places where the implementation deliberately goes beyond the paper, both
 found by the simulator and explained in `consensus/machine.rs`: votes are
@@ -451,14 +453,16 @@ network to show is where projects die.
 
 ## 8. Start here, this week
 
-P0–P2 are done (see §3, Progress). Next is **P3: networking & multi-node.**
+P0–P2 are done; the P3 core and the P4 tooling are built (see §3, Progress).
+The next step is **the first cross-region run**: it needs an AWS account and
+a budget, so it is an operator task rather than a coding one.
 
-1. Pick the transport (libp2p with Noise + Yamux) and stand up two nodes that
-   exchange `consensus::machine::Message`s over a direct connection.
-2. Write the driver that P2 left as an interface: verify signatures, feed
-   `Event`s, carry out `Action`s against the real clock, gossip the current and
-   previous round plus the proof of lock, and answer peers at old heights with
-   commit certificates — exactly what `consensus::sim` does in-process.
-3. Map rounds to PoRA slots: round `r` is proposed by the leader of the `r`-th
-   slot after the parent's, replacing `StakeWeightedSchedule`.
-4. Block sync, header first, so a restarted node catches up unattended.
+1. Follow `deploy/README.md` with **one validator per cluster** first:
+   provision, generate, set up, deploy, monitor. Fix whatever the real network
+   shows.
+2. Scale to four per cluster (16 VMs) and start the 7-day soak.
+3. From the RTT matrix and finality-lag panels, decide whether 3 s slots hold
+   or can come down (§5), and re-genesis if they change.
+
+In parallel, the code side of P3 that remains: Kademlia discovery, gossipsub
+for transactions and non-validator peers, peer scoring and rate limits.

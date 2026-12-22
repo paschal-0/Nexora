@@ -14,10 +14,15 @@
 //! incoming transaction from RPC, or the driver's next timer; hand it to the
 //! driver; deliver whatever the driver wants sent.
 //!
+//! Every connection is also pinged every few seconds; the round-trip times,
+//! labelled with each peer's node name (sent in identify), feed the RTT
+//! matrix on the devnet dashboard.
+//!
 //! Not yet here (later in P3): peer discovery (Kademlia), gossipsub for
 //! non-validator peers, peer scoring and rate limits.
 
 use super::consensus::{Driver, NetMessage, Outbound, SyncRequest, SyncResponse};
+use super::metrics::Metrics;
 use super::now_ms;
 use crate::storage::Storage;
 use crate::types::transaction::SignedTransaction;
@@ -25,12 +30,14 @@ use futures::StreamExt;
 use libp2p::identity::Keypair;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ProtocolSupport};
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
+use libp2p::{identify, noise, ping, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -39,6 +46,9 @@ const IDENTIFY_PROTOCOL: &str = "/nexora/id/1";
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const REDIAL_INTERVAL: Duration = Duration::from_secs(3);
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+/// Identify's agent version is `nexora/<version>/<node name>`.
+const AGENT_PREFIX: &str = "nexora/";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireRequest {
@@ -55,6 +65,7 @@ pub enum WireResponse {
 #[derive(NetworkBehaviour)]
 struct Behaviour {
     identify: identify::Behaviour,
+    ping: ping::Behaviour,
     consensus: request_response::json::Behaviour<WireRequest, WireResponse>,
 }
 
@@ -66,6 +77,20 @@ pub struct NetworkConfig {
     pub listen: Vec<Multiaddr>,
     /// Peers to keep connected to (redialled while disconnected).
     pub peers: Vec<Multiaddr>,
+    /// Human-readable name other nodes see in identify and label our RTT
+    /// with, e.g. `af-1`. Empty to use the peer id.
+    pub node_name: String,
+}
+
+fn agent_version(node_name: &str) -> String {
+    format!("{AGENT_PREFIX}{}/{node_name}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The node name in a peer's agent version, if it is a named Nexora node.
+fn node_name_of(agent: &str) -> Option<&str> {
+    let rest = agent.strip_prefix(AGENT_PREFIX)?;
+    let (_, name) = rest.split_once('/')?;
+    (!name.is_empty()).then_some(name)
 }
 
 /// Load this node's network identity from `path`, creating it if missing.
@@ -92,7 +117,7 @@ pub fn load_or_create_identity(path: &Path) -> Result<Keypair, String> {
     Keypair::ed25519_from_bytes(&mut seed).map_err(|e| e.to_string())
 }
 
-fn build_swarm(identity: Keypair) -> Result<Swarm<Behaviour>, String> {
+fn build_swarm(identity: Keypair, node_name: &str) -> Result<Swarm<Behaviour>, String> {
     let swarm = libp2p::SwarmBuilder::with_existing_identity(identity)
         .with_tokio()
         .with_tcp(
@@ -106,10 +131,11 @@ fn build_swarm(identity: Keypair) -> Result<Swarm<Behaviour>, String> {
                 .set_request_size_maximum(MAX_REQUEST_BYTES)
                 .set_response_size_maximum(MAX_RESPONSE_BYTES);
             Behaviour {
-                identify: identify::Behaviour::new(identify::Config::new(
-                    IDENTIFY_PROTOCOL.to_string(),
-                    key.public(),
-                )),
+                identify: identify::Behaviour::new(
+                    identify::Config::new(IDENTIFY_PROTOCOL.to_string(), key.public())
+                        .with_agent_version(agent_version(node_name)),
+                ),
+                ping: ping::Behaviour::new(ping::Config::new().with_interval(PING_INTERVAL)),
                 consensus: request_response::Behaviour::with_codec(
                     codec,
                     [(StreamProtocol::new(PROTOCOL), ProtocolSupport::Full)],
@@ -142,6 +168,9 @@ pub struct NetworkService<S: Storage> {
     reached: HashMap<Multiaddr, PeerId>,
     /// Outstanding sync requests.
     syncs: HashSet<request_response::OutboundRequestId>,
+    /// Peers' node names, learned from identify.
+    names: HashMap<PeerId, String>,
+    metrics: Arc<Metrics>,
 }
 
 impl<S: Storage + Send + 'static> NetworkService<S> {
@@ -151,7 +180,7 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
         config: NetworkConfig,
         driver: Driver<S, PeerId>,
     ) -> Result<(Self, Vec<Multiaddr>), String> {
-        let mut swarm = build_swarm(config.identity)?;
+        let mut swarm = build_swarm(config.identity, &config.node_name)?;
         for addr in &config.listen {
             swarm.listen_on(addr.clone()).map_err(|e| e.to_string())?;
         }
@@ -169,9 +198,12 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                 addr.clone().with(Protocol::P2p(local))
             );
         }
+        let metrics = driver.metrics();
         let mut service = NetworkService {
             swarm,
             driver,
+            names: HashMap::new(),
+            metrics,
             peers: config.peers,
             connected: HashSet::new(),
             reached: HashMap::new(),
@@ -193,6 +225,18 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
 
     pub fn chain(&self) -> super::SharedChain<S> {
         self.driver.chain()
+    }
+
+    pub fn metrics(&self) -> Arc<Metrics> {
+        self.metrics.clone()
+    }
+
+    /// How a peer is labelled in metrics and logs.
+    fn peer_name(&self, peer: &PeerId) -> String {
+        self.names
+            .get(peer)
+            .cloned()
+            .unwrap_or_else(|| peer.to_string())
     }
 
     /// Run until `shutdown` resolves. `txs` carries transactions RPC
@@ -229,7 +273,23 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
             if known.is_some_and(|p| p == local || self.connected.contains(&p)) {
                 continue;
             }
-            if let Err(err) = self.swarm.dial(addr.clone()) {
+            // Dial from a fresh ephemeral port. libp2p otherwise dials from
+            // our listen port, so two nodes dialling each other at once
+            // both claim the same address pair, and the OS refuses one of
+            // them for good (seen on Windows as error 10048: the pair never
+            // connected). Port reuse only helps NAT hole punching.
+            let opts = match peer_of(&addr) {
+                Some(peer) => DialOpts::peer_id(peer)
+                    .addresses(vec![addr.clone()])
+                    .condition(PeerCondition::DisconnectedAndNotDialing)
+                    .allocate_new_port()
+                    .build(),
+                None => DialOpts::unknown_peer_id()
+                    .address(addr.clone())
+                    .allocate_new_port()
+                    .build(),
+            };
+            if let Err(err) = self.swarm.dial(opts) {
                 log::debug!("dial {addr}: {err}");
             }
         }
@@ -247,6 +307,7 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                 }
                 if self.connected.insert(peer_id) {
                     log::info!("peer connected: {peer_id}");
+                    self.metrics.set_peers(self.connected.len());
                     self.driver.peer_connected(peer_id);
                 }
             }
@@ -256,8 +317,30 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                 ..
             } => {
                 if self.connected.remove(&peer_id) {
-                    log::info!("peer disconnected: {peer_id}");
+                    log::info!("peer disconnected: {}", self.peer_name(&peer_id));
+                    self.metrics.set_peers(self.connected.len());
+                    self.metrics.peer_gone(&self.peer_name(&peer_id));
                     self.driver.peer_disconnected(&peer_id);
+                }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                peer_id,
+                info,
+                ..
+            })) => {
+                if let Some(name) = node_name_of(&info.agent_version) {
+                    if self.names.get(&peer_id).map(String::as_str) != Some(name) {
+                        log::info!("peer {peer_id} is {name}");
+                        // Re-key any RTT already recorded under the peer id.
+                        self.metrics.peer_gone(&peer_id.to_string());
+                        self.names.insert(peer_id, name.to_string());
+                    }
+                }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Ping(ping::Event { peer, result, .. })) => {
+                match result {
+                    Ok(rtt) => self.metrics.peer_rtt(&self.peer_name(&peer), rtt),
+                    Err(err) => log::debug!("ping {}: {err}", self.peer_name(&peer)),
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Consensus(event)) => match event {
@@ -297,6 +380,7 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                     ..
                 } => {
                     self.syncs.remove(&request_id);
+                    self.metrics.request_failed();
                     log::debug!("request to {peer} failed: {error}");
                 }
                 request_response::Event::InboundFailure { peer, error, .. } => {
@@ -355,6 +439,13 @@ mod tests {
     use crate::node::dev;
     use crate::types::cluster::ClusterId;
     use crate::types::transaction::TransactionBuilder;
+
+    #[test]
+    fn node_names_round_trip_through_the_agent_version() {
+        assert_eq!(node_name_of(&agent_version("af-1")), Some("af-1"));
+        assert_eq!(node_name_of(&agent_version("")), None);
+        assert_eq!(node_name_of("rust-libp2p/0.1"), None);
+    }
 
     /// Every message must survive the wire codec unchanged. A codec that
     /// mishandles one of our types does not fail loudly: the peer just drops

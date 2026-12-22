@@ -1,0 +1,153 @@
+# Running the cross-region devnet
+
+This directory stands up the P4 devnet (ROADMAP §P4): validators in four AWS
+regions, one cluster each, with Prometheus, Grafana and Loki watching them.
+
+| Piece | What it does |
+|---|---|
+| `terraform/` | Validator VMs in Cape Town, Frankfurt, Singapore and Virginia, plus a monitoring VM in Frankfurt. Elastic IPs, security groups. |
+| `nexora testnet --hosts` | Turns Terraform's host list into a genesis, keys and per-node arguments. |
+| `fleet.sh` | Everything over SSH: host setup, building, first launch, rolling upgrades, status, logs, wipe. |
+| `systemd/nexora.service` | The node as a hardened service. |
+| `monitoring/` | Prometheus (with alert rules), Loki, Grafana with the devnet dashboard, and the Alloy log shipper for each validator. |
+
+## What you need
+
+- An AWS account with **`af-south-1` (Cape Town) enabled**. It is an opt-in
+  region: Account → AWS Regions → Enable. The default Elastic IP quota (5 per
+  region) is enough: Frankfurt uses exactly 5 (4 validators + monitor).
+- Terraform ≥ 1.5 and AWS credentials (`aws configure` or environment).
+- Bash ≥ 4 with `ssh` and `scp` (Linux, WSL or Git Bash; on macOS, `brew install bash`).
+- The `nexora` binary for your own machine (`cargo build --release`), to generate the devnet.
+
+Cost: about **$1,100–1,700 a month** for 16 validators plus the monitor
+(ROADMAP §6), dominated by `af-south-1`. Start with one validator per
+cluster to check the pipeline (the example `terraform.tfvars` does), then
+scale to four.
+
+## 1. Machines
+
+```sh
+cd deploy/terraform
+cp terraform.tfvars.example terraform.tfvars   # set ssh_public_key, operator_cidrs
+terraform init
+terraform apply
+terraform output -raw hosts_file > ../../devnet-hosts.txt
+export MONITOR=$(terraform output -raw monitor_ip)
+cd ../..
+```
+
+`devnet-hosts.txt` has one line per validator: `af-1 13.244.x.x africa`.
+
+## 2. Keys and genesis
+
+```sh
+nexora testnet --hosts devnet-hosts.txt --out devnet
+```
+
+This writes `devnet/`: the genesis (3-second slots, the production value),
+a faucet key, and per node its validator key, network identity and
+`nexora.env`. **It holds every private key of the network**: it is
+git-ignored; back it up somewhere safe. Override the defaults with
+`--chain-id` and `--slot-ms`.
+
+## 3. Hosts, binary, launch
+
+```sh
+deploy/fleet.sh devnet setup      # user, dirs, keys, unit, chrony, node exporter, Alloy
+deploy/fleet.sh devnet build      # builds on the monitor host -> deploy/.build/nexora
+deploy/fleet.sh devnet deploy     # installs it everywhere and starts every node at once
+deploy/fleet.sh devnet status
+```
+
+`build` compiles the committed `HEAD` on the monitor host, so no Linux
+toolchain is needed locally; pass your own binary to `deploy`/`roll` instead
+if you have one. `deploy` starts all nodes together because nothing can
+finalize until more than two-thirds of the stake is online.
+
+## 4. Monitoring
+
+```sh
+GRAFANA_ADMIN_PASSWORD='choose-one' deploy/fleet.sh devnet monitor-setup
+```
+
+Grafana is at `http://$MONITOR:3000`; the **Nexora devnet** dashboard opens
+by default. Prometheus (with alert states) is at `http://$MONITOR:9090/alerts`.
+Both are reachable only from `operator_cidrs`.
+
+The dashboard, top to bottom:
+
+- **Overview**: height, nodes up, block time, p95 finality lag, tip age,
+  equivocations.
+- **PoRA: slot wins per cluster**: each cluster's share of finalized blocks
+  against the 5% floor, over time, and missed slots per cluster. This is the
+  live evidence for the PoRA design.
+- **Consensus**: height per node, finality lag p50/p95/p99, block interval,
+  how often a height needs more than one round, sync activity.
+- **Network**: the **RTT matrix** between every pair of nodes (libp2p ping),
+  worst RTT and peer count per node, mempool depth, failed requests.
+- **Hosts**: CPU, memory, clock offset (from node exporter).
+- **Logs**: every node's journal, via Loki.
+
+## Day to day
+
+```sh
+deploy/fleet.sh devnet status
+deploy/fleet.sh devnet logs eu-2 500
+deploy/fleet.sh devnet restart as-3
+deploy/fleet.sh devnet ssh am-1
+
+# Send a transfer through any node's RPC (reachable from operator_cidrs):
+nexora transfer --rpc http://<node-ip>:8545 --key devnet/faucet.key --to 0x… --amount 5
+```
+
+**Upgrading** is one command once the code is committed:
+
+```sh
+deploy/fleet.sh devnet build && deploy/fleet.sh devnet roll
+```
+
+`roll` restarts one node at a time and waits until it has caught up and is
+finalizing again before touching the next. If a node does not recover
+within `ROLL_TIMEOUT` seconds (default 180), it stops there and leaves the
+rest of the fleet on the old binary.
+
+## Retuning the slot time
+
+The slot duration is a genesis parameter; every timeout derives from it.
+Read the RTT matrix and the finality-lag panels after a few days: a commit
+needs about three one-way delays on the worst pair, plus processing. To try
+a different slot, start a fresh chain on the same machines:
+
+```sh
+deploy/fleet.sh devnet wipe --yes
+nexora testnet --hosts devnet-hosts.txt --slot-ms 2500 --chain-id nexora-devnet-2 --out devnet-2
+deploy/fleet.sh devnet-2 setup
+deploy/fleet.sh devnet-2 deploy
+GRAFANA_ADMIN_PASSWORD=… deploy/fleet.sh devnet-2 monitor-setup
+```
+
+## Exit criterion (P4)
+
+16 nodes on 4 continents finalizing for **7 unbroken days**, with each
+cluster's slot share visible on the dashboard. The `ChainStalled` alert
+must never have fired during those days.
+
+## Tearing down
+
+```sh
+deploy/fleet.sh devnet stop
+cd deploy/terraform && terraform destroy
+```
+
+## Ports
+
+| Port | Service | Open to |
+|---|---|---|
+| 30333 | p2p (Noise-encrypted, authenticated) | everyone |
+| 8545 | JSON-RPC | operators, monitor |
+| 9615 | node metrics | monitor |
+| 9100 | node exporter | monitor |
+| 22 | SSH | operators |
+| 3000 / 9090 | Grafana / Prometheus (monitor host) | operators |
+| 3100 | Loki push (monitor host) | validators |

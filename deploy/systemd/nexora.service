@@ -1,0 +1,31 @@
+# Installed to /etc/systemd/system/nexora.service by deploy/fleet.sh.
+# Per-host arguments live in /etc/nexora/nexora.env (written by
+# `nexora testnet --hosts`).
+
+[Unit]
+Description=Nexora validator node
+Wants=network-online.target chrony.service
+After=network-online.target chrony.service
+
+[Service]
+User=nexora
+Group=nexora
+EnvironmentFile=/etc/nexora/nexora.env
+ExecStart=/usr/local/bin/nexora $NEXORA_ARGS
+Restart=always
+RestartSec=3
+# Give redb time to close cleanly on stop.
+TimeoutStopSec=30
+KillSignal=SIGINT
+LimitNOFILE=65536
+
+# Hardening: the node only needs its data directory.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/nexora
+ReadOnlyPaths=/etc/nexora
+
+[Install]
+WantedBy=multi-user.target

@@ -9,7 +9,7 @@ use nexora::config::ChainConfig;
 use nexora::crypto::PrivateKey;
 use nexora::genesis::GenesisConfig;
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
-use nexora::node::{now_ms, Driver, DriverConfig, SharedChain};
+use nexora::node::{now_ms, Driver, DriverConfig, Metrics, NodeInfo, SharedChain};
 use nexora::storage::{RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
 use nexora::types::validator::ValidatorInfo;
@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 struct Running {
     chain: SharedChain<RedbStorage>,
+    metrics: Arc<Metrics>,
     addr: Multiaddr,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
@@ -29,6 +30,10 @@ struct Running {
 impl Running {
     fn height(&self) -> u64 {
         self.chain.lock().unwrap().height()
+    }
+
+    fn scrape(&self) -> String {
+        self.metrics.render(&self.chain, &NodeInfo::default())
     }
 
     async fn kill(self) {
@@ -47,9 +52,11 @@ fn open_chain(dir: &Path, genesis: &GenesisConfig) -> Blockchain<RedbStorage> {
 }
 
 async fn launch(
+    name: &str,
     dir: PathBuf,
     key: PrivateKey,
     genesis: &GenesisConfig,
+    listen: Multiaddr,
     peers: Vec<Multiaddr>,
 ) -> Running {
     let chain = open_chain(&dir, genesis);
@@ -58,13 +65,15 @@ async fn launch(
     let driver = Driver::new(chain.clone(), Some(key), config);
     let network = NetworkConfig {
         identity: load_or_create_identity(&dir.join("node.key")).unwrap(),
-        listen: vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+        listen: vec![listen],
         peers,
+        node_name: name.to_string(),
     };
     let (service, bound) = NetworkService::start(network, driver).await.unwrap();
     let addr = bound[0]
         .clone()
         .with(Protocol::P2p(service.local_peer_id()));
+    let metrics = service.metrics();
     let (stop, stopped) = oneshot::channel::<()>();
     let (_gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
@@ -78,10 +87,38 @@ async fn launch(
     });
     Running {
         chain,
+        metrics,
         addr,
         stop,
         task,
     }
+}
+
+fn any_port() -> Multiaddr {
+    "/ip4/127.0.0.1/tcp/0".parse().unwrap()
+}
+
+/// A port that was free a moment ago.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn four_validator_genesis(keys: &[PrivateKey]) -> GenesisConfig {
+    let clusters = [
+        ClusterId::AFRICA,
+        ClusterId::EUROPE,
+        ClusterId::ASIA,
+        ClusterId::AMERICAS,
+    ];
+    let mut genesis = GenesisConfig::new(ChainConfig::dev().chain_id, now_ms());
+    for (key, cluster) in keys.iter().zip(clusters) {
+        genesis = genesis.with_validator(key.public_key(), cluster, ValidatorInfo::MIN_STAKE);
+    }
+    genesis
 }
 
 async fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
@@ -112,16 +149,7 @@ async fn four_nodes_finalize_over_libp2p_and_a_restarted_node_catches_up() {
     let keys: Vec<PrivateKey> = (0..4)
         .map(|i| PrivateKey::from_bytes(&[i + 40; 32]))
         .collect();
-    let clusters = [
-        ClusterId::AFRICA,
-        ClusterId::EUROPE,
-        ClusterId::ASIA,
-        ClusterId::AMERICAS,
-    ];
-    let mut genesis = GenesisConfig::new(ChainConfig::dev().chain_id, now_ms());
-    for (key, cluster) in keys.iter().zip(clusters) {
-        genesis = genesis.with_validator(key.public_key(), cluster, ValidatorInfo::MIN_STAKE);
-    }
+    let genesis = four_validator_genesis(&keys);
     let dirs: Vec<PathBuf> = (0..4)
         .map(|i| root.path().join(format!("node{i}")))
         .collect();
@@ -130,7 +158,18 @@ async fn four_nodes_finalize_over_libp2p_and_a_restarted_node_catches_up() {
     let mut nodes: Vec<Running> = Vec::new();
     for i in 0..4 {
         let peers = nodes.iter().map(|n| n.addr.clone()).collect();
-        nodes.push(launch(dirs[i].clone(), keys[i].clone(), &genesis, peers).await);
+        let name = format!("node{i}");
+        nodes.push(
+            launch(
+                &name,
+                dirs[i].clone(),
+                keys[i].clone(),
+                &genesis,
+                any_port(),
+                peers,
+            )
+            .await,
+        );
     }
 
     wait_for(
@@ -139,6 +178,18 @@ async fn four_nodes_finalize_over_libp2p_and_a_restarted_node_catches_up() {
         || nodes.iter().all(|n| n.height() >= 5),
     )
     .await;
+
+    // Every node measures its RTT to every other, labelled by node name.
+    wait_for("a full RTT matrix", Duration::from_secs(20), || {
+        nodes.iter().enumerate().all(|(i, n)| {
+            let text = n.scrape();
+            (0..4)
+                .filter(|j| *j != i)
+                .all(|j| text.contains(&format!("nexora_peer_rtt_seconds{{peer=\"node{j}\"}}")))
+        })
+    })
+    .await;
+    assert!(nodes[0].scrape().contains("nexora_peers 3"));
 
     // Kill node 3; 75% of the power remains, which is a quorum.
     let killed = nodes.pop().unwrap();
@@ -154,7 +205,15 @@ async fn four_nodes_finalize_over_libp2p_and_a_restarted_node_catches_up() {
 
     // Restart it from its database; it dials the others and syncs.
     let peers = nodes.iter().map(|n| n.addr.clone()).collect();
-    let restarted = launch(dirs[3].clone(), keys[3].clone(), &genesis, peers).await;
+    let restarted = launch(
+        "node3",
+        dirs[3].clone(),
+        keys[3].clone(),
+        &genesis,
+        any_port(),
+        peers,
+    )
+    .await;
     assert_eq!(restarted.height(), stalled, "reopened from disk");
     let target = nodes[0].height();
     nodes.push(restarted);
@@ -171,6 +230,15 @@ async fn four_nodes_finalize_over_libp2p_and_a_restarted_node_catches_up() {
     )
     .await;
 
+    let synced: u64 = nodes[3]
+        .scrape()
+        .lines()
+        .find_map(|l| l.strip_prefix("nexora_synced_blocks_total "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(synced >= 1, "the restarted node caught up by sync");
+
     let common = nodes.iter().map(|n| n.height()).min().unwrap();
     for h in 1..=common {
         let first = block_hash(&nodes[0].chain, h);
@@ -178,6 +246,70 @@ async fn four_nodes_finalize_over_libp2p_and_a_restarted_node_catches_up() {
             assert_eq!(block_hash(&n.chain, h), first, "fork at height {h}");
         }
     }
+    for n in nodes {
+        n.kill().await;
+    }
+}
+
+/// Nodes that start together and all dial each other at once, as on a
+/// devnet, must still end up fully meshed. libp2p dials from the listen port
+/// by default, which makes two nodes dialling each other collide on the same
+/// address pair; on Windows the pair then never connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nodes_started_together_form_a_full_mesh() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let root = tempfile::tempdir().unwrap();
+    let keys: Vec<PrivateKey> = (0..4)
+        .map(|i| PrivateKey::from_bytes(&[i + 60; 32]))
+        .collect();
+    let genesis = four_validator_genesis(&keys);
+    let dirs: Vec<PathBuf> = (0..4)
+        .map(|i| root.path().join(format!("node{i}")))
+        .collect();
+    let listen: Vec<Multiaddr> = (0..4)
+        .map(|_| {
+            format!("/ip4/127.0.0.1/tcp/{}", free_port())
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let addrs: Vec<Multiaddr> = (0..4)
+        .map(|i| {
+            let id = load_or_create_identity(&dirs[i].join("node.key"))
+                .unwrap()
+                .public()
+                .to_peer_id();
+            listen[i].clone().with(Protocol::P2p(id))
+        })
+        .collect();
+
+    let names: Vec<String> = (0..4).map(|i| format!("node{i}")).collect();
+    let launches = (0..4).map(|i| {
+        let peers = (0..4)
+            .filter(|j| *j != i)
+            .map(|j| addrs[j].clone())
+            .collect();
+        launch(
+            &names[i],
+            dirs[i].clone(),
+            keys[i].clone(),
+            &genesis,
+            listen[i].clone(),
+            peers,
+        )
+    });
+    let nodes = futures::future::join_all(launches).await;
+
+    wait_for(
+        "every node to see all three peers",
+        Duration::from_secs(20),
+        || nodes.iter().all(|n| n.scrape().contains("nexora_peers 3")),
+    )
+    .await;
+    wait_for("finality", Duration::from_secs(20), || {
+        nodes.iter().all(|n| n.height() >= 3)
+    })
+    .await;
     for n in nodes {
         n.kill().await;
     }

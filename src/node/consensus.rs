@@ -30,6 +30,7 @@ use crate::consensus::machine::{
 };
 use crate::consensus::Vote;
 use crate::crypto::{Hash, PrivateKey, PublicKey, Signature};
+use crate::node::metrics::{FinalizedBlock, Metrics};
 use crate::node::runtime::SharedChain;
 use crate::storage::Storage;
 use crate::types::block::{Block, CommitInfo};
@@ -40,7 +41,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::hash::Hash as StdHash;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Most blocks one sync response carries.
 pub const MAX_SYNC_BLOCKS: u32 = 64;
@@ -201,6 +202,7 @@ pub struct Driver<S: Storage, P> {
     sync_in_flight: Option<u64>,
 
     outbox: Vec<Outbound<P>>,
+    metrics: Arc<Metrics>,
 }
 
 impl<S, P> Driver<S, P>
@@ -239,7 +241,13 @@ where
             height_since: 0,
             sync_in_flight: None,
             outbox: Vec::new(),
+            metrics: Arc::new(Metrics::new()),
         }
+    }
+
+    /// What this driver records for Prometheus.
+    pub fn metrics(&self) -> Arc<Metrics> {
+        self.metrics.clone()
     }
 
     pub fn chain(&self) -> SharedChain<S> {
@@ -334,6 +342,8 @@ where
             NetMessage::Vote(vote) => {
                 if self.vote_is_authentic(&vote) {
                     self.step(now, Event::Vote(vote));
+                } else {
+                    self.metrics.message_rejected();
                 }
             }
             NetMessage::Proposal { proposal, block } => {
@@ -342,10 +352,11 @@ where
                     self.hold_early(from, NetMessage::Proposal { proposal, block });
                     return;
                 }
-                if proposal.height < next
-                    || block.hash() != proposal.block_hash
-                    || !self.proposal_is_authentic(&proposal)
-                {
+                if proposal.height < next || block.hash() != proposal.block_hash {
+                    return;
+                }
+                if !self.proposal_is_authentic(&proposal) {
+                    self.metrics.message_rejected();
                     return;
                 }
                 let valid = self.check_proposed_block(now, &proposal, &block);
@@ -367,11 +378,13 @@ where
                     self.hold_early(from, msg);
                     return;
                 }
-                if proposal.height < next
-                    || block.hash() != proposal.block_hash
-                    || !self.proposal_is_authentic(&proposal)
+                if proposal.height < next || block.hash() != proposal.block_hash {
+                    return;
+                }
+                if !self.proposal_is_authentic(&proposal)
                     || !prevotes.clone().iter().all(|v| self.vote_is_authentic(v))
                 {
+                    self.metrics.message_rejected();
                     return;
                 }
                 let valid = self.check_proposed_block(now, &proposal, &block);
@@ -435,7 +448,7 @@ where
                 response.commit.clone()
             };
             let Some(commit) = commit else { break };
-            if !self.import_committed(now, block.clone(), commit) {
+            if !self.import_committed(now, block.clone(), commit, false) {
                 break;
             }
         }
@@ -475,6 +488,7 @@ where
                             log::debug!(
                                 "proposing block {block_hash} at height {height} round {round}"
                             );
+                            self.metrics.proposal_made();
                             self.validity.insert(block_hash, true);
                             self.remember_block(now, block);
                             work.extend(self.machine.step(
@@ -500,7 +514,7 @@ where
                     commit,
                 } => match self.blocks.get(&block_hash).cloned() {
                     Some(block) => {
-                        if self.import_committed(now, block, commit) {
+                        if self.import_committed(now, block, commit, true) {
                             self.next_height_at = Some(now + self.config.commit_wait_ms);
                         }
                     }
@@ -512,13 +526,17 @@ where
                 },
                 Action::Equivocation(evidence) => {
                     log::warn!("validator {:?} equivocated", evidence.offender());
+                    self.metrics.equivocation();
                 }
             }
         }
+        self.metrics
+            .consensus_position(self.machine.height(), self.machine.round());
     }
 
     /// Apply `block` with its verified `commit` if it is our next block.
-    fn import_committed(&mut self, now: u64, block: Block, commit: CommitInfo) -> bool {
+    /// `live` says our own consensus decided it (rather than sync).
+    fn import_committed(&mut self, now: u64, block: Block, commit: CommitInfo, live: bool) -> bool {
         let mut chain = self.lock();
         if block.header.height != chain.height() + 1 || commit.block_hash != block.hash() {
             return false;
@@ -539,6 +557,19 @@ where
         // commit is decided, and refusing it because our clock disagrees
         // would stall us for good. Clock drift is checked when voting
         // (`check_proposed_block`), which is where it matters.
+        // For the dashboard: whose rounds failed before this one decided.
+        let missed_clusters = (0..commit.round)
+            .filter_map(|r| chain.leader_for_round(r))
+            .filter_map(|id| chain.validators.get(&id).map(|v| v.cluster_id))
+            .collect();
+        let finalized = FinalizedBlock {
+            producer_cluster: block.header.producer_cluster,
+            missed_clusters,
+            round,
+            timestamp_ms: block.header.timestamp,
+            parent_timestamp_ms: chain.tip().header.timestamp,
+            live,
+        };
         if let Err(err) = chain.apply_block(block) {
             log::warn!("refusing block {height}: {err}");
             return false;
@@ -548,6 +579,7 @@ where
             return false;
         }
         drop(chain);
+        self.metrics.block_finalized(now, &finalized);
         log::info!("finalized height {height} (round {round}, {txs} txs)");
         self.height_since = now;
         self.pending_commit = None;
@@ -655,7 +687,7 @@ where
             .is_some_and(|c| c.block_hash == hash)
         {
             let commit = self.pending_commit.take().expect("checked");
-            if self.import_committed(now, block, commit) {
+            if self.import_committed(now, block, commit, true) {
                 self.next_height_at = Some(now + self.config.commit_wait_ms);
             }
             return;

@@ -37,6 +37,7 @@ libp2p = { version = "0.57", features = [
     "noise",
     "yamux",
     "identify",
+    "ping",
     "request-response",
     "json",
     "macros",

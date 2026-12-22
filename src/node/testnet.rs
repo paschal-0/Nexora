@@ -1,8 +1,17 @@
-//! `nexora testnet`: a ready-to-run multi-validator network on one machine.
+//! `nexora testnet`: generate a multi-validator network.
 //!
-//! Writes a shared genesis and, per validator, a data directory holding its
-//! validator key and network identity, plus a script that starts it with
-//! every other node as a peer. The keys are freshly random.
+//! Two layouts:
+//!
+//! - **Local** — every node on this machine, on consecutive ports, with a
+//!   1-second slot. For trying things out.
+//! - **Hosts** — one node per machine, read from a hosts file (one line per
+//!   node: `name address cluster`). This is the cross-region devnet (ROADMAP
+//!   §P4): every node listens on the same ports, uses the production 3-second
+//!   slot, and gets a `nexora.env` for the systemd unit in `deploy/`.
+//!
+//! Either way the output holds a shared genesis and, per validator, a
+//! directory with its validator key and network identity. Keys are freshly
+//! random, and nothing is ever overwritten.
 
 use super::network::load_or_create_identity;
 use super::GenesisFile;
@@ -12,41 +21,154 @@ use crate::genesis::GenesisConfig;
 use crate::types::account::Account;
 use crate::types::cluster::ClusterId;
 use crate::types::validator::ValidatorInfo;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// NXR pre-funded to the testnet faucet.
 pub const TESTNET_FAUCET_NXR: u64 = 1_000_000;
 
-pub struct TestnetNode {
-    pub dir: PathBuf,
-    pub p2p_addr: String,
-    pub rpc_addr: String,
-    pub peer_id: String,
-    pub address: Address,
+/// Ports every node uses in the hosts layout.
+pub const P2P_PORT: u16 = 30333;
+pub const RPC_PORT: u16 = 8545;
+pub const METRICS_PORT: u16 = 9615;
+
+/// Where `deploy/fleet.sh` installs things on each host.
+pub const REMOTE_GENESIS: &str = "/etc/nexora/genesis.json";
+pub const REMOTE_VALIDATOR_KEY: &str = "/etc/nexora/validator.key";
+pub const REMOTE_DATA_DIR: &str = "/var/lib/nexora";
+
+/// One machine in a hosts file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub name: String,
+    /// IPv4 address or DNS name other nodes reach this one at.
+    pub address: String,
     pub cluster: ClusterId,
 }
 
+/// Parse a hosts file: `name address cluster` per line, whitespace
+/// separated; blank lines and `#` comments are ignored.
+pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
+    let mut hosts = Vec::new();
+    let mut names = HashSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [name, address, cluster] = fields[..] else {
+            return Err(format!(
+                "hosts line {}: expected `name address cluster`, got `{line}`",
+                i + 1
+            ));
+        };
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "hosts line {}: name `{name}` may only use letters, digits, - and _",
+                i + 1
+            ));
+        }
+        if !address
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            return Err(format!(
+                "hosts line {}: address `{address}` must be an IPv4 address or DNS name",
+                i + 1
+            ));
+        }
+        if !names.insert(name.to_string()) {
+            return Err(format!("hosts line {}: duplicate name `{name}`", i + 1));
+        }
+        let cluster = cluster
+            .parse::<ClusterId>()
+            .map_err(|e| format!("hosts line {}: {e}", i + 1))?;
+        hosts.push(Host {
+            name: name.to_string(),
+            address: address.to_string(),
+            cluster,
+        });
+    }
+    if hosts.is_empty() {
+        return Err("the hosts file lists no hosts".into());
+    }
+    Ok(hosts)
+}
+
+pub enum Layout {
+    /// `validators` nodes on this machine; node `i` uses each base port + i.
+    Local {
+        validators: usize,
+        p2p_base_port: u16,
+        rpc_base_port: u16,
+        metrics_base_port: u16,
+    },
+    /// One node per host.
+    Hosts(Vec<Host>),
+}
+
+pub struct TestnetNode {
+    pub name: String,
+    pub dir: PathBuf,
+    /// Where the node listens for peers.
+    pub p2p_listen: String,
+    /// Where other nodes reach it.
+    pub p2p_addr: String,
+    pub rpc_addr: String,
+    pub metrics_addr: String,
+    pub peer_id: String,
+    pub address: Address,
+    pub cluster: ClusterId,
+    /// The machine it runs on (`127.0.0.1` locally).
+    pub host: String,
+}
+
 pub struct Testnet {
+    pub out: PathBuf,
     pub genesis: PathBuf,
     pub faucet_key: PathBuf,
     pub nodes: Vec<TestnetNode>,
+    pub remote: bool,
 }
 
 impl Testnet {
-    /// Command-line arguments that start node `i`.
+    /// Command-line arguments that start node `i`: with paths on this
+    /// machine (local layout) or on the host (hosts layout).
     pub fn node_args(&self, i: usize) -> Vec<String> {
         let node = &self.nodes[i];
+        let (genesis, data_dir, key) = if self.remote {
+            (
+                REMOTE_GENESIS.to_string(),
+                REMOTE_DATA_DIR.to_string(),
+                REMOTE_VALIDATOR_KEY.to_string(),
+            )
+        } else {
+            (
+                self.genesis.display().to_string(),
+                node.dir.display().to_string(),
+                node.dir.join("validator.key").display().to_string(),
+            )
+        };
         let mut args = vec![
             "--genesis".into(),
-            self.genesis.display().to_string(),
+            genesis,
             "--data-dir".into(),
-            node.dir.display().to_string(),
+            data_dir,
             "--validator-key".into(),
-            node.dir.join("validator.key").display().to_string(),
+            key,
+            "--node-name".into(),
+            node.name.clone(),
             "--p2p-listen".into(),
-            node.p2p_addr.clone(),
+            node.p2p_listen.clone(),
             "--rpc-addr".into(),
             node.rpc_addr.clone(),
+            "--metrics-addr".into(),
+            node.metrics_addr.clone(),
         ];
         for (j, peer) in self.nodes.iter().enumerate() {
             if j != i {
@@ -55,6 +177,44 @@ impl Testnet {
             }
         }
         args
+    }
+
+    /// Tab-separated `name host cluster peer_id address`, one node per line,
+    /// for scripts.
+    pub fn inventory(&self) -> String {
+        let mut out = String::from("# name\thost\tcluster\tpeer_id\tvalidator_address\n");
+        for node in &self.nodes {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}",
+                node.name,
+                node.host,
+                super::metrics::cluster_label(node.cluster),
+                node.peer_id,
+                node.address
+            );
+        }
+        out
+    }
+
+    /// Prometheus `file_sd` targets: every node's metrics endpoint, labelled
+    /// with its name and cluster.
+    pub fn prometheus_targets(&self) -> String {
+        let targets: Vec<serde_json::Value> = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let port = node.metrics_addr.rsplit(':').next().unwrap_or_default();
+                serde_json::json!({
+                    "targets": [format!("{}:{port}", node.host)],
+                    "labels": {
+                        "node": node.name,
+                        "cluster": super::metrics::cluster_label(node.cluster),
+                    }
+                })
+            })
+            .collect();
+        serde_json::to_string_pretty(&targets).unwrap_or_default() + "\n"
     }
 }
 
@@ -68,29 +228,91 @@ fn write_new(path: &Path, contents: &str) -> Result<(), String> {
     std::fs::write(path, contents).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Create a `validators`-node testnet in `out`. Validators are spread
-/// round-robin over the four clusters, each with the minimum stake.
+/// A libp2p address for `host`: `/ip4/…` for an IPv4 address, else `/dns4/…`.
+fn p2p_multiaddr(host: &str, port: u16) -> String {
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        format!("/ip4/{host}/tcp/{port}")
+    } else {
+        format!("/dns4/{host}/tcp/{port}")
+    }
+}
+
+/// Create a testnet in `out`. `slot_ms` overrides the slot duration (local
+/// default 1 s; hosts default 3 s, the production value).
 pub fn generate(
     out: &Path,
-    validators: usize,
-    p2p_base_port: u16,
-    rpc_base_port: u16,
+    layout: Layout,
+    chain_id: Option<&str>,
+    slot_ms: Option<u64>,
     genesis_time_ms: u64,
 ) -> Result<Testnet, String> {
-    if !(1..=64).contains(&validators) {
-        return Err("a local testnet needs between 1 and 64 validators".into());
+    let default_clusters = ClusterId::default_clusters();
+    let (hosts, remote, mut config) = match layout {
+        Layout::Local {
+            validators,
+            p2p_base_port,
+            rpc_base_port,
+            metrics_base_port,
+        } => {
+            if !(1..=64).contains(&validators) {
+                return Err("a local testnet needs between 1 and 64 validators".into());
+            }
+            let port = |base: u16, i: usize| {
+                base.checked_add(i as u16)
+                    .ok_or_else(|| "port range overflows".to_string())
+            };
+            let mut hosts = Vec::new();
+            for i in 0..validators {
+                hosts.push((
+                    Host {
+                        name: format!("node{i}"),
+                        address: "127.0.0.1".into(),
+                        cluster: default_clusters[i % default_clusters.len()],
+                    },
+                    port(p2p_base_port, i)?,
+                    port(rpc_base_port, i)?,
+                    port(metrics_base_port, i)?,
+                ));
+            }
+            let mut config = ChainConfig::dev();
+            config.chain_id = "nexora-local-testnet".into();
+            config.slot_duration_ms = 1_000;
+            (hosts, false, config)
+        }
+        Layout::Hosts(hosts) => {
+            if hosts.len() > 128 {
+                return Err("at most 128 hosts".into());
+            }
+            let hosts = hosts
+                .into_iter()
+                .map(|h| (h, P2P_PORT, RPC_PORT, METRICS_PORT))
+                .collect();
+            let config = ChainConfig {
+                chain_id: "nexora-devnet-1".into(),
+                ..ChainConfig::default()
+            };
+            (hosts, true, config)
+        }
+    };
+    if let Some(id) = chain_id {
+        config.chain_id = id.to_string();
     }
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let clusters = [
-        ClusterId::AFRICA,
-        ClusterId::EUROPE,
-        ClusterId::ASIA,
-        ClusterId::AMERICAS,
-    ];
+    if let Some(slot) = slot_ms {
+        if slot < 100 {
+            return Err("slot duration must be at least 100 ms".into());
+        }
+        config.slot_duration_ms = slot;
+        config.finality_timeout_ms = slot * 3;
+    }
 
-    let mut config = ChainConfig::dev();
-    config.chain_id = "nexora-local-testnet".into();
-    config.slot_duration_ms = 1_000;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let genesis_path = out.join("genesis.json");
+    if genesis_path.exists() {
+        return Err(format!(
+            "{} already exists; refusing to overwrite",
+            genesis_path.display()
+        ));
+    }
 
     let faucet = PrivateKey::generate();
     let faucet_key = out.join("faucet.key");
@@ -101,60 +323,102 @@ pub fn generate(
     );
 
     let mut nodes = Vec::new();
-    for i in 0..validators {
-        let dir = out.join(format!("node{i}"));
+    for (host, p2p_port, rpc_port, metrics_port) in hosts {
+        let dir = out.join(&host.name);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = PrivateKey::generate();
         write_new(
             &dir.join("validator.key"),
             &(hex::encode(key.to_bytes()) + "\n"),
         )?;
-        let identity = load_or_create_identity(&dir.join("node.key"))?;
-        let cluster = clusters[i % clusters.len()];
-        genesis = genesis.with_validator(key.public_key(), cluster, ValidatorInfo::MIN_STAKE);
-        let port = |base: u16| {
-            base.checked_add(i as u16)
-                .ok_or_else(|| "port range overflows".to_string())
+        let node_key = dir.join("node.key");
+        if node_key.exists() {
+            return Err(format!(
+                "{} already exists; refusing to overwrite",
+                node_key.display()
+            ));
+        }
+        let identity = load_or_create_identity(&node_key)?;
+        genesis = genesis.with_validator(key.public_key(), host.cluster, ValidatorInfo::MIN_STAKE);
+        let (p2p_listen, rpc_addr, metrics_addr) = if remote {
+            (
+                format!("/ip4/0.0.0.0/tcp/{p2p_port}"),
+                format!("0.0.0.0:{rpc_port}"),
+                format!("0.0.0.0:{metrics_port}"),
+            )
+        } else {
+            (
+                p2p_multiaddr(&host.address, p2p_port),
+                format!("{}:{rpc_port}", host.address),
+                format!("{}:{metrics_port}", host.address),
+            )
         };
         nodes.push(TestnetNode {
+            name: host.name,
             dir,
-            p2p_addr: format!("/ip4/127.0.0.1/tcp/{}", port(p2p_base_port)?),
-            rpc_addr: format!("127.0.0.1:{}", port(rpc_base_port)?),
+            p2p_listen,
+            p2p_addr: p2p_multiaddr(&host.address, p2p_port),
+            rpc_addr,
+            metrics_addr,
             peer_id: identity.public().to_peer_id().to_string(),
             address: Address::from_public_key(&key.public_key()),
-            cluster,
+            cluster: host.cluster,
+            host: host.address,
         });
     }
 
-    let genesis_path = out.join("genesis.json");
-    if genesis_path.exists() {
-        return Err(format!(
-            "{} already exists; refusing to overwrite",
-            genesis_path.display()
-        ));
-    }
     GenesisFile::from_parts(config, &genesis).save(&genesis_path)?;
-    Ok(Testnet {
+    let net = Testnet {
+        out: out.to_path_buf(),
         genesis: genesis_path,
         faucet_key,
         nodes,
-    })
+        remote,
+    };
+    write_new(&out.join("inventory.tsv"), &net.inventory())?;
+    write_new(
+        &out.join("prometheus-targets.json"),
+        &net.prometheus_targets(),
+    )?;
+    if remote {
+        for (i, node) in net.nodes.iter().enumerate() {
+            // systemd splits an unquoted $NEXORA_ARGS on whitespace; no
+            // argument contains any.
+            let env = format!(
+                "# Arguments for the nexora systemd unit on {}.\nNEXORA_ARGS={}\nRUST_LOG=info\n",
+                node.name,
+                net.node_args(i).join(" ")
+            );
+            write_new(&node.dir.join("nexora.env"), &env)?;
+        }
+    }
+    Ok(net)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn local(validators: usize) -> Layout {
+        Layout::Local {
+            validators,
+            p2p_base_port: 40000,
+            rpc_base_port: 41000,
+            metrics_base_port: 42000,
+        }
+    }
+
     #[test]
-    fn generates_a_bootable_testnet() {
+    fn generates_a_bootable_local_testnet() {
         let dir = tempfile::tempdir().unwrap();
-        let net = generate(dir.path(), 4, 40000, 41000, 1_000).unwrap();
+        let net = generate(dir.path(), local(4), None, None, 1_000).unwrap();
         assert_eq!(net.nodes.len(), 4);
         let (config, genesis) = GenesisFile::load(&net.genesis)
             .unwrap()
             .into_parts()
             .unwrap();
         assert_eq!(config.chain_id, "nexora-local-testnet");
+        assert_eq!(config.slot_duration_ms, 1_000);
         assert_eq!(genesis.validators.len(), 4);
 
         let args = net.node_args(2);
@@ -163,9 +427,71 @@ mod tests {
             "/ip4/127.0.0.1/tcp/40001/p2p/{}",
             net.nodes[1].peer_id
         )));
+        assert!(args.contains(&"127.0.0.1:42002".to_string()));
+        assert!(args.contains(&"node2".to_string()));
         assert!(!args.iter().any(|a| a.contains(&net.nodes[2].peer_id)));
+        assert!(dir.path().join("inventory.tsv").exists());
 
         // Never overwrites keys.
-        assert!(generate(dir.path(), 4, 40000, 41000, 1_000).is_err());
+        assert!(generate(dir.path(), local(4), None, None, 1_000).is_err());
+    }
+
+    #[test]
+    fn generates_a_devnet_from_a_hosts_file() {
+        let hosts = parse_hosts(
+            "# devnet\n\
+             af-1  13.244.0.1  africa\n\
+             eu-1  3.120.0.1   europe   # Frankfurt\n\
+             as-1  sg.example.net asia\n\
+             am-1  3.80.0.1    americas\n",
+        )
+        .unwrap();
+        assert_eq!(hosts.len(), 4);
+        assert_eq!(hosts[2].cluster, ClusterId::ASIA);
+
+        let dir = tempfile::tempdir().unwrap();
+        let net = generate(
+            dir.path(),
+            Layout::Hosts(hosts),
+            Some("nexora-devnet-7"),
+            None,
+            1_000,
+        )
+        .unwrap();
+        let (config, genesis) = GenesisFile::load(&net.genesis)
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(config.chain_id, "nexora-devnet-7");
+        assert_eq!(config.slot_duration_ms, 3_000, "production slot");
+        assert_eq!(genesis.validators.len(), 4);
+
+        let args = net.node_args(0);
+        assert!(args.contains(&REMOTE_GENESIS.to_string()));
+        assert!(args.contains(&"/ip4/0.0.0.0/tcp/30333".to_string()));
+        assert!(args.contains(&format!(
+            "/dns4/sg.example.net/tcp/30333/p2p/{}",
+            net.nodes[2].peer_id
+        )));
+        let env = std::fs::read_to_string(dir.path().join("eu-1/nexora.env")).unwrap();
+        assert!(env.contains("NEXORA_ARGS=--genesis /etc/nexora/genesis.json"));
+        assert!(env.contains("--node-name eu-1"));
+
+        let targets: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("prometheus-targets.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(targets[0]["targets"][0], "13.244.0.1:9615");
+        assert_eq!(targets[0]["labels"]["cluster"], "africa");
+    }
+
+    #[test]
+    fn rejects_bad_hosts_files() {
+        assert!(parse_hosts("").is_err());
+        assert!(parse_hosts("a 1.2.3.4").is_err());
+        assert!(parse_hosts("a 1.2.3.4 atlantis").is_err());
+        assert!(parse_hosts("a 1.2.3.4 africa\na 1.2.3.5 europe").is_err());
+        assert!(parse_hosts("a;rm 1.2.3.4 africa").is_err());
+        assert!(parse_hosts("a 1.2.3.4;rm africa").is_err());
     }
 }

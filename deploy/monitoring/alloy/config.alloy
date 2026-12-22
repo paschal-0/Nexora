@@ -1,0 +1,24 @@
+// Grafana Alloy on each validator: ships the nexora unit's journal to Loki
+// on the monitor host. fleet.sh fills in @NODE@, @CLUSTER@ and @LOKI@.
+
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+}
+
+loki.source.journal "nexora" {
+  matches       = "_SYSTEMD_UNIT=nexora.service"
+  relabel_rules = loki.relabel.journal.rules
+  labels        = { job = "nexora", node = "@NODE@", cluster = "@CLUSTER@" }
+  forward_to    = [loki.write.monitor.receiver]
+}
+
+loki.write "monitor" {
+  endpoint {
+    url = "http://@LOKI@:3100/loki/api/v1/push"
+  }
+}

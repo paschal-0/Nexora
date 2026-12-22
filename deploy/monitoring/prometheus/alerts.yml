@@ -1,0 +1,69 @@
+# Visible at http://<monitor>:9090/alerts. Wire an Alertmanager in when the
+# devnet needs paging; for a 7-day soak, the dashboard and this page suffice.
+
+groups:
+  - name: nexora
+    rules:
+      - alert: NodeDown
+        expr: up{job="nexora"} == 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }} is not answering metrics scrapes"
+
+      - alert: ChainStalled
+        # No new block anywhere for 10 slots.
+        expr: min(nexora_tip_age_seconds) > 10 * max(nexora_slot_duration_seconds)
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "No block finalized for {{ $value | humanizeDuration }}"
+
+      - alert: NodeBehind
+        expr: max(nexora_height) - on() group_right() nexora_height > 5
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }} is {{ $value }} blocks behind"
+
+      - alert: FewPeers
+        # A full mesh: every node should see every other.
+        expr: nexora_peers < on() group_left() (count(up{job="nexora"}) - 1)
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }} sees only {{ $value }} peers"
+
+      - alert: ClusterBelowFloor
+        # The PoRA floor: every cluster wins at least 5% of slots.
+        expr: |
+          sum by (cluster) (increase(nexora_blocks_finalized_total[1h]))
+            / on() group_left() sum(increase(nexora_blocks_finalized_total[1h]))
+            < 0.05
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.cluster }} won {{ $value | humanizePercentage }} of blocks in the last hour"
+
+      - alert: SlowFinality
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(nexora_finality_lag_seconds_bucket[10m])))
+            > 2 * max(nexora_slot_duration_seconds)
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "p95 finality lag is {{ $value | humanizeDuration }}"
+
+      - alert: Equivocation
+        expr: increase(nexora_equivocations_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.node }} observed a validator equivocating"
+
+      - alert: ClockSkew
+        # Block timestamps come from proposers' clocks; chrony keeps them close.
+        expr: abs(node_timex_offset_seconds) > 0.1
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }} clock is off by {{ $value }}s"

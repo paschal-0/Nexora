@@ -8,6 +8,7 @@ pub mod consensus;
 pub mod dev;
 pub mod format;
 pub mod genesis_file;
+pub mod metrics;
 pub mod network;
 pub mod rpc;
 mod runtime;
@@ -15,4 +16,5 @@ pub mod testnet;
 
 pub use consensus::{Driver, DriverConfig, NetMessage, Outbound, SyncRequest, SyncResponse};
 pub use genesis_file::GenesisFile;
+pub use metrics::{Metrics, NodeInfo};
 pub use runtime::{now_ms, SharedChain};
