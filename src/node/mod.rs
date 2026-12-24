@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod network;
 pub mod rpc;
 mod runtime;
+pub mod signguard;
 pub mod snapshots;
 pub mod testnet;
 

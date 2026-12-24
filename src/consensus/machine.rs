@@ -460,12 +460,18 @@ impl RoundVotes {
     }
 }
 
+/// Asked before this node signs anything: `(height, round, vote, block)`,
+/// where `vote` is `None` for a proposal. Refused, the node sits that step
+/// out as if it had no key: nothing is signed, sent or counted.
+pub type SignGate = Box<dyn FnMut(u64, u32, Option<VoteType>, Hash) -> bool + Send>;
+
 /// One node's Tendermint state.
 pub struct ConsensusState {
     config: ConsensusConfig,
     key: Option<PrivateKey>,
     me: Option<ValidatorId>,
     schedule: Arc<dyn ProposerSchedule>,
+    gate: Option<SignGate>,
 
     voters: VoterSet,
     height: u64,
@@ -523,6 +529,7 @@ impl ConsensusState {
             key,
             me,
             schedule,
+            gate: None,
             voters: VoterSet::default(),
             height: 0,
             round: 0,
@@ -540,6 +547,18 @@ impl ConsensusState {
             future: Vec::new(),
             reported: BTreeSet::new(),
         }
+    }
+
+    /// Ask `gate` before every signature from now on.
+    pub fn set_sign_gate(&mut self, gate: SignGate) {
+        self.gate = Some(gate);
+    }
+
+    fn may_sign(&mut self, vote: Option<VoteType>, block_hash: Hash) -> bool {
+        let (height, round) = (self.height, self.round);
+        self.gate
+            .as_mut()
+            .is_none_or(|gate| gate(height, round, vote, block_hash))
     }
 
     pub fn height(&self) -> u64 {
@@ -925,6 +944,9 @@ impl ConsensusState {
         pol_round: Option<u32>,
         out: &mut Vec<Action>,
     ) {
+        if self.key.is_none() || !self.may_sign(None, block_hash) {
+            return;
+        }
         let Some(key) = &self.key else { return };
         let proposal = Proposal::sign(
             key,
@@ -940,10 +962,11 @@ impl ConsensusState {
     }
 
     fn cast_vote(&mut self, now: u64, kind: VoteType, block_hash: Hash, out: &mut Vec<Action>) {
-        let Some(key) = &self.key else { return };
-        if !self.voters.contains(&validator_id(key)) {
+        let Some(me) = self.me else { return };
+        if !self.voters.contains(&me) || !self.may_sign(Some(kind), block_hash) {
             return;
         }
+        let Some(key) = &self.key else { return };
         let vote = Vote::sign(
             key,
             &self.config.chain_id,

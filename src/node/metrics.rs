@@ -85,6 +85,8 @@ struct Inner {
     request_failures: u64,
     requests_limited: u64,
     peers_banned: u64,
+    sign_refusals: u64,
+    signing_paused: bool,
 }
 
 /// A finalized block, as the metrics see it.
@@ -156,6 +158,8 @@ impl Metrics {
                 request_failures: 0,
                 requests_limited: 0,
                 peers_banned: 0,
+                sign_refusals: 0,
+                signing_paused: false,
             }),
         }
     }
@@ -231,6 +235,14 @@ impl Metrics {
 
     pub fn peer_banned(&self) {
         self.with(|m| m.peers_banned += 1);
+    }
+
+    pub fn sign_refused(&self) {
+        self.with(|m| m.sign_refusals += 1);
+    }
+
+    pub fn set_signing_paused(&self, paused: bool) {
+        self.with(|m| m.signing_paused = paused);
     }
 
     /// Blocks finalized per producer cluster since this process started.
@@ -468,6 +480,18 @@ impl Metrics {
             "nexora_p2p_peers_banned_total",
             "Peers banned for flooding or sending invalid messages.",
             m.peers_banned,
+        );
+        counter(
+            &mut out,
+            "nexora_sign_refusals_total",
+            "Votes and proposals the double-sign guard refused to sign.",
+            m.sign_refusals,
+        );
+        gauge(
+            &mut out,
+            "nexora_signing_paused",
+            "1 while the double-sign guard holds our signatures back.",
+            u64::from(m.signing_paused),
         );
         out
     }

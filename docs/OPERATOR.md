@@ -181,11 +181,32 @@ reachable by the anchors.
 - **Double signing.** Two votes or two proposals in the same round burn your
   stake. Never run two copies of the same validator key, not even briefly
   during a migration. Stop the old machine and make sure it is stopped
-  before starting the new one.
+  before starting the new one. The node helps (see below), but it cannot
+  catch every mistake.
 - **False region claim.** Failing attestation for 3 epochs in a row burns 3%
   and jails you.
 - **Downtime.** Missing `max_consecutive_missed_slots` commits in a row jails
   you. Unjail after the sentence.
+
+**Double-sign protection:** before the node signs anything, it writes what
+it signs (height, round, step, block) to `sign_state.json` in the data
+directory, and it never signs an earlier step or a different block at the
+same step. A restart therefore cannot make it contradict itself. A node with
+no `sign_state.json` (a new machine, a wiped or restored data directory)
+first watches `--double-sign-check-blocks` finalized blocks (default 3) and
+signs only after that many blocks pass without your key in them. While your
+key keeps showing up, another instance is still running, and the node stays
+silent. If a vote it never signed appears under your key after it has
+started signing, it stops signing until you restart it. The watch is skipped
+when the network is still at genesis, and when your validator holds over a
+third of the stake (nothing would finalize without it). Watch
+`nexora_signing_paused` (1 while the node holds back) and
+`nexora_sign_refusals_total`.
+
+To move a validator: stop the old node and make sure it stays stopped
+(disable the service), then copy the key and `sign_state.json` to the new
+machine before starting it. Without the file, the new node waits its watch
+period first. That is safe, but it costs a few blocks of rewards.
 
 **Peers:** the node finds peers on its own (Kademlia), starting from the
 `--peer` addresses, and keeps up to `--max-peers` (default 50) connections

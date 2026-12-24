@@ -32,6 +32,7 @@ use crate::consensus::Vote;
 use crate::crypto::{Hash, PrivateKey, PublicKey, Signature};
 use crate::node::metrics::{FinalizedBlock, Metrics};
 use crate::node::runtime::SharedChain;
+use crate::node::signguard::{SignGuard, Step};
 use crate::storage::Storage;
 use crate::types::block::{Block, CommitInfo};
 use crate::types::transaction::SignedTransaction;
@@ -230,6 +231,11 @@ pub struct Driver<S: Storage, P> {
     /// Messages relayed at `relayed_height` (see `DriverConfig::relay`).
     relayed: HashSet<Vec<u8>>,
     relayed_height: u64,
+    /// Our validator id, if we hold a key.
+    me: Option<ValidatorId>,
+    /// Double-sign protection for our votes and proposals, shared with the
+    /// machine's sign gate.
+    guard: Option<Arc<Mutex<SignGuard>>>,
 }
 
 impl<S, P> Driver<S, P>
@@ -244,12 +250,15 @@ where
             chain: chain.clone(),
             cache: Mutex::new((0, HashMap::new())),
         };
+        let me = key.as_ref().map(|k| {
+            ValidatorId::from_address(crate::crypto::Address::from_public_key(&k.public_key()))
+        });
         let machine = ConsensusState::new(
             config.consensus.clone(),
             key.clone(),
             std::sync::Arc::new(schedule),
         );
-        Driver {
+        let mut driver = Driver {
             chain,
             key,
             machine,
@@ -271,7 +280,56 @@ where
             metrics: Arc::new(Metrics::new()),
             relayed: HashSet::new(),
             relayed_height: 0,
+            me,
+            guard: None,
+        };
+        if let Some(me) = me {
+            driver.install_guard(SignGuard::in_memory(me));
         }
+        driver
+    }
+
+    /// Guard our signatures with `guard` (by default an in-memory one).
+    /// Ignored for a node without a key.
+    pub fn set_sign_guard(&mut self, guard: SignGuard) {
+        if self.me.is_some() {
+            self.install_guard(guard);
+        }
+    }
+
+    /// Make `guard` the machine's sign gate: it is asked before anything is
+    /// signed with our key, and a refused step is sat out.
+    fn install_guard(&mut self, guard: SignGuard) {
+        let guard = Arc::new(Mutex::new(guard));
+        let gate = guard.clone();
+        let metrics = self.metrics.clone();
+        self.machine
+            .set_sign_gate(Box::new(move |height, round, vote, hash| {
+                let step = vote.map_or(Step::Propose, Step::from);
+                let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+                match guard.approve(height, round, step, hash) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        log::warn!(
+                            "not signing {step:?} at height {height} round {round}: {reason}"
+                        );
+                        metrics.sign_refused();
+                        false
+                    }
+                }
+            }));
+        self.guard = Some(guard);
+    }
+
+    fn sign_guard(&self) -> Option<MutexGuard<'_, SignGuard>> {
+        self.guard
+            .as_ref()
+            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Whether our signing is held back by the sign guard.
+    pub fn signing_paused(&self) -> bool {
+        self.sign_guard().is_some_and(|g| g.paused())
     }
 
     /// What this driver records for Prometheus.
@@ -339,6 +397,7 @@ where
 
     /// Fire due timers, start the next height, gossip, and sync if behind.
     pub fn tick(&mut self, now: u64) {
+        self.metrics.set_signing_paused(self.signing_paused());
         while let Some(Reverse((at, _, timeout))) = self.timers.peek().copied() {
             if at > now {
                 break;
@@ -381,6 +440,14 @@ where
                 Verdict::Accept
             }
             NetMessage::Vote(vote) => {
+                if Some(vote.validator) == self.me {
+                    self.observe_own(
+                        vote.height,
+                        vote.round,
+                        vote.vote_type.into(),
+                        vote.block_hash,
+                    );
+                }
                 if vote.height != self.lock().height() + 1 {
                     // Votes for other heights can only be checked against
                     // the validator set of that height.
@@ -539,6 +606,7 @@ where
     // ── Machine plumbing ────────────────────────────────────────────────────
 
     fn step(&mut self, now: u64, event: Event) {
+        self.refresh_watch();
         let mut work: std::collections::VecDeque<Action> = self.machine.step(now, event).into();
         while let Some(action) = work.pop_front() {
             match action {
@@ -655,11 +723,17 @@ where
             log::warn!("refusing block {height}: {err}");
             return false;
         }
+        let seen = self.me.is_some().then(|| commit.clone());
         if let Err(err) = chain.record_commit(commit) {
             log::error!("block {height} applied but its commit was refused: {err}");
             return false;
         }
         drop(chain);
+        if let (Some(mut guard), Some(commit)) = (self.sign_guard(), seen) {
+            if let Some(reason) = guard.finalized(&commit) {
+                log::error!("{reason}: is this validator running somewhere else?");
+            }
+        }
         self.metrics.block_finalized(now, &finalized);
         log::info!("finalized height {height} (round {round}, {txs} txs)");
         self.height_since = now;
@@ -718,6 +792,51 @@ where
             self.verified.insert(digest);
         }
         ok
+    }
+
+    /// Stop watching for another instance of our key once that is pointless.
+    fn refresh_watch(&mut self) {
+        let watching = self.sign_guard().is_some_and(|g| g.watching());
+        if watching && self.nothing_to_watch() {
+            if let Some(mut guard) = self.sign_guard() {
+                guard.skip_watch();
+            }
+        }
+    }
+
+    /// Whether watching for another instance of our key is pointless: the
+    /// network is at genesis (every peer we hear from is too, so nobody can
+    /// have signed with our key), or we hold over a third of the power, so
+    /// nothing finalizes without us.
+    fn nothing_to_watch(&self) -> bool {
+        let Some(me) = self.me else {
+            return false;
+        };
+        let chain = self.lock();
+        let at_genesis = chain.height() == 0
+            && !self.peer_heights.is_empty()
+            && self.peer_heights.values().all(|h| *h == 0);
+        if at_genesis {
+            log::info!("sign guard: the network is at genesis, signing without watching");
+            return true;
+        }
+        let voters = VoterSet::from_validator_set(&chain.validators);
+        if voters.exceeds_one_third(voters.power(&me)) {
+            log::warn!(
+                "sign guard: not watching for another instance, as this validator holds over a third of the power"
+            );
+            return true;
+        }
+        false
+    }
+
+    /// A vote under our key arrived from the network.
+    fn observe_own(&mut self, height: u64, round: u32, step: Step, hash: Hash) {
+        if let Some(mut guard) = self.sign_guard() {
+            if let Some(reason) = guard.observe(height, round, step, hash) {
+                log::error!("{reason}: is this validator running somewhere else?");
+            }
+        }
     }
 
     /// Accept a correctly signed vote by a known validator, reject a forged

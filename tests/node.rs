@@ -15,6 +15,7 @@ use nexora::node::client::RpcClient;
 use nexora::node::rpc::{
     AccountJson, BlockJson, HeadJson, TransactionJson, TxLookupJson, ValidatorJson,
 };
+use nexora::node::signguard::SignGuard;
 use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain,
@@ -96,6 +97,20 @@ impl<S: Storage + Send + 'static> LocalNet<S> {
         }
         net.deliver();
         net
+    }
+
+    /// Bring a new node up and connect it to the others.
+    fn add(&mut self, mut node: Driver<S, usize>) {
+        let i = self.nodes.len();
+        node.start(self.now);
+        self.nodes.push(node);
+        for j in 0..i {
+            if self.linked(i, j) {
+                self.nodes[i].peer_connected(j);
+                self.nodes[j].peer_connected(i);
+            }
+        }
+        self.deliver();
     }
 
     fn linked(&self, a: usize, b: usize) -> bool {
@@ -293,6 +308,97 @@ fn dev_node_survives_restart() {
     let mut net = LocalNet::starting_at(vec![restarted], GENESIS_MS + 1);
     net.run_for(2_000);
     assert!(net.height(0) >= height + 4, "{} vs {height}", net.height(0));
+}
+
+#[test]
+fn sign_state_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain_path = dir.path().join("chain.redb");
+    let state_path = dir.path().join("sign_state.json");
+    let me = ValidatorId::of(&dev::validator_key().public_key());
+    let guarded = |chain| {
+        let mut d = driver(shared(chain), Some(dev::validator_key()));
+        d.set_sign_guard(SignGuard::open(&state_path, me, 3).unwrap());
+        d
+    };
+
+    let (height, now) = {
+        let mut net = LocalNet::new(vec![guarded(dev_chain(&chain_path))]);
+        net.run_for(5_000);
+        (net.height(0), net.now)
+    };
+    let last = SignGuard::open(&state_path, me, 3).unwrap().last().unwrap();
+    assert!(last.height >= height, "{} vs {height}", last.height);
+
+    // Back up with its sign state: it signs on at once, past what it signed.
+    let reopened =
+        Blockchain::open(ChainConfig::dev(), RedbStorage::open(&chain_path).unwrap()).unwrap();
+    let mut net = LocalNet::starting_at(vec![guarded(reopened)], now + 1_000);
+    assert!(!net.nodes[0].signing_paused());
+    net.run_for(2_000);
+    assert!(net.height(0) >= height + 4, "{} vs {height}", net.height(0));
+    let after = SignGuard::open(&state_path, me, 3).unwrap().last().unwrap();
+    assert!(after.height > last.height);
+}
+
+#[test]
+fn a_second_instance_of_a_validator_waits_until_the_first_is_gone() {
+    let (keys, genesis, config) = validators(4);
+    let me = ValidatorId::of(&keys[0].public_key());
+    let mut net = memory_net(4);
+    net.run_for(3_000);
+    let height = net.height(0);
+    assert!(height >= 3);
+
+    // Validator 0 is started again on another machine, from an empty data
+    // directory, while the first instance still runs.
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("sign_state.json");
+    let mut twin = driver(
+        shared(Blockchain::new(config, genesis).unwrap()),
+        Some(keys[0].clone()),
+    );
+    twin.set_sign_guard(SignGuard::open(&state_path, me, 3).unwrap());
+    net.add(twin);
+    net.run_for(5_000);
+
+    // It follows the chain but keeps seeing its key at work, so it signs
+    // nothing: no double signs, nobody slashed.
+    let twin = 4;
+    assert!(net.height(twin) >= height + 5, "{}", net.height(twin));
+    assert!(net.nodes[twin].signing_paused());
+    assert!(!state_path.exists(), "the twin signed something");
+    net.assert_agreement();
+    for i in 0..4 {
+        let chain = net.chain(i);
+        let chain = chain.lock().unwrap();
+        let status = chain.validators.get(&me).unwrap().status;
+        assert!(
+            !matches!(status, ValidatorStatus::Jailed { .. }),
+            "node {i}: {status:?}"
+        );
+        assert!((1..=chain.height()).all(|h| chain
+            .block_by_height(h)
+            .unwrap()
+            .unwrap()
+            .evidence
+            .is_empty()));
+    }
+
+    // The first instance stops: after three blocks without its key the
+    // twin takes over.
+    net.down.insert(0);
+    net.run_for(5_000);
+    assert!(!net.nodes[twin].signing_paused());
+    let last = SignGuard::open(&state_path, me, 3).unwrap().last().unwrap();
+    assert!(last.height > height + 5, "{}", last.height);
+    let chain = net.chain(twin);
+    let chain = chain.lock().unwrap();
+    let commit = chain.tip_commit().unwrap();
+    assert!(
+        commit.signatures.iter().any(|s| s.validator == me),
+        "the twin's precommit made it into a commit"
+    );
 }
 
 #[test]

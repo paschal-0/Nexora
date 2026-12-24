@@ -35,6 +35,7 @@ use nexora::node::format::{
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
 use nexora::node::rpc::{HeadJson, ValidatorJson};
+use nexora::node::signguard::{SignGuard, DEFAULT_CHECK_BLOCKS};
 use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
@@ -126,6 +127,13 @@ struct RunArgs {
     /// Do not look for peers beyond --peer (no Kademlia).
     #[arg(long)]
     no_discovery: bool,
+
+    /// A validator without a sign state (sign_state.json in the data
+    /// directory: a new machine, a wiped or restored node) first watches
+    /// this many finalized blocks and signs only once none carries its
+    /// key, in case another instance is still running. 0 disables.
+    #[arg(long, default_value_t = DEFAULT_CHECK_BLOCKS)]
+    double_sign_check_blocks: u64,
 
     /// Snapshot the chain every this many blocks and serve the snapshots
     /// over RPC, for fast sync (0 disables).
@@ -672,7 +680,30 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         }));
         log::info!("answering attestation challenges on udp://{addr}");
     }
-    let driver = Driver::new(chain.clone(), key, driver_config);
+    let mut driver = Driver::new(chain.clone(), key.clone(), driver_config);
+    if let Some(key) = &key {
+        let path = data_dir.join("sign_state.json");
+        let guard = SignGuard::open(
+            &path,
+            ValidatorId::of(&key.public_key()),
+            args.double_sign_check_blocks,
+        )?;
+        match guard.last() {
+            Some(last) => log::info!(
+                "double-sign guard: last signed height {} round {} {:?}",
+                last.height,
+                last.round,
+                last.step
+            ),
+            None if args.double_sign_check_blocks > 0 => log::info!(
+                "double-sign guard: no sign state in {}; watching {} block(s) for another instance before signing (unless at genesis)",
+                path.display(),
+                args.double_sign_check_blocks
+            ),
+            None => {}
+        }
+        driver.set_sign_guard(guard);
+    }
 
     let (gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
     let snapshot_cache = SnapshotCache::new();

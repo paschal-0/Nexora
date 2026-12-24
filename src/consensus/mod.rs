@@ -18,7 +18,7 @@ pub mod slot;
 pub use beacon::RandomnessBeacon;
 pub use finality::{verify_commit, FinalityRound, Vote, VoteType};
 pub use machine::{
-    Action, ConsensusConfig, ConsensusState, Event, Message, Proposal, ProposerSchedule,
+    Action, ConsensusConfig, ConsensusState, Event, Message, Proposal, ProposerSchedule, SignGate,
     StakeWeightedSchedule, VoterSet,
 };
 pub use scoring::ActivityScorer;
