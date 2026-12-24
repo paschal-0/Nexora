@@ -16,7 +16,7 @@ use crate::crypto::Hash;
 /// Domain tags. Bump the `/vN` suffix whenever a layout changes.
 pub mod domain {
     pub const TRANSACTION: &str = "nexora/tx/v1";
-    pub const BLOCK_HEADER: &str = "nexora/block-header/v3";
+    pub const BLOCK_HEADER: &str = "nexora/block-header/v4";
     pub const VOTE: &str = "nexora/vote/v1";
     pub const COMMIT: &str = "nexora/commit/v1";
     pub const ACCOUNT: &str = "nexora/account/v1";

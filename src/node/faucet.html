@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexora testnet faucet</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2f6fde; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 4rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
+  p.lead { margin-top: 0; opacity: .75; }
+  form { display: flex; gap: .5rem; margin: 2rem 0 1rem; }
+  input { flex: 1; font: inherit; font-family: ui-monospace, monospace; padding: .6rem .75rem;
+          border: 1px solid #8886; border-radius: .4rem; background: transparent; color: inherit; }
+  button { font: inherit; padding: .6rem 1.1rem; border: 0; border-radius: .4rem;
+           background: var(--accent); color: white; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: wait; }
+  #result { min-height: 3rem; font-family: ui-monospace, monospace; font-size: .9rem; word-break: break-all; }
+  .ok { color: #2a9d4b; } .err { color: #d9443a; }
+  small { opacity: .7; }
+</style>
+</head>
+<body>
+<h1>Nexora testnet faucet</h1>
+<p class="lead">{{AMOUNT}} NXR per claim, once every {{COOLDOWN}} hours per address. Testnet NXR has no value.</p>
+<form id="claim">
+  <input id="address" placeholder="0x… your address" autocomplete="off" spellcheck="false" required
+         pattern="0x[0-9a-fA-F]{40}" title="0x followed by 40 hex digits">
+  <button id="send">Send</button>
+</form>
+<div id="result" role="status"></div>
+<p><small>Create an address with <code>nexora keygen</code>. Check your balance with
+<code>nexora status</code> or the block explorer.</small></p>
+<script>
+const form = document.getElementById('claim');
+const result = document.getElementById('result');
+const button = document.getElementById('send');
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  button.disabled = true;
+  result.className = '';
+  result.textContent = 'Sending…';
+  try {
+    const response = await fetch('/api/claim', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ address: document.getElementById('address').value.trim() }),
+    });
+    const body = await response.json();
+    if (response.ok) {
+      result.className = 'ok';
+      result.textContent = `Sent ${body.amount} NXR. Transaction ${body.tx_hash}`;
+    } else {
+      result.className = 'err';
+      result.textContent = body.error || `Error ${response.status}`;
+    }
+  } catch (e) {
+    result.className = 'err';
+    result.textContent = 'The faucet is unreachable. Try again later.';
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

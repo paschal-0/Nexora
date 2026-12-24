@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexora explorer</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2f6fde; --line: #8883; --muted: #8889; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0; }
+  header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; padding: .9rem 1.5rem;
+           border-bottom: 1px solid var(--line); }
+  header a.brand { font-weight: 650; font-size: 1.15rem; color: inherit; text-decoration: none; }
+  header nav a { margin-right: 1rem; }
+  header form { flex: 1; display: flex; min-width: 18rem; }
+  header input { flex: 1; font: inherit; padding: .45rem .7rem; border: 1px solid var(--line);
+                 border-radius: .4rem; background: transparent; color: inherit; }
+  main { max-width: 72rem; margin: 0 auto; padding: 1.5rem; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+  h2 { font-size: 1.05rem; margin: 2rem 0 .6rem; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .75rem; }
+  .stat { border: 1px solid var(--line); border-radius: .5rem; padding: .7rem .9rem; }
+  .stat b { display: block; font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: .85rem; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: .85rem; }
+  table.kv th { width: 12rem; }
+  .mono { font-family: ui-monospace, monospace; font-size: .88rem; word-break: break-all; }
+  .ok { color: #2a9d4b; } .bad { color: #d9443a; } .muted { color: var(--muted); }
+  .scroll { overflow-x: auto; }
+</style>
+</head>
+<body>
+<header>
+  <a class="brand" href="#/">Nexora explorer</a>
+  <nav><a href="#/">Blocks</a><a href="#/validators">Validators</a></nav>
+  <form id="search"><input id="q" placeholder="Block height, block or transaction hash, address" spellcheck="false"></form>
+</header>
+<main id="view">Loading…</main>
+<script>
+const DECIMALS = 9n;
+const view = document.getElementById('view');
+let refresh = null;
+
+async function rpc(method, ...params) {
+  const response = await fetch('/api/' + method, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(params),
+  });
+  const body = await response.json();
+  if (body.error) throw new Error(body.error);
+  return body.result;
+}
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function nxr(base) {
+  const v = BigInt(base || 0), unit = 10n ** DECIMALS;
+  const frac = (v % unit).toString().padStart(Number(DECIMALS), '0').replace(/0+$/, '');
+  const whole = (v / unit).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return whole + (frac ? '.' + frac : '') + ' NXR';
+}
+const short = (h) => h && h.length > 20 ? h.slice(0, 10) + '…' + h.slice(-6) : h;
+const ago = (ms) => { const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  return s < 60 ? s + 's ago' : s < 3600 ? Math.floor(s / 60) + 'm ago' : Math.floor(s / 3600) + 'h ago'; };
+const blockLink = (h) => `<a href="#/block/${h}">${h}</a>`;
+const hashLink = (kind, h) => `<a class="mono" href="#/${kind}/${esc(h)}">${esc(short(h))}</a>`;
+const kv = (rows) => '<table class="kv">' + rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('') + '</table>';
+
+async function home() {
+  const head = await rpc('nexora_head');
+  const heights = [];
+  for (let h = head.height; h >= 0 && heights.length < 20; h--) heights.push(h);
+  const blocks = await Promise.all(heights.map((h) => rpc('nexora_getBlockByHeight', h).catch(() => null)));
+  const stats = [
+    ['Height', head.height.toLocaleString()],
+    ['Finalized', head.finalized_height.toLocaleString()],
+    ['Epoch', head.epoch.toLocaleString()],
+    ['Base fee', head.base_fee + ' /gas'],
+    ['Block reward', nxr(head.block_reward)],
+    ['Burned', nxr(head.total_burned)],
+    ['Pending txs', head.mempool_size],
+  ];
+  view.innerHTML = `<h1>${esc(head.chain_id)}</h1>
+    <div class="stats">${stats.map(([k, v]) => `<div class="stat"><span>${k}</span><b>${esc(v)}</b></div>`).join('')}</div>
+    <h2>Latest blocks</h2><div class="scroll"><table>
+    <tr><th>Height</th><th>Age</th><th>Producer</th><th>Cluster</th><th>Txs</th><th>Gas used</th><th>Base fee</th><th>Hash</th></tr>
+    ${blocks.filter(Boolean).map((b) => `<tr><td>${blockLink(b.height)}</td><td>${ago(b.timestamp)}</td>
+      <td>${hashLink('validator', b.producer)}</td><td>${esc(b.producer_cluster)}</td><td>${b.transactions.length}</td>
+      <td>${b.gas_used.toLocaleString()}</td><td>${b.base_fee}</td><td>${hashLink('block', b.hash)}</td></tr>`).join('')}
+    </table></div>`;
+  refresh = setTimeout(route, Math.max(2000, head.slot_duration_ms || 3000));
+}
+
+function txTable(txs, receipts) {
+  if (!txs.length) return '<p class="muted">No transactions.</p>';
+  return `<div class="scroll"><table><tr><th>Hash</th><th>From</th><th>To</th><th>Value</th><th>Result</th></tr>
+    ${txs.map((tx, i) => { const r = receipts && receipts[i];
+      return `<tr><td>${hashLink('tx', tx.hash)}</td><td>${hashLink('account', tx.from)}</td>
+      <td>${tx.to ? hashLink('account', tx.to) : '<span class="muted">—</span>'}</td><td>${nxr(tx.value)}</td>
+      <td>${r ? (r.success ? '<span class="ok">ok</span>' : `<span class="bad">${esc(r.error || 'failed')}</span>`) : ''}</td></tr>`; }).join('')}
+    </table></div>`;
+}
+
+async function block(id) {
+  const b = /^\d+$/.test(id) ? await rpc('nexora_getBlockByHeight', Number(id)) : await rpc('nexora_getBlockByHash', id);
+  view.innerHTML = `<h1>Block ${b.height}</h1>` + kv([
+    ['Hash', `<span class="mono">${esc(b.hash)}</span>`],
+    ['Parent', b.height > 0 ? hashLink('block', b.parent_hash) : '—'],
+    ['Time', new Date(b.timestamp).toISOString() + ` (${ago(b.timestamp)})`],
+    ['Slot / epoch', `${b.slot} / ${b.epoch}`],
+    ['Producer', `${hashLink('validator', b.producer)} (${esc(b.producer_cluster)})`],
+    ['Gas used', b.gas_used.toLocaleString()],
+    ['Base fee', b.base_fee + ' per gas'],
+    ['Burned in fees', nxr(BigInt(b.gas_used) * BigInt(b.base_fee))],
+    ['Commit signers', b.last_commit_signers],
+    ['State root', `<span class="mono">${esc(b.state_root)}</span>`],
+    ['Navigate', `${b.height > 0 ? blockLink(b.height - 1) + ' ← ' : ''}→ ${blockLink(b.height + 1)}`],
+  ]) + `<h2>Transactions</h2>` + txTable(b.transactions, b.receipts) +
+    (b.cluster_scores && b.cluster_scores.length ? `<h2>Cluster activity</h2><table>
+    <tr><th>Cluster</th><th>Txs</th><th>Signers</th><th>Cross-cluster</th><th>Score</th></tr>
+    ${b.cluster_scores.map((c) => `<tr><td>${esc(c.cluster)}</td><td>${c.tx_count}</td><td>${c.unique_signers}</td>
+      <td>${c.cross_cluster_tx}</td><td>${(c.normalized_score_bps / 100).toFixed(2)}%</td></tr>`).join('')}</table>` : '');
+}
+
+async function tx(hash) {
+  const t = await rpc('nexora_getTransaction', hash);
+  if (!t) throw new Error('No transaction with that hash');
+  const x = t.transaction, r = t.receipt;
+  view.innerHTML = `<h1>Transaction</h1>` + kv([
+    ['Hash', `<span class="mono">${esc(x.hash)}</span>`],
+    ['Status', t.block_height == null ? '<span class="muted">pending</span>'
+      : r && r.success ? '<span class="ok">success</span>' : `<span class="bad">failed: ${esc(r && r.error)}</span>`],
+    ['Block', t.block_height == null ? '—' : `${blockLink(t.block_height)} (index ${t.index})`],
+    ['From', hashLink('account', x.from)],
+    ['To', x.to ? hashLink('account', x.to) : '—'],
+    ['Value', nxr(x.value)],
+    ['Nonce', x.nonce],
+    ['Cluster', esc(x.cluster)],
+    ['Gas used / limit', `${r ? r.gas_used.toLocaleString() : '—'} / ${x.gas_limit.toLocaleString()}`],
+    ['Fee cap', x.gas_price + ' per gas'],
+    ['Data', x.data && x.data !== '0x' ? `<span class="mono">${esc(x.data)}</span>` : '—'],
+  ]);
+}
+
+async function account(address) {
+  const [a, validators] = await Promise.all([rpc('nexora_getAccount', address), rpc('nexora_getValidators')]);
+  const operated = validators.filter((v) => v.operator.toLowerCase() === a.address.toLowerCase());
+  view.innerHTML = `<h1>Account</h1>` + kv([
+    ['Address', `<span class="mono">${esc(a.address)}</span>`],
+    ['Balance', nxr(a.balance)],
+    ['Nonce', a.nonce],
+    ['Home cluster', esc(a.home_cluster || '—')],
+  ]) + (operated.length ? `<h2>Validators operated</h2>` + validatorTable(operated) : '');
+}
+
+function validatorTable(list) {
+  return `<div class="scroll"><table><tr><th>Validator</th><th>Cluster</th><th>Stake</th><th>Status</th><th>Produced</th><th>Missed</th></tr>
+    ${list.map((v) => `<tr><td>${hashLink('validator', v.id)}</td><td>${esc(v.cluster)}</td><td>${nxr(v.stake)}</td>
+      <td>${v.status === 'active' ? '<span class="ok">active</span>' : esc(v.status)}${v.pending ? ` <span class="muted">(${esc(v.pending)})</span>` : ''}</td>
+      <td>${v.blocks_produced}</td><td>${v.slots_missed}</td></tr>`).join('')}</table></div>`;
+}
+
+async function validators() {
+  const [list, anchors] = await Promise.all([rpc('nexora_getValidators'), rpc('nexora_getAnchors')]);
+  const clusters = {};
+  for (const v of list) if (v.status === 'active') clusters[v.cluster] = (clusters[v.cluster] || 0) + 1;
+  view.innerHTML = `<h1>Validators</h1><div class="stats">
+    ${Object.entries(clusters).map(([c, n]) => `<div class="stat"><span>${esc(c)}</span><b>${n} active</b></div>`).join('')}</div>
+    <h2>All validators</h2>${validatorTable(list)}` +
+    (anchors.length ? `<h2>Region anchors</h2><table><tr><th>Name</th><th>Cluster</th><th>Id</th></tr>
+    ${anchors.map((a) => `<tr><td>${esc(a.name)}</td><td>${esc(a.cluster)}</td><td class="mono">${esc(a.id)}</td></tr>`).join('')}</table>` : '');
+}
+
+async function validator(id) {
+  const v = (await rpc('nexora_getValidators')).find((x) => x.id.toLowerCase() === id.toLowerCase());
+  if (!v) throw new Error('No validator with that id');
+  view.innerHTML = `<h1>Validator</h1>` + kv([
+    ['Id', `<span class="mono">${esc(v.id)}</span>`],
+    ['Operator', hashLink('account', v.operator)],
+    ['Cluster', esc(v.cluster)],
+    ['Stake', nxr(v.stake)],
+    ['Status', esc(v.status) + (v.until_epoch != null ? ` until epoch ${v.until_epoch}` : '') + (v.jail_reason ? ` (${esc(v.jail_reason)})` : '')],
+    ['Pending', esc(v.pending || '—')],
+    ['Blocks produced', v.blocks_produced],
+    ['Slots missed', `${v.slots_missed} (${v.consecutive_missed} in a row)`],
+    ['Attestation endpoint', esc(v.attest_endpoint || '—')],
+    ['Public key', `<span class="mono">${esc(v.public_key)}</span>`],
+  ]);
+}
+
+async function route() {
+  clearTimeout(refresh);
+  const [, kind, arg] = location.hash.split('/');
+  const routes = { block, tx, account, validator, validators };
+  try {
+    await (kind && routes[kind] ? routes[kind](decodeURIComponent(arg || '')) : home());
+  } catch (e) {
+    view.innerHTML = `<h1>Not found</h1><p class="muted">${esc(e.message)}</p>`;
+  }
+}
+
+document.getElementById('search').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const q = document.getElementById('q').value.trim();
+  if (/^\d+$/.test(q)) location.hash = '#/block/' + q;
+  else if (/^0x[0-9a-fA-F]{40}$/.test(q)) {
+    const validators = await rpc('nexora_getValidators').catch(() => []);
+    location.hash = (validators.some((v) => v.id.toLowerCase() === q.toLowerCase()) ? '#/validator/' : '#/account/') + q;
+  } else if (/^0x[0-9a-fA-F]{64}$/.test(q)) {
+    const found = await rpc('nexora_getTransaction', q).catch(() => null);
+    location.hash = (found ? '#/tx/' : '#/block/') + q;
+  } else view.innerHTML = '<h1>Not found</h1><p class="muted">Enter a block height, a 0x hash or a 0x address.</p>';
+});
+window.addEventListener('hashchange', route);
+route();
+</script>
+</body>
+</html>

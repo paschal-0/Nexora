@@ -76,8 +76,39 @@ impl RpcClient {
         super::format::parse_hex_bytes(&hex)
     }
 
+    /// Submit an already signed transaction; returns its hash.
+    pub async fn send(
+        &self,
+        tx: &crate::types::transaction::SignedTransaction,
+    ) -> Result<String, String> {
+        self.inner
+            .request(
+                "nexora_sendTransaction",
+                rpc_params![TransactionJson::from(tx)],
+            )
+            .await
+            .map_err(|e| self.err(e))
+    }
+
+    /// Call any method with positional parameters, as raw JSON.
+    pub async fn call(
+        &self,
+        method: &str,
+        params: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let mut array = jsonrpsee::core::params::ArrayParams::new();
+        for param in params {
+            array.insert(param).map_err(|e| e.to_string())?;
+        }
+        self.inner
+            .request(method, array)
+            .await
+            .map_err(|e| self.err(e))
+    }
+
     /// Sign and submit a transaction from `key` at its next nonce; returns
-    /// the transaction hash.
+    /// the transaction hash. A `gas_price` of 0 offers twice the current
+    /// base fee.
     pub async fn submit(
         &self,
         key: &PrivateKey,
@@ -89,6 +120,11 @@ impl RpcClient {
     ) -> Result<String, String> {
         let from = Address::from_public_key(&key.public_key());
         let head = self.head().await?;
+        // Twice the base fee leaves room for it to rise before inclusion.
+        let gas_price = match gas_price {
+            0 => head.base_fee.max(1).saturating_mul(2),
+            price => price,
+        };
         let account = self.account(&from).await?;
         let tx = TransactionBuilder::new(account.nonce, cluster)
             .chain_id(head.chain_id)

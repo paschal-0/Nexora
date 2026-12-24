@@ -29,6 +29,8 @@ rocksdb = { version = "0.22", default-features = false, optional = true }
 redb = "5"
 clap = { version = "4", features = ["derive"] }
 jsonrpsee = { version = "0.26", features = ["server", "http-client"] }
+# Faucet and block explorer web services.
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "query"] }
 
 # Peer-to-peer networking
 libp2p = { version = "0.57", features = [

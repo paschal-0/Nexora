@@ -90,6 +90,13 @@ pub struct BlockHeader {
     /// file.
     pub consensus_root: Hash,
 
+    /// Base fee per gas in force for this block, derived from the parent
+    /// (see `crate::economics`). Burned on every unit of gas used.
+    pub base_fee: u64,
+
+    /// Gas used by this block's successful transactions.
+    pub gas_used: u64,
+
     /// PoRA activity proof (cluster scores + VRF seed).
     pub activity_proof: ActivityProof,
 
@@ -128,6 +135,8 @@ impl BlockHeader {
             .hash(&self.last_commit_hash)
             .hash(&self.evidence_root)
             .hash(&self.consensus_root)
+            .u64(self.base_fee)
+            .u64(self.gas_used)
             .u64(self.activity_proof.epoch)
             .hash(&self.activity_proof.score_merkle_root)
             .hash(&self.activity_proof.vrf_seed)
@@ -176,6 +185,8 @@ impl Block {
             last_commit_hash: Hash::ZERO,
             evidence_root: Hash::ZERO,
             consensus_root: Hash::ZERO,
+            base_fee: 0,
+            gas_used: 0,
             activity_proof,
             producer: ValidatorId::from_address(crate::crypto::Address::ZERO),
             producer_cluster: ClusterId::AFRICA,

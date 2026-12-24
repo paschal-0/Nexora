@@ -110,7 +110,8 @@ impl Mempool {
         txs
     }
 
-    /// Get block candidates for a cluster in nonce-safe order.
+    /// Get block candidates for a cluster in nonce-safe order, paying at
+    /// least `min_gas_price` (the base fee).
     ///
     /// Selection repeatedly picks the highest-gas ready transaction while
     /// preserving each sender's nonce sequence. Staking calls (including
@@ -121,6 +122,7 @@ impl Mempool {
         cluster_id: ClusterId,
         state: &WorldState,
         limit: usize,
+        min_gas_price: u64,
     ) -> Vec<&SignedTransaction> {
         let staking = crate::staking::staking_address();
         let mut by_sender: HashMap<Address, Vec<&SignedTransaction>> = HashMap::new();
@@ -152,6 +154,9 @@ impl Mempool {
                     .iter()
                     .copied()
                     .find(|tx| tx.nonce == expected_nonce && !used_hashes.contains(&tx.hash()))
+                    // Below the base fee: the sender waits (its later
+                    // nonces cannot go first).
+                    .filter(|tx| tx.gas_price >= min_gas_price)
                 {
                     if best
                         .map(|current| candidate.gas_price > current.gas_price)
@@ -171,6 +176,11 @@ impl Mempool {
         }
 
         selected
+    }
+
+    /// A pending transaction by hash.
+    pub fn get(&self, hash: &Hash) -> Option<&SignedTransaction> {
+        self.transactions.get(hash)
     }
 
     /// Get all pending transactions (unsorted).
@@ -411,7 +421,7 @@ mod tests {
         )
         .unwrap();
 
-        let ordered = pool.get_cluster_txs_ordered(ClusterId::AFRICA, &state, 10);
+        let ordered = pool.get_cluster_txs_ordered(ClusterId::AFRICA, &state, 10, 0);
         assert_eq!(ordered.len(), 2);
         assert_eq!(ordered[0].nonce, 0);
         assert_eq!(ordered[1].nonce, 1);

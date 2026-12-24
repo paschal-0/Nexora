@@ -92,8 +92,21 @@ pub(crate) fn check_snapshot(
     Ok(())
 }
 
+/// Where a transaction was included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxLocation {
+    pub block_hash: Hash,
+    pub index: u32,
+}
+
 pub trait Storage: Clone {
     fn is_initialized(&self) -> bool;
+
+    /// The block and position of an included transaction. Stores that keep
+    /// no index answer `None`.
+    fn get_tx_location(&self, _tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
+        Ok(None)
+    }
 
     fn put_block(&mut self, block: Block) -> StorageResult<()>;
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>>;
@@ -160,6 +173,7 @@ pub struct InMemoryStorage {
     blocks_by_height: HashMap<u64, Hash>,
     blocks_by_hash: HashMap<Hash, Block>,
     receipts_by_block_hash: HashMap<Hash, Vec<TransactionReceipt>>,
+    tx_index: HashMap<Hash, TxLocation>,
     canonical_tip: Option<(u64, Hash)>,
     state: Option<WorldState>,
     validators: Option<ValidatorSet>,
@@ -173,6 +187,7 @@ impl InMemoryStorage {
             blocks_by_height: HashMap::new(),
             blocks_by_hash: HashMap::new(),
             receipts_by_block_hash: HashMap::new(),
+            tx_index: HashMap::new(),
             canonical_tip: None,
             state: None,
             validators: None,
@@ -238,9 +253,20 @@ impl Storage for InMemoryStorage {
             }
         }
 
+        for (index, tx) in block.transactions.iter().enumerate() {
+            let location = TxLocation {
+                block_hash: hash,
+                index: index as u32,
+            };
+            self.tx_index.insert(tx.hash(), location);
+        }
         self.blocks_by_height.insert(height, hash);
         self.blocks_by_hash.insert(hash, block);
         Ok(())
+    }
+
+    fn get_tx_location(&self, tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
+        Ok(self.tx_index.get(&tx_hash).copied())
     }
 
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {

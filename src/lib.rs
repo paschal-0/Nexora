@@ -24,6 +24,7 @@ pub mod chain;
 pub mod config;
 pub mod consensus;
 pub mod crypto;
+pub mod economics;
 pub mod encoding;
 pub mod execution;
 #[doc(hidden)]

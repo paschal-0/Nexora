@@ -10,7 +10,11 @@
 //! nexora keygen --out key.hex
 //! nexora validator register --key operator.key --validator-key validator.key --cluster europe --stake 1000
 //! nexora validator list
+//! nexora validator gentx --validator-key key.hex --operator 0x… --cluster africa --chain-id … --name …
+//! nexora genesis new --chain-id nexora-testnet-1 && nexora genesis add-gentx gentx/*.json
 //! nexora anchor --key anchor.key                # region anchor service
+//! nexora faucet --key faucet.key --listen 0.0.0.0:8080   # testnet faucet
+//! nexora explorer --listen 0.0.0.0:8081         # block explorer
 //! nexora testnet --validators 4                 # local multi-node network
 //! nexora testnet --validators 4 --sentries      # each validator behind a sentry
 //! nexora testnet --hosts hosts.txt --out devnet # one node per machine
@@ -144,6 +148,12 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
+    /// Print the node's p2p peer id, creating its network key in the data
+    /// directory if there is none yet (for gentx --p2p and peers' --peer).
+    PeerId {
+        #[arg(long, default_value = ".nexora")]
+        data_dir: PathBuf,
+    },
     /// List the snapshots a node serves for fast sync.
     Snapshots {
         #[arg(long, default_value = DEFAULT_RPC)]
@@ -163,7 +173,8 @@ enum Command {
         /// Cluster to submit through.
         #[arg(long, default_value = "africa")]
         cluster: ClusterId,
-        #[arg(long, default_value_t = 1)]
+        /// Fee cap per gas, in base units; 0 offers twice the current base fee.
+        #[arg(long, default_value_t = 0)]
         gas_price: u64,
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
@@ -190,12 +201,51 @@ enum Command {
         /// for the ASN diversity cap.
         #[arg(long)]
         asn_map: Option<PathBuf>,
-        #[arg(long, default_value_t = 1)]
+        /// Fee cap per gas, in base units; 0 offers twice the current base fee.
+        #[arg(long, default_value_t = 0)]
         gas_price: u64,
+    },
+    /// Serve a web faucet that sends testnet NXR from --key's account.
+    Faucet {
+        /// Faucet account key: a 32-byte hex seed, or a path to a file
+        /// containing one.
+        #[arg(long)]
+        key: String,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        listen: SocketAddr,
+        /// NXR per claim.
+        #[arg(long, default_value = "100")]
+        amount: String,
+        /// Hours before the same address or IP may claim again.
+        #[arg(long, default_value_t = 24)]
+        cooldown_hours: u64,
+        /// Claims sent per hour, across everyone.
+        #[arg(long, default_value_t = 500)]
+        max_per_hour: usize,
+        /// Cluster to submit through.
+        #[arg(long, default_value = "africa")]
+        cluster: ClusterId,
+        /// Read the client IP from X-Forwarded-For (only behind a reverse
+        /// proxy that sets it).
+        #[arg(long)]
+        trust_proxy: bool,
+    },
+    /// Serve a block explorer for the chain a node follows. Only read
+    /// methods reach the node, so its RPC can stay private.
+    Explorer {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+        #[arg(long, default_value = "0.0.0.0:8081")]
+        listen: SocketAddr,
     },
     /// Manage validators: staking calls signed by the operator account.
     #[command(subcommand)]
     Validator(ValidatorCommand),
+    /// Build a genesis file: accounts, anchors and validators' gentx files.
+    #[command(subcommand)]
+    Genesis(GenesisCommand),
     /// Create a multi-validator network: on this machine, or one node per
     /// host with --hosts.
     Testnet {
@@ -257,7 +307,8 @@ struct OperatorArgs {
     /// seed, or a path to a file containing one.
     #[arg(long)]
     key: String,
-    #[arg(long, default_value_t = 1)]
+    /// Fee cap per gas, in base units; 0 offers twice the current base fee.
+    #[arg(long, default_value_t = 0)]
     gas_price: u64,
     #[arg(long, default_value = DEFAULT_RPC)]
     rpc: String,
@@ -265,6 +316,36 @@ struct OperatorArgs {
 
 #[derive(Subcommand)]
 enum ValidatorCommand {
+    /// Apply to join a chain at genesis: writes a signed gentx file for the
+    /// coordinator (only public keys and a proof of possession inside).
+    Gentx {
+        /// The node's validator (consensus) key file or hex seed.
+        #[arg(long)]
+        validator_key: String,
+        /// Operator account that will own the stake (0x…); keep its key
+        /// offline.
+        #[arg(long)]
+        operator: String,
+        #[arg(long)]
+        cluster: ClusterId,
+        #[arg(long)]
+        chain_id: String,
+        /// Your display name, e.g. your organization.
+        #[arg(long)]
+        name: String,
+        /// Stake in NXR.
+        #[arg(long, default_value = "1000")]
+        stake: String,
+        /// UDP host:port where anchors reach your --attest-listen.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Public p2p address of your node or sentry, ending in
+        /// /p2p/<peer id> (see the node's startup log).
+        #[arg(long)]
+        p2p: Option<String>,
+        #[arg(long, default_value = "gentx.json")]
+        out: PathBuf,
+    },
     /// Register a new validator operated by --key. It joins at the next
     /// epoch boundary.
     Register {
@@ -341,6 +422,13 @@ fn main() -> ExitCode {
             Some(Command::Keygen { out }) => keygen(out.as_deref()),
             Some(Command::Status { rpc }) => status(&rpc).await,
             Some(Command::Snapshots { rpc }) => list_snapshots(&rpc).await,
+            Some(Command::PeerId { data_dir }) => {
+                std::fs::create_dir_all(&data_dir)
+                    .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+                let identity = load_or_create_identity(&data_dir.join("node.key"))?;
+                println!("{}", identity.public().to_peer_id());
+                Ok(())
+            }
             Some(Command::Transfer {
                 key,
                 to,
@@ -349,7 +437,32 @@ fn main() -> ExitCode {
                 gas_price,
                 rpc,
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
+            Some(Command::Faucet {
+                key,
+                rpc,
+                listen,
+                amount,
+                cooldown_hours,
+                max_per_hour,
+                cluster,
+                trust_proxy,
+            }) => {
+                let config = nexora::node::faucet::FaucetConfig {
+                    key: read_key(&key)?,
+                    rpc,
+                    amount: parse_nxr(&amount)?,
+                    cooldown: std::time::Duration::from_secs(cooldown_hours * 3600),
+                    max_per_hour,
+                    cluster,
+                    trust_proxy,
+                };
+                nexora::node::faucet::serve(listen, config).await
+            }
+            Some(Command::Explorer { rpc, listen }) => {
+                nexora::node::explorer::serve(listen, &rpc).await
+            }
             Some(Command::Validator(command)) => validator(command).await,
+            Some(Command::Genesis(command)) => genesis_command(command),
             Some(Command::Anchor {
                 key,
                 rpc,
@@ -700,9 +813,196 @@ fn read_key(key: &str) -> Result<PrivateKey, String> {
     }
 }
 
+#[derive(Subcommand)]
+enum GenesisCommand {
+    /// Start a genesis file with the default (production) parameters.
+    New {
+        #[arg(long)]
+        chain_id: String,
+        /// Genesis time, Unix ms [default: now].
+        #[arg(long)]
+        time_ms: Option<u64>,
+        /// Slot duration in ms [default: 3000].
+        #[arg(long)]
+        slot_ms: Option<u64>,
+        #[arg(long, default_value = "genesis.json")]
+        out: PathBuf,
+    },
+    /// Fund an account.
+    AddAccount {
+        #[arg(long, default_value = "genesis.json")]
+        genesis: PathBuf,
+        #[arg(long)]
+        address: String,
+        /// Balance in NXR.
+        #[arg(long)]
+        nxr: String,
+    },
+    /// Register a region anchor.
+    AddAnchor {
+        #[arg(long, default_value = "genesis.json")]
+        genesis: PathBuf,
+        /// The anchor key's public key (0x…).
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        cluster: ClusterId,
+        #[arg(long)]
+        name: String,
+    },
+    /// Verify validators' gentx files and add them (all or none).
+    AddGentx {
+        #[arg(long, default_value = "genesis.json")]
+        genesis: PathBuf,
+        /// gentx.json files.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Check a genesis file boots, and summarize it.
+    Check {
+        #[arg(long, default_value = "genesis.json")]
+        genesis: PathBuf,
+    },
+}
+
+fn genesis_command(command: GenesisCommand) -> Result<(), String> {
+    use nexora::node::genesis_file::{GenesisAccountEntry, GenesisAnchorEntry};
+    use nexora::node::gentx::{self, Gentx};
+    match command {
+        GenesisCommand::New {
+            chain_id,
+            time_ms,
+            slot_ms,
+            out,
+        } => {
+            if out.exists() {
+                return Err(format!("{} already exists", out.display()));
+            }
+            let mut config = nexora::config::ChainConfig {
+                chain_id: chain_id.clone(),
+                ..Default::default()
+            };
+            if let Some(slot) = slot_ms {
+                config.slot_duration_ms = slot;
+                config.finality_timeout_ms = slot * 3;
+            }
+            let genesis =
+                nexora::genesis::GenesisConfig::new(chain_id, time_ms.unwrap_or_else(now_ms));
+            let mut file = GenesisFile::from_parts(config, &genesis);
+            file.validators.clear();
+            file.save(&out)?;
+            println!(
+                "wrote {}; add accounts, anchors and gentx files next",
+                out.display()
+            );
+            Ok(())
+        }
+        GenesisCommand::AddAccount {
+            genesis,
+            address,
+            nxr,
+        } => {
+            let mut file = GenesisFile::load(&genesis)?;
+            let address = parse_address(&address)?;
+            if file
+                .accounts
+                .iter()
+                .any(|a| parse_address(&a.address).ok() == Some(address))
+            {
+                return Err(format!("{address} is already funded"));
+            }
+            file.accounts.push(GenesisAccountEntry {
+                address: address.to_hex(),
+                balance: parse_nxr(&nxr)?.to_string(),
+            });
+            file.save(&genesis)
+        }
+        GenesisCommand::AddAnchor {
+            genesis,
+            public_key,
+            cluster,
+            name,
+        } => {
+            let mut file = GenesisFile::load(&genesis)?;
+            nexora::node::format::parse_public_key(&public_key)?;
+            file.anchors.push(GenesisAnchorEntry {
+                public_key,
+                cluster: cluster.name().to_lowercase(),
+                name,
+            });
+            file.save(&genesis)
+        }
+        GenesisCommand::AddGentx { genesis, files } => {
+            let mut file = GenesisFile::load(&genesis)?;
+            let mut gentxs = Vec::new();
+            for path in &files {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                let gentx: Gentx = serde_json::from_str(&text)
+                    .map_err(|e| format!("{}: not a gentx file: {e}", path.display()))?;
+                gentxs.push(gentx);
+            }
+            gentx::add_gentxs(&mut file, &gentxs)?;
+            file.save(&genesis)?;
+            println!("added {} validator(s)", gentxs.len());
+            let peers: Vec<&str> = gentxs
+                .iter()
+                .filter_map(|g| g.p2p_address.as_deref())
+                .collect();
+            if !peers.is_empty() {
+                println!("\npeers to publish with the genesis (each node takes them as --peer):");
+                for peer in peers {
+                    println!("  {peer}");
+                }
+            }
+            Ok(())
+        }
+        GenesisCommand::Check { genesis } => {
+            let file = GenesisFile::load(&genesis)?;
+            print!("{}", gentx::summarize(&file)?);
+            Ok(())
+        }
+    }
+}
+
 async fn validator(command: ValidatorCommand) -> Result<(), String> {
     let (operator, call, value) = match command {
         ValidatorCommand::List { rpc } => return list_validators(&rpc).await,
+        ValidatorCommand::Gentx {
+            validator_key,
+            operator,
+            cluster,
+            chain_id,
+            name,
+            stake,
+            endpoint,
+            p2p,
+            out,
+        } => {
+            if out.exists() {
+                return Err(format!("{} already exists", out.display()));
+            }
+            let key = read_key(&validator_key)?;
+            let gentx = nexora::node::gentx::Gentx::create(
+                &key,
+                &chain_id,
+                &name,
+                parse_address(&operator)?,
+                cluster,
+                parse_nxr(&stake)?,
+                endpoint,
+                p2p,
+            )?;
+            gentx.verify(&chain_id)?;
+            let json = serde_json::to_string_pretty(&gentx).map_err(|e| e.to_string())?;
+            std::fs::write(&out, json + "\n").map_err(|e| format!("{}: {e}", out.display()))?;
+            println!(
+                "wrote {} for validator {}; send it to the network coordinator",
+                out.display(),
+                ValidatorId::of(&key.public_key()).0
+            );
+            return Ok(());
+        }
         ValidatorCommand::Register {
             operator,
             validator_key,

@@ -1,0 +1,201 @@
+# Running a Nexora validator
+
+This guide is for people running a validator on the Nexora public testnet.
+It covers the hardware you need, installing the node, applying for genesis,
+joining later, and day-to-day operation.
+
+Nexora is a Proof of Regional Activity chain. Every validator belongs to one
+**cluster** (Africa, Europe, Asia, Americas) and must actually be in that
+region: region anchors measure round-trip times every epoch, and a
+validator that answers from too far away is slashed and jailed. Run the
+machine in the region you register for.
+
+## Hardware
+
+> These are the testnet requirements. They will be revised from the devnet
+> measurements before mainnet.
+
+| Role | CPU | RAM | Disk | Network |
+|---|---|---|---|---|
+| Validator, minimum | 4 vCPU (x86-64 or ARM64) | 8 GB | 200 GB NVMe SSD | 100 Mbit/s, static public IPv4 |
+| Validator, recommended | 8 vCPU | 16 GB | 500 GB NVMe SSD | 1 Gbit/s |
+| Sentry | 2 vCPU | 4 GB | 200 GB SSD | 100 Mbit/s, public IPv4 |
+| Region anchor | 2 vCPU | 2 GB | 40 GB | low-latency, in its region |
+
+- **OS:** Ubuntu 22.04 or 24.04, or Debian 12. Release binaries need glibc
+  2.35 or later.
+- **Clock:** run chrony or systemd-timesyncd; the installer sets this up.
+  Slots are 3 seconds long, so a skewed clock costs blocks.
+- **Ports:** TCP 30333 (p2p) and UDP 9944 (region attestation) open to the
+  internet. RPC (8545) and metrics (9615) stay on 127.0.0.1.
+- **Where:** a data center or cloud region in your cluster's geography.
+  Region anchors time you against a 45 ms round-trip limit.
+- **Network diversity:** at most **two validators per ASN** (hosting
+  network) in the testnet. On chain, a cluster's validators sharing one ASN
+  are capped at a third of the cluster, and the rest sit out. Prefer smaller
+  providers over the big three clouds where you can.
+
+## 1. Install
+
+On the validator machine:
+
+```sh
+curl -sSfL https://raw.githubusercontent.com/paschal-0/Nexora/main/deploy/install.sh \
+  | sudo bash
+```
+
+This downloads the latest release binary and checks its SHA-256. It then:
+
+- creates a `nexora` system user;
+- generates `/etc/nexora/validator.key`;
+- creates the node's p2p identity;
+- installs a hardened systemd unit.
+
+It does not start the node yet. At the end it prints your **peer id** and
+the gentx command for step 2.
+
+Use `--from-source` to build with cargo instead of downloading, or
+`--binary ./nexora` to install a binary you built yourself.
+
+**Back up `/etc/nexora/validator.key`** somewhere offline. It signs your
+votes. Losing it means re-registering. If it leaks, someone can make you
+double-sign, which burns your stake.
+
+## 2. Apply for genesis (gentx)
+
+Validators that start with the chain apply with a **gentx**. A gentx is a
+signed file holding only public keys and a proof that you own them.
+
+1. **Create an operator account on your own computer, not on the server.**
+   The operator account owns the stake and receives rewards. Its key should
+   never touch the validator machine.
+
+   ```sh
+   nexora keygen --out operator.key     # prints the address
+   ```
+
+2. **Sign the gentx on the validator**, using the command the installer
+   printed:
+
+   ```sh
+   sudo -u nexora nexora validator gentx \
+       --validator-key /etc/nexora/validator.key \
+       --operator 0xYOUR_OPERATOR_ADDRESS \
+       --cluster europe \
+       --chain-id nexora-testnet-1 \
+       --name "Your name or organization" \
+       --endpoint 203.0.113.7:9944 \
+       --p2p /ip4/203.0.113.7/tcp/30333/p2p/12D3KooW... \
+       --out /tmp/gentx.json
+   ```
+
+   - `--endpoint` is where anchors reach your UDP attestation port.
+   - `--p2p` is your public p2p address. If you run sentries, give your
+     sentry's address here instead.
+
+3. **Send `gentx.json` to the coordinator** through the channel in the
+   testnet announcement. It holds no secrets.
+
+## 3. Start with the published genesis
+
+When the coordinator publishes `genesis.json`, its SHA-256 and the seed
+peers, run the installer again:
+
+```sh
+curl -sSfL https://raw.githubusercontent.com/paschal-0/Nexora/main/deploy/install.sh \
+  | sudo bash -s -- \
+      --genesis-url https://…/genesis.json \
+      --genesis-sha256 <hex> \
+      --peer /ip4/…/tcp/30333/p2p/12D3KooW… \
+      --peer /ip4/…/tcp/30333/p2p/12D3KooW…
+```
+
+The installer checks the genesis file, writes `/etc/nexora/nexora.env` and
+starts the service. Check on the node with:
+
+```sh
+nexora status                # height, finalized height, base fee
+journalctl -u nexora -f      # logs
+```
+
+Before the genesis time, the node waits. After it, the node produces and
+votes.
+
+## Joining after genesis
+
+1. Install as in step 1, then start the node with the genesis and peers as
+   in step 3. To skip replaying the chain, sync from a snapshot. Take the
+   trusted block from a source you trust, such as the explorer or the
+   announcement channel:
+
+   ```sh
+   … --snapshot-from http://<rpc of a trusted node>:8545 --trusted-block 120000:0x…
+   ```
+
+2. Once the node has caught up, fund your operator account: use the faucet
+   for fees, and the coordinator provides stake for incentivized
+   participants. Then register from the machine holding the operator key:
+
+   ```sh
+   nexora validator register --key operator.key \
+       --validator-key validator.key \
+       --cluster europe --stake 1000 --rpc http://<your node>:8545
+   nexora validator set-endpoint --key operator.key \
+       --validator 0xYOUR_VALIDATOR_ID --endpoint 203.0.113.7:9944
+   ```
+
+   `register` needs the validator key to produce the proof of possession,
+   but only public keys go on chain. If you would rather not copy the
+   validator key, run `register` on the validator itself with the operator
+   key on a USB stick, then remove it.
+
+You join the active set at the next epoch boundary (5 minutes).
+
+## Sentries (recommended)
+
+A sentry is a keyless node that faces the internet while your validator
+talks only to it. This keeps the validator's IP private and absorbs
+connection floods.
+
+- On each sentry: `install.sh --sentry --genesis-url … --peer …`
+- On the validator: `install.sh --reserved-only --peer <sentry multiaddr> …`
+
+Run sentries in the same region as the validator. Attestation answers come
+from the validator's own `--attest-listen`, so its UDP port must stay
+reachable by the anchors.
+
+## Day-to-day
+
+| Task | Command |
+|---|---|
+| Status | `nexora status` |
+| Your validator | `nexora validator list` or the explorer |
+| Add stake | `nexora validator add-stake --key operator.key --validator 0x… --amount 500` |
+| Leave | `nexora validator unbond --key operator.key --validator 0x…` (stake returns after 21 days) |
+| Back after jailing | `nexora validator unjail --key operator.key --validator 0x…` |
+| Upgrade | rerun `install.sh` (same flags; `--version vX.Y.Z` to pin a release) |
+| Stop / start | `sudo systemctl stop nexora` / `start` |
+
+**What gets you slashed:**
+
+- **Double signing.** Two votes or two proposals in the same round burn your
+  stake. Never run two copies of the same validator key, not even briefly
+  during a migration. Stop the old machine and make sure it is stopped
+  before starting the new one.
+- **False region claim.** Failing attestation for 3 epochs in a row burns 3%
+  and jails you.
+- **Downtime.** Missing `max_consecutive_missed_slots` commits in a row jails
+  you. Unjail after the sentence.
+
+**Monitoring:** the node serves Prometheus metrics on `127.0.0.1:9615`. The
+devnet dashboard and alert rules in `deploy/monitoring/` work for a single
+node too.
+
+## Uninstall
+
+```sh
+sudo bash install.sh --uninstall
+```
+
+This removes the service and the binary. Keys and chain data in
+`/etc/nexora` and `/var/lib/nexora` stay until you delete them.

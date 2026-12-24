@@ -1,0 +1,118 @@
+# Nexora economics
+
+How NXR is created, spent and destroyed. The code is `src/economics.rs`
+and `Blockchain::execute` in `src/chain.rs`. The parameters live in the
+genesis file's `config` section and cannot change after launch without a
+coordinated upgrade.
+
+## Units
+
+1 NXR = 10⁹ base units. Balances, stakes and RPC amounts are base units.
+The CLI takes NXR (`--amount 1.5`).
+
+## Fees: base fee and burn
+
+Every block header carries a **base fee** per gas. Nexora's version of
+EIP-1559 works like this:
+
+- A transfer uses 21,000 gas. The **gas target** of a block is half its
+  capacity: `max_txs_per_block × 21,000 / 2` (10.5 M gas with the defaults).
+- After each block the base fee moves toward demand, by at most ⅛:
+  `next = base × (1 + (gas_used − target) / target / 8)`. A block above
+  target raises it by at least 1. A block below target lowers it, but never
+  under `min_base_fee`.
+- A transaction's `gas_price` is its **fee cap**. It is only included when
+  `gas_price ≥ base_fee`. A block holding a transaction priced under its
+  base fee is invalid. Underpriced transactions wait in the mempool until
+  the fee falls. The mempool refuses anything under `min_base_fee`.
+- For every included transaction:
+  - `gas_used × base_fee` is **burned**.
+  - `gas_used × (gas_price − base_fee)` is the **tip**, paid to the block
+    producer's operator.
+
+The next block's base fee is the `base_fee` field of `nexora_head`. The CLI
+offers twice that by default (`--gas-price 0`), so a transaction survives a
+few full blocks in a row.
+
+## Block rewards and halving
+
+Each block mints `block_reward(height)`:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `block_reward` | 10 NXR | reward of the first era |
+| `halving_interval_blocks` | 42,048,000 | 4 years of 3-second slots |
+
+The reward halves after every interval: blocks 1 to 42,048,000 mint 10 NXR,
+the next interval 5 NXR, and so on. The genesis block mints nothing. Total
+issuance can never exceed `2 × block_reward × halving_interval_blocks`,
+which is **840,960,000 NXR** with the defaults. `economics::check` refuses a
+configuration where this would overflow.
+
+The reward of each block is split:
+
+| Share | Default | Goes to |
+|---|---|---|
+| `producer_reward_bps` | 70% | the producer's operator account |
+| `cluster_reward_bps` | 20% | split equally among the other eligible validators of the producer's cluster |
+| remainder | 10% | burned |
+
+The cluster share pays validators for keeping their region healthy even in
+slots they do not win. When a cluster has no other eligible validator, that
+share is burned too, as is any rounding remainder.
+
+The yearly gross issuance of the first era is 10 NXR × 10,512,000 blocks =
+105.12 M NXR, of which at least 10% is burned straight away.
+
+## Other burns
+
+- **Slashing.** Double votes, double proposals and false activity proofs
+  burn the offender's stake (see P5 in `ROADMAP.md`). A failed region claim
+  burns 3% and jails the validator (P6).
+- **Unknown producer.** Tips of a block whose producer is not in the set are
+  burned rather than paid.
+
+`nexora_head` reports `total_burned` and the next `block_reward`. The
+explorer front page shows both.
+
+## Supply at any height
+
+```
+supply(h) = genesis balances + genesis stakes
+          + Σ block_reward(1..h)
+          − total_burned(h)
+```
+
+`chain::tests` checks this identity across blocks with fees, tips and
+rewards.
+
+## Genesis distribution (public testnet)
+
+> **Proposal: the coordinator decides.** Testnet NXR has no value; these
+> amounts only need to keep the network usable for its whole run.
+
+| Allocation | Amount | Why |
+|---|---|---|
+| Faucet account | 50,000,000 NXR | 100 NXR per claim covers 500,000 claims |
+| Each genesis validator's stake | 1,000 NXR (`MIN_STAKE`), bonded at genesis | from its gentx |
+| Each genesis validator's operator | 10,000 NXR | fees and extra stake |
+| Each region anchor | 1,000 NXR | fees for its epoch reports |
+| Coordinator reserve | 10,000,000 NXR | late validators and incentive payouts |
+
+Build it with `nexora genesis` (see `docs/TESTNET.md`).
+
+Mainnet distribution (team, community, treasury, vesting) is a separate
+decision and out of scope for the testnet.
+
+## Defaults at a glance
+
+| Parameter | Default |
+|---|---|
+| slot | 3 s |
+| `max_txs_per_block` | 1,000 |
+| `min_base_fee` | 1 base unit per gas (a transfer costs at least 0.000021 NXR) |
+| `block_reward` | 10 NXR |
+| `halving_interval_blocks` | 42,048,000 |
+| producer / cluster / burn | 70% / 20% / 10% |
+| `min_validator_stake` | 1,000 NXR |
+| unbonding period | 21 days |

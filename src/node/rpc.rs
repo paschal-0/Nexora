@@ -9,6 +9,7 @@
 //! | `nexora_getValidators`     | none                    | `[ValidatorJson]`  |
 //! | `nexora_getAnchors`        | none                    | `[AnchorJson]`     |
 //! | `nexora_sendTransaction`   | `[TransactionJson]`     | tx hash `"0x…"`    |
+//! | `nexora_getTransaction`    | `["0x tx hash"]`        | [`TxLookupJson`]/null |
 //! | `nexora_getSnapshots`      | none                    | `[SnapshotInfoJson]` |
 //! | `nexora_getSnapshotChunk`  | `[height, index]`       | chunk `"0x…"`      |
 //!
@@ -80,6 +81,29 @@ pub struct HeadJson {
     pub slot_duration_ms: u64,
     #[serde(default)]
     pub slots_per_epoch: u64,
+    /// Base fee per gas of the next block: the least a transaction's
+    /// `gas_price` must offer to be included.
+    #[serde(default)]
+    pub base_fee: u64,
+    /// NXR burned so far (base fees, the reward remainder, slashing), in
+    /// base units.
+    #[serde(default)]
+    pub total_burned: String,
+    /// What the next block mints, in base units (halves every
+    /// `halving_interval_blocks`).
+    #[serde(default)]
+    pub block_reward: String,
+}
+
+/// A transaction found by hash: included in a block, or still pending.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TxLookupJson {
+    pub transaction: TransactionJson,
+    /// `None` while the transaction waits in the mempool.
+    pub block_hash: Option<String>,
+    pub block_height: Option<u64>,
+    pub index: Option<u32>,
+    pub receipt: Option<ReceiptJson>,
 }
 
 /// A region anchor (see `crate::attestation`).
@@ -195,6 +219,10 @@ pub struct BlockJson {
     pub state_root: String,
     #[serde(default)]
     pub consensus_root: String,
+    #[serde(default)]
+    pub base_fee: u64,
+    #[serde(default)]
+    pub gas_used: u64,
     pub tx_root: String,
     pub receipts_root: String,
     pub producer: String,
@@ -219,6 +247,8 @@ impl BlockJson {
             parent_hash: h.parent_hash.to_hex_0x(),
             state_root: h.state_root.to_hex_0x(),
             consensus_root: h.consensus_root.to_hex_0x(),
+            base_fee: h.base_fee,
+            gas_used: h.gas_used,
             tx_root: h.tx_root.to_hex_0x(),
             receipts_root: h.receipts_root.to_hex_0x(),
             producer: h.producer.0.to_hex(),
@@ -381,6 +411,10 @@ fn head_json<S: Storage>(chain: &Blockchain<S>) -> HeadJson {
         mempool_size: chain.mempool.len(),
         slot_duration_ms: chain.config.slot_duration_ms,
         slots_per_epoch: chain.config.slots_per_epoch,
+        base_fee: chain.next_base_fee(),
+        total_burned: chain.total_burned().to_string(),
+        block_reward: crate::economics::block_reward(&chain.config, tip.header.height + 1)
+            .to_string(),
     }
 }
 
@@ -609,6 +643,32 @@ where
                     })
                     .collect::<Vec<_>>(),
             )
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getTransaction", |params, chain, _| {
+            let hash: String = params.one()?;
+            let hash = parse_hash(&hash).map_err(invalid_params)?;
+            let chain = lock(chain);
+            if let Some((block, index, receipt)) =
+                chain.transaction_by_hash(hash).map_err(chain_error)?
+            {
+                return Ok::<_, ErrorObjectOwned>(Some(TxLookupJson {
+                    transaction: TransactionJson::from(&block.transactions[index]),
+                    block_hash: Some(block.hash().to_hex_0x()),
+                    block_height: Some(block.header.height),
+                    index: Some(index as u32),
+                    receipt: receipt.as_ref().map(ReceiptJson::from),
+                }));
+            }
+            Ok(chain.mempool.get(&hash).map(|tx| TxLookupJson {
+                transaction: TransactionJson::from(tx),
+                block_hash: None,
+                block_height: None,
+                index: None,
+                receipt: None,
+            }))
         })
         .expect("unique method name");
 

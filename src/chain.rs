@@ -46,6 +46,7 @@ use crate::consensus::{verify_commit, ActivityScorer, RandomnessBeacon, SlotSche
 use crate::crypto::hash::{merkle_root, Hash};
 use crate::crypto::keys::{PrivateKey, Signature};
 use crate::crypto::Address;
+use crate::economics;
 use crate::encoding::{domain, Encoder};
 use crate::execution::{ExecutionEngine, TransactionReceipt};
 use crate::genesis::GenesisConfig;
@@ -101,6 +102,8 @@ struct BlockExecution {
     burned: u128,
     scorer: ActivityScorer,
     validators: ValidatorSet,
+    /// Gas used by the successful transactions.
+    gas_used: u64,
 }
 
 /// Everything `apply_block` needs, computed once during validation.
@@ -156,6 +159,7 @@ impl<S: Storage> Blockchain<S> {
         if config.slot_duration_ms == 0 || config.slots_per_epoch == 0 {
             return Err("Slot duration and slots per epoch must be non-zero".to_string());
         }
+        economics::check(&config)?;
         if storage.is_initialized() {
             return Err("Storage is already initialized".to_string());
         }
@@ -342,6 +346,7 @@ impl<S: Storage> Blockchain<S> {
         let proof = ActivityProof::new(0, scorer.scores().to_vec(), Hash::ZERO);
         let mut genesis_block = Block::genesis(&genesis.chain_id, genesis.timestamp, proof);
         genesis_block.header.state_root = state.state_root();
+        genesis_block.header.base_fee = config.min_base_fee;
         let beacon = RandomnessBeacon::new(&genesis_block.hash());
         Ok(GenesisParts {
             state,
@@ -471,6 +476,31 @@ impl<S: Storage> Blockchain<S> {
             .map_err(|err| err.to_string())
     }
 
+    /// An included transaction: its block, position and receipt.
+    pub fn transaction_by_hash(
+        &self,
+        tx_hash: Hash,
+    ) -> Result<Option<(Block, usize, Option<TransactionReceipt>)>, String> {
+        let Some(location) = self
+            .storage
+            .get_tx_location(tx_hash)
+            .map_err(|err| err.to_string())?
+        else {
+            return Ok(None);
+        };
+        let Some(block) = self.block_by_hash(location.block_hash)? else {
+            return Ok(None);
+        };
+        let index = location.index as usize;
+        if block.transactions.get(index).map(|tx| tx.hash()) != Some(tx_hash) {
+            return Ok(None);
+        }
+        let receipt = self
+            .receipts_by_block_hash(location.block_hash)?
+            .and_then(|receipts| receipts.get(index).cloned());
+        Ok(Some((block, index, receipt)))
+    }
+
     pub fn receipts_by_block_hash(
         &self,
         hash: Hash,
@@ -491,6 +521,12 @@ impl<S: Storage> Blockchain<S> {
     pub fn add_transaction(&mut self, tx: SignedTransaction) -> Result<Hash, String> {
         if tx.chain_id != self.config.chain_id {
             return Err("Transaction chain_id does not match this chain".to_string());
+        }
+        if tx.gas_price < self.config.min_base_fee {
+            return Err(format!(
+                "Gas price {} is below the minimum base fee {}",
+                tx.gas_price, self.config.min_base_fee
+            ));
         }
         self.mempool.add(tx, &self.state)
     }
@@ -702,7 +738,12 @@ impl<S: Storage> Blockchain<S> {
 
         let transactions: Vec<SignedTransaction> = self
             .mempool
-            .get_cluster_txs_ordered(producer_cluster, &self.state, self.config.max_txs_per_block)
+            .get_cluster_txs_ordered(
+                producer_cluster,
+                &self.state,
+                self.config.max_txs_per_block,
+                self.next_base_fee(),
+            )
             .into_iter()
             .cloned()
             .collect();
@@ -747,6 +788,8 @@ impl<S: Storage> Blockchain<S> {
             last_commit_hash: commit_hash(self.tip_commit.as_ref()),
             evidence_root: evidence_root(&evidence),
             consensus_root,
+            base_fee: self.next_base_fee(),
+            gas_used: execution.gas_used,
             activity_proof: ActivityProof::new(
                 view.epoch,
                 view.scorer.scores().to_vec(),
@@ -868,6 +911,16 @@ impl<S: Storage> Blockchain<S> {
         if block.transactions.len() > self.config.max_txs_per_block {
             return Err("Block has too many transactions".to_string());
         }
+        if header.base_fee != self.next_base_fee() {
+            return Err("Block base_fee is invalid".to_string());
+        }
+        if block
+            .transactions
+            .iter()
+            .any(|tx| tx.gas_price < header.base_fee)
+        {
+            return Err("Block includes a transaction priced below the base fee".to_string());
+        }
         if block.evidence.len() > MAX_EVIDENCE_PER_BLOCK {
             return Err("Block has too much evidence".to_string());
         }
@@ -957,6 +1010,9 @@ impl<S: Storage> Blockchain<S> {
             header.producer,
             header.producer_cluster,
         );
+        if header.gas_used != execution.gas_used {
+            return Err("Block gas_used is invalid".to_string());
+        }
         if header.state_root != execution.state.state_root() {
             return Err("Block state_root is invalid".to_string());
         }
@@ -1180,22 +1236,31 @@ impl<S: Storage> Blockchain<S> {
             receipts.push(receipt);
         }
 
-        let successful_fees: u128 = transactions
-            .iter()
-            .zip(receipts.iter())
-            .filter(|(_, receipt)| receipt.success)
-            .map(|(tx, receipt)| receipt.gas_used as u128 * tx.gas_price as u128)
-            .sum();
+        // 5. Fees: the base fee is burned, the rest is the producer's tip.
+        // Every included transaction pays at least the base fee (checked).
+        let base_fee = self.next_base_fee();
+        let mut gas_used = 0u64;
+        let mut tips = 0u128;
+        for (tx, receipt) in transactions.iter().zip(&receipts) {
+            if receipt.success {
+                gas_used = gas_used.saturating_add(receipt.gas_used);
+                burned += u128::from(receipt.gas_used) * u128::from(base_fee);
+                tips += u128::from(receipt.gas_used) * u128::from(tx.gas_price - base_fee);
+            }
+        }
 
-        // 5. Rewards, to operators: 70% producer, 20% split across cluster
-        // peers, the rest burned. Any rounding remainder, and the peer share
-        // when there are no peers, is burned too.
-        let reward_pool = self.config.block_reward + successful_fees;
-        let producer_reward = reward_pool * 70 / 100;
+        // 6. Rewards, to operators: the producer's share plus its tips, the
+        // cluster share split across its peers, the rest burned. Any
+        // rounding remainder, and the peer share when there are no peers,
+        // is burned too.
+        let reward_pool = economics::block_reward(&self.config, height);
+        let producer_reward = reward_pool * self.config.producer_reward_bps / 10_000;
         let mut paid = 0u128;
         if let Some(v) = validators.get(&producer) {
-            Self::credit(&mut state, v.operator, producer_reward);
+            Self::credit(&mut state, v.operator, producer_reward + tips);
             paid += producer_reward;
+        } else {
+            burned += tips;
         }
         let peers: Vec<Address> = validators
             .eligible_in_cluster(producer_cluster)
@@ -1204,7 +1269,8 @@ impl<S: Storage> Blockchain<S> {
             .map(|validator| validator.operator)
             .collect();
         if !peers.is_empty() {
-            let per_peer = (reward_pool * 20 / 100) / peers.len() as u128;
+            let per_peer =
+                (reward_pool * self.config.cluster_reward_bps / 10_000) / peers.len() as u128;
             for operator in &peers {
                 Self::credit(&mut state, *operator, per_peer);
             }
@@ -1218,7 +1284,17 @@ impl<S: Storage> Blockchain<S> {
             burned,
             scorer,
             validators,
+            gas_used,
         }
+    }
+
+    /// The base fee of the next block, from the tip.
+    pub fn next_base_fee(&self) -> u64 {
+        let tip = &self.tip().header;
+        if tip.height == 0 {
+            return tip.base_fee.max(self.config.min_base_fee);
+        }
+        economics::next_base_fee(&self.config, tip.base_fee, tip.gas_used)
     }
 
     fn metadata(&self) -> ChainMetadata {
@@ -1290,10 +1366,13 @@ mod tests {
 
     impl Net {
         fn new(clusters: &[ClusterId]) -> Self {
+            Self::with_config(clusters, ChainConfig::dev())
+        }
+
+        fn with_config(clusters: &[ClusterId], config: ChainConfig) -> Self {
             let validators: Vec<PrivateKey> =
                 (0..clusters.len()).map(|i| key(100 + i as u8)).collect();
             let sender = key(1);
-            let config = ChainConfig::dev();
             let mut genesis = GenesisConfig::new(config.chain_id.clone(), GENESIS_TS)
                 .with_account(addr_of(&sender), Account::nxr_to_base(10_000));
             for (validator, &cluster) in validators.iter().zip(clusters) {
@@ -1833,6 +1912,93 @@ mod tests {
         assert!(Snapshot::decode(b"NXS1garbage").is_err());
         assert!(Snapshot::decode(b"nope").is_err());
         restore(net.chain.snapshot(), trusted).unwrap();
+    }
+
+    fn priced_transfer(net: &Net, nonce: u64, gas_price: u64) -> SignedTransaction {
+        TransactionBuilder::new(nonce, ClusterId::AFRICA)
+            .chain_id(net.chain.config.chain_id.clone())
+            .to(addr_of(&key(9)))
+            .value(1)
+            .gas_price(gas_price)
+            .sign(&net.sender)
+    }
+
+    #[test]
+    fn test_base_fee_rises_with_full_blocks_and_is_burned() {
+        let mut config = ChainConfig::dev();
+        config.max_txs_per_block = 2; // gas target: one transfer
+        config.min_base_fee = 10;
+        let mut net = Net::with_config(&[ClusterId::AFRICA], config);
+        assert_eq!(net.chain.next_base_fee(), 10);
+
+        // Two transfers fill the block: twice the target.
+        net.chain
+            .add_transaction(priced_transfer(&net, 0, 50))
+            .unwrap();
+        net.chain
+            .add_transaction(priced_transfer(&net, 1, 50))
+            .unwrap();
+        let operator = net.chain.validators.to_vec()[0].operator;
+        let operator_before = net.chain.state.balance_of(&operator);
+        let burned_before = net.chain.total_burned();
+        let block = net.advance(1);
+        assert_eq!(block.header.base_fee, 10);
+        assert_eq!(block.header.gas_used, 2 * economics::TRANSFER_GAS);
+
+        // The base fee is burned; the tip (50 - 10 per gas) is the producer's.
+        let gas = u128::from(2 * economics::TRANSFER_GAS);
+        let reward = economics::block_reward(&net.chain.config, 1);
+        let producer_share = reward * net.chain.config.producer_reward_bps / 10_000;
+        assert_eq!(
+            net.chain.state.balance_of(&operator) - operator_before,
+            producer_share + gas * 40
+        );
+        assert_eq!(
+            net.chain.total_burned() - burned_before,
+            gas * 10 + (reward - producer_share)
+        );
+
+        // Full block: +1/8. Empty block: back down, never under the floor.
+        assert_eq!(net.chain.next_base_fee(), 11);
+        let empty = net.advance(2);
+        assert_eq!(empty.header.base_fee, 11);
+        assert_eq!(net.chain.next_base_fee(), 10);
+    }
+
+    #[test]
+    fn test_underpriced_transactions_wait_and_cannot_be_forced_in() {
+        let mut config = ChainConfig::dev();
+        config.min_base_fee = 5;
+        let mut net = Net::with_config(&[ClusterId::AFRICA], config);
+        assert!(net
+            .chain
+            .add_transaction(priced_transfer(&net, 0, 4))
+            .unwrap_err()
+            .contains("base fee"));
+
+        // A producer that slips one in anyway is rejected.
+        let mut block = net.produce(1);
+        block.transactions.push(priced_transfer(&net, 0, 4));
+        block.header.tx_root = merkle_root(
+            &block
+                .transactions
+                .iter()
+                .map(|tx| tx.hash())
+                .collect::<Vec<_>>(),
+        );
+        resign(&mut block, net.producer_key(1));
+        let err = net.chain.validate_block(&block).unwrap_err();
+        assert!(err.contains("below the base fee"), "{err}");
+
+        // A wrong base fee in the header is rejected too.
+        let mut block = net.produce(1);
+        block.header.base_fee += 1;
+        resign(&mut block, net.producer_key(1));
+        assert!(net
+            .chain
+            .validate_block(&block)
+            .unwrap_err()
+            .contains("base_fee"));
     }
 
     /// Node B holds a transaction whose nonce is consumed by a different

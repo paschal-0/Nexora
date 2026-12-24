@@ -1,0 +1,75 @@
+name: Release
+
+# Push a tag like v0.8.0 to build Linux binaries and publish a GitHub release.
+# deploy/install.sh downloads nexora-<arch>-linux.tar.gz and its .sha256 from
+# the latest release (or the one named with --version).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # 22.04 runners: the binary needs glibc 2.35, which covers
+          # Ubuntu 22.04+ and Debian 12+.
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked --lib
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          asset=nexora-${{ matrix.arch }}-linux.tar.gz
+          strip target/release/nexora
+          tar -czf "$asset" -C target/release nexora
+          sha256sum "$asset" > "$asset.sha256"
+          ./target/release/nexora --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nexora-${{ matrix.arch }}
+          path: nexora-${{ matrix.arch }}-linux.tar.gz*
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp deploy/install.sh dist/
+          (cd dist && sha256sum nexora-*.tar.gz install.sh > SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi

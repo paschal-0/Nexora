@@ -418,6 +418,8 @@ fn compute_vectors() -> BTreeMap<String, String> {
         last_commit_hash: commit_hash(Some(&commit)),
         evidence_root: evidence_root(&evidence),
         consensus_root: h("consensus"),
+        base_fee: 7,
+        gas_used: 21_000,
         activity_proof: proof,
         producer: ValidatorId::from_address(addr(10)),
         producer_cluster: ClusterId::AFRICA,
@@ -430,6 +432,29 @@ fn compute_vectors() -> BTreeMap<String, String> {
     header.signature = key(10).sign(&header.signable_bytes());
     put("header.hash", header.hash().to_hex());
     put("header.signature", hex::encode(header.signature.to_bytes()));
+
+    // --- economics -------------------------------------------------------
+    let econ = ChainConfig::default();
+    let target = nexora::economics::gas_target(&econ);
+    put(
+        "economics.base_fee_full_empty_half",
+        format!(
+            "{},{},{}",
+            nexora::economics::next_base_fee(&econ, 1_000_000, 2 * target),
+            nexora::economics::next_base_fee(&econ, 1_000_000, 0),
+            nexora::economics::next_base_fee(&econ, 1_000_000, target),
+        ),
+    );
+    let interval = econ.halving_interval_blocks;
+    put(
+        "economics.reward_at_1_interval_interval+1",
+        format!(
+            "{},{},{}",
+            nexora::economics::block_reward(&econ, 1),
+            nexora::economics::block_reward(&econ, interval),
+            nexora::economics::block_reward(&econ, interval + 1),
+        ),
+    );
 
     // --- end to end: genesis and first block ----------------------------
     // Covers bootstrap, execution, rewards, scoring, beacon and producer

@@ -76,6 +76,40 @@ pub struct ChainConfig {
     /// accepted.
     #[serde(default = "default_max_evidence_age")]
     pub max_evidence_age_blocks: u64,
+
+    /// Floor of the base fee per gas (see `crate::economics`).
+    #[serde(default = "default_min_base_fee")]
+    pub min_base_fee: u64,
+
+    /// The block reward halves every this many blocks; 0 never halves.
+    #[serde(default = "default_halving_interval")]
+    pub halving_interval_blocks: u64,
+
+    /// Share of each block reward paid to the producer's operator.
+    #[serde(default = "default_producer_reward_bps")]
+    pub producer_reward_bps: u128,
+
+    /// Share of each block reward split among the producer's cluster peers.
+    /// The rest of the reward is burned.
+    #[serde(default = "default_cluster_reward_bps")]
+    pub cluster_reward_bps: u128,
+}
+
+fn default_min_base_fee() -> u64 {
+    1
+}
+
+/// Four years of 3-second blocks.
+fn default_halving_interval() -> u64 {
+    4 * 365 * 24 * 60 * 60 / 3
+}
+
+fn default_producer_reward_bps() -> u128 {
+    7_000
+}
+
+fn default_cluster_reward_bps() -> u128 {
+    2_000
 }
 
 fn default_region_max_rtt_ms() -> u32 {
@@ -128,6 +162,10 @@ impl Default for ChainConfig {
             asn_cap_bps: default_asn_cap_bps(),
             max_consecutive_missed_slots: default_max_consecutive_missed(),
             max_evidence_age_blocks: default_max_evidence_age(),
+            min_base_fee: default_min_base_fee(),
+            halving_interval_blocks: default_halving_interval(),
+            producer_reward_bps: default_producer_reward_bps(),
+            cluster_reward_bps: default_cluster_reward_bps(),
         }
     }
 }

@@ -12,7 +12,9 @@ use nexora::crypto::Hash;
 use nexora::crypto::{Address, PrivateKey};
 use nexora::genesis::GenesisConfig;
 use nexora::node::client::RpcClient;
-use nexora::node::rpc::{AccountJson, BlockJson, HeadJson, TransactionJson, ValidatorJson};
+use nexora::node::rpc::{
+    AccountJson, BlockJson, HeadJson, TransactionJson, TxLookupJson, ValidatorJson,
+};
 use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain,
@@ -552,6 +554,13 @@ async fn rpc_end_to_end_transfer() {
         "{err}"
     );
 
+    // Pending: found in the mempool, not yet in a block.
+    let pending: Option<TxLookupJson> = client
+        .request("nexora_getTransaction", rpc_params![tx_hash.clone()])
+        .await
+        .unwrap();
+    assert_eq!(pending.unwrap().block_height, None);
+
     // Run consensus until the first block, which includes it.
     let mut net = LocalNet::new(vec![driver(chain, Some(dev::validator_key()))]);
     net.run_for(10);
@@ -575,6 +584,25 @@ async fn rpc_end_to_end_transfer() {
         .await
         .unwrap();
     assert_eq!(by_hash.unwrap().height, 1);
+
+    let found: Option<TxLookupJson> = client
+        .request("nexora_getTransaction", rpc_params![tx_hash.clone()])
+        .await
+        .unwrap();
+    let found = found.unwrap();
+    assert_eq!(found.block_height, Some(1));
+    assert_eq!(found.index, Some(0));
+    assert!(found.receipt.unwrap().success);
+    assert_eq!(block.base_fee, ChainConfig::dev().min_base_fee);
+    assert_eq!(block.gas_used, nexora::economics::TRANSFER_GAS);
+    let unknown: Option<TxLookupJson> = client
+        .request(
+            "nexora_getTransaction",
+            rpc_params![format!("0x{}", Hash::compute(b"nope").to_hex())],
+        )
+        .await
+        .unwrap();
+    assert!(unknown.is_none());
     let missing: Option<BlockJson> = client
         .request("nexora_getBlockByHeight", rpc_params![99])
         .await
@@ -801,4 +829,102 @@ fn validators_behind_sentries_finalize_through_relays() {
     let mut net = LocalNet::with_links(nodes, &links);
     net.run_for(5_000);
     assert_eq!(net.height(0), 0);
+}
+
+/// One HTTP/1.1 request over a fresh connection: (status, body).
+async fn http(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    let status = response[9..12].parse().unwrap();
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn faucet_and_explorer_serve_the_chain() {
+    use nexora::node::{explorer, faucet};
+    let dir = tempfile::tempdir().unwrap();
+    let chain = shared(dev_chain(&dir.path().join("chain.redb")));
+    let (_handle, rpc_addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        chain.clone(),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
+    let rpc_url = format!("http://{rpc_addr}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let faucet_addr = listener.local_addr().unwrap();
+    let config = faucet::FaucetConfig {
+        key: dev::faucet_key(),
+        rpc: rpc_url.clone(),
+        amount: Account::nxr_to_base(100),
+        cooldown: std::time::Duration::from_secs(3600),
+        max_per_hour: 2,
+        cluster: ClusterId::AFRICA,
+        trust_proxy: false,
+    };
+    tokio::spawn(faucet::serve_on(listener, config));
+
+    let (status, page) = http(faucet_addr, "GET", "/", "").await;
+    assert_eq!(status, 200);
+    assert!(page.contains("100 NXR per claim"), "{page}");
+
+    let (status, _) = http(faucet_addr, "POST", "/api/claim", r#"{"address":"nope"}"#).await;
+    assert_eq!(status, 400);
+
+    // First claim goes out; it lands in the mempool, not yet in a block.
+    let a = Address::from_public_key(&PrivateKey::from_bytes(&[21; 32]).public_key());
+    let claim = format!(r#"{{"address":"{}"}}"#, a.to_hex());
+    let (status, body) = http(faucet_addr, "POST", "/api/claim", &claim).await;
+    assert_eq!(status, 200, "{body}");
+    let sent: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(sent["amount"], "100");
+    assert_eq!(chain.lock().unwrap().mempool.len(), 1);
+
+    // The same client is told to wait, even for another address.
+    let (status, _) = http(faucet_addr, "POST", "/api/claim", &claim).await;
+    assert_eq!(status, 429);
+    let b = Address::from_public_key(&PrivateKey::from_bytes(&[22; 32]).public_key());
+    let other = format!(r#"{{"address":"{}"}}"#, b.to_hex());
+    let (status, _) = http(faucet_addr, "POST", "/api/claim", &other).await;
+    assert_eq!(status, 429);
+
+    // The explorer forwards reads and refuses everything else.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let explorer_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { explorer::serve_on(listener, &rpc_url).await });
+    let (status, page) = http(explorer_addr, "GET", "/", "").await;
+    assert_eq!(status, 200);
+    assert!(page.contains("Nexora explorer"));
+    let (status, body) = http(explorer_addr, "POST", "/api/nexora_head", "[]").await;
+    assert_eq!(status, 200);
+    let head: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(head["result"]["chain_id"], "nexora-dev");
+    assert_eq!(head["result"]["mempool_size"], 1);
+    let tx_hash = sent["tx_hash"].as_str().unwrap();
+    let (_, body) = http(
+        explorer_addr,
+        "POST",
+        "/api/nexora_getTransaction",
+        &format!(r#"["{tx_hash}"]"#),
+    )
+    .await;
+    let lookup: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(lookup["result"]["transaction"]["to"], a.to_hex());
+    let (status, _) = http(explorer_addr, "POST", "/api/nexora_sendTransaction", "[{}]").await;
+    assert_eq!(status, 400);
 }

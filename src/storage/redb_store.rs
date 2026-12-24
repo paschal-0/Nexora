@@ -10,6 +10,7 @@
 //! | `block_heights` | height (`u64`) | block hash               |
 //! | `receipts`      | block hash     | bincode `Vec<Receipt>`   |
 //! | `accounts`      | address        | bincode `Account`        |
+//! | `tx_index`      | tx hash        | block hash ‖ index (u32) |
 //! | `singletons`    | name           | tip, metadata, validators, … |
 //!
 //! Accounts get a table of their own so that a block writes only the
@@ -18,7 +19,7 @@
 //!
 //! bincode is fine here: this is local storage, never hashed by consensus.
 
-use super::{ChainMetadata, Storage, StorageError, StorageResult};
+use super::{ChainMetadata, Storage, StorageError, StorageResult, TxLocation};
 use crate::consensus::ActivityScorer;
 use crate::crypto::Hash;
 use crate::execution::TransactionReceipt;
@@ -37,6 +38,7 @@ const HEIGHTS: TableDefinition<u64, &[u8]> = TableDefinition::new("block_heights
 const RECEIPTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("receipts");
 const SINGLETONS: TableDefinition<&str, &[u8]> = TableDefinition::new("singletons");
 const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
+const TX_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_index");
 
 const KEY_CANONICAL_TIP: &str = "canonical_tip";
 const KEY_METADATA: &str = "metadata";
@@ -82,6 +84,7 @@ impl RedbStorage {
         txn.open_table(RECEIPTS).map_err(db_err)?;
         txn.open_table(SINGLETONS).map_err(db_err)?;
         txn.open_table(ACCOUNTS).map_err(db_err)?;
+        txn.open_table(TX_INDEX).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
 
         Ok(RedbStorage {
@@ -114,6 +117,22 @@ impl RedbStorage {
             None => self.load_state()?,
         };
         Ok(state.diff(&base))
+    }
+
+    fn index_transactions(
+        txn: &redb::WriteTransaction,
+        block: &Block,
+        block_hash: Hash,
+    ) -> StorageResult<()> {
+        let mut table = txn.open_table(TX_INDEX).map_err(db_err)?;
+        for (index, tx) in block.transactions.iter().enumerate() {
+            let mut value = block_hash.as_bytes().to_vec();
+            value.extend_from_slice(&(index as u32).to_be_bytes());
+            table
+                .insert(tx.hash().as_bytes().as_slice(), value.as_slice())
+                .map_err(db_err)?;
+        }
+        Ok(())
     }
 
     fn write_accounts(
@@ -241,7 +260,27 @@ impl Storage for RedbStorage {
                 .insert(hash.as_bytes().as_slice(), bytes.as_slice())
                 .map_err(db_err)?;
         }
+        Self::index_transactions(&txn, &block, hash)?;
         txn.commit().map_err(db_err)
+    }
+
+    fn get_tx_location(&self, tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(TX_INDEX).map_err(db_err)?;
+        let Some(value) = table.get(tx_hash.as_bytes().as_slice()).map_err(db_err)? else {
+            return Ok(None);
+        };
+        let bytes = value.value();
+        if bytes.len() != 36 {
+            return Err(StorageError::Corrupt("bad tx index entry".into()));
+        }
+        let mut block_hash = [0u8; 32];
+        block_hash.copy_from_slice(&bytes[..32]);
+        let index = u32::from_be_bytes(bytes[32..].try_into().expect("4 bytes"));
+        Ok(Some(TxLocation {
+            block_hash: Hash(block_hash),
+            index,
+        }))
     }
 
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {
@@ -407,6 +446,7 @@ impl Storage for RedbStorage {
 
         let txn = self.db.begin_write().map_err(db_err)?;
         Self::write_accounts(&txn, &changes)?;
+        Self::index_transactions(&txn, &block, hash)?;
         {
             let key = hash.as_bytes().as_slice();
             txn.open_table(HEIGHTS)
