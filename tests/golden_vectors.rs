@@ -14,7 +14,7 @@
 //!
 //! and review the JSON diff before committing.
 
-use nexora::chain::{vrf_input, vrf_output, Blockchain};
+use nexora::chain::{vrf_input, Blockchain};
 use nexora::config::ChainConfig;
 use nexora::consensus::finality::vote_sign_bytes;
 use nexora::consensus::machine::{proposal_sign_bytes, ProposerSchedule};
@@ -24,10 +24,13 @@ use nexora::crypto::hash::merkle_root;
 use nexora::crypto::{Address, Hash, PrivateKey};
 use nexora::execution::{ExecutionEngine, TransactionReceipt};
 use nexora::genesis::GenesisConfig;
+use nexora::staking::{pop_message, staking_address, StakingCall};
 use nexora::state::WorldState;
 use nexora::types::account::Account;
 use nexora::types::activity::{ActivityProof, ClusterScore};
-use nexora::types::block::{commit_hash, BlockHeader, CommitInfo, CommitSignature, VrfProof};
+use nexora::types::block::{
+    commit_hash, evidence_root, BlockHeader, CommitInfo, CommitSignature, Evidence, VrfProof,
+};
 use nexora::types::cluster::ClusterId;
 use nexora::types::transaction::TransactionBuilder;
 use nexora::types::validator::{ValidatorId, ValidatorInfo, ValidatorStatus};
@@ -200,8 +203,8 @@ fn compute_vectors() -> BTreeMap<String, String> {
 
     let validators: Vec<ValidatorInfo> = (10u8..14)
         .map(|seed| {
-            let mut info = ValidatorInfo::new(
-                key(seed).public_key(),
+            let mut info = ValidatorInfo::from_key(
+                &key(seed),
                 ClusterId::AFRICA,
                 ValidatorInfo::MIN_STAKE * (seed as u128 - 9),
                 0,
@@ -227,8 +230,41 @@ fn compute_vectors() -> BTreeMap<String, String> {
     // --- vrf ------------------------------------------------------------
     let input = vrf_input(CHAIN_ID, 42, &randomness);
     put("vrf.input", hex::encode(&input));
-    let vrf_proof = key(10).sign(&input).to_bytes().to_vec();
-    put("vrf.output", vrf_output(&vrf_proof).to_hex());
+    let vrf_key = key(10).vrf_key();
+    put(
+        "vrf.public_key",
+        hex::encode(vrf_key.public_key().to_bytes()),
+    );
+    let (vrf_out, vrf_proof) = vrf_key.prove(&input);
+    put("vrf.proof", hex::encode(&vrf_proof));
+    put("vrf.output", vrf_out.to_hex());
+    assert_eq!(
+        vrf_key.public_key().verify(&input, &vrf_proof),
+        Some(vrf_out)
+    );
+
+    // --- staking --------------------------------------------------------
+    put("staking.address", staking_address().to_hex());
+    put(
+        "staking.pop_message",
+        hex::encode(pop_message(
+            CHAIN_ID,
+            &addr(20),
+            &vrf_key.public_key(),
+            ClusterId::EUROPE,
+        )),
+    );
+    let register = StakingCall::register(CHAIN_ID, &key(10), addr(20), ClusterId::EUROPE);
+    put("staking.register_call", hex::encode(register.encode()));
+    put(
+        "staking.unbond_call",
+        hex::encode(
+            StakingCall::Unbond {
+                validator: ValidatorId::from_address(addr(10)),
+            }
+            .encode(),
+        ),
+    );
 
     // --- votes & commits ------------------------------------------------
     let vote_bytes = vote_sign_bytes(CHAIN_ID, VoteType::Precommit, 9, 1, &h("block9"), 77);
@@ -255,6 +291,28 @@ fn compute_vectors() -> BTreeMap<String, String> {
     };
     put("commit.hash", commit_hash(Some(&commit)).to_hex());
     put("commit.hash_none", commit_hash(None).to_hex());
+
+    // --- evidence -------------------------------------------------------
+    let conflicting = Vote::sign(
+        &key(10),
+        CHAIN_ID,
+        VoteType::Precommit,
+        9,
+        1,
+        h("block9-fork"),
+        78,
+    );
+    let evidence = vec![Evidence::DoubleVote {
+        first: vote.clone(),
+        second: conflicting,
+    }];
+    put("evidence.double_vote_hash", evidence[0].hash().to_hex());
+    put(
+        "evidence.double_vote_offence",
+        evidence[0].offence_key().to_hex(),
+    );
+    put("evidence.root", evidence_root(&evidence).to_hex());
+    put("evidence.root_empty", evidence_root(&[]).to_hex());
 
     // --- proposals & proposer selection --------------------------------
     put(
@@ -301,11 +359,12 @@ fn compute_vectors() -> BTreeMap<String, String> {
         tx_root: merkle_root(&[tx.hash()]),
         receipts_root: ExecutionEngine::receipts_root(&receipts),
         last_commit_hash: commit_hash(Some(&commit)),
+        evidence_root: evidence_root(&evidence),
         activity_proof: proof,
         producer: ValidatorId::from_address(addr(10)),
         producer_cluster: ClusterId::AFRICA,
         vrf_proof: VrfProof {
-            output: vrf_output(&vrf_proof),
+            output: vrf_out,
             proof: vrf_proof,
         },
         signature: nexora::crypto::Signature::zero(),
@@ -321,21 +380,9 @@ fn compute_vectors() -> BTreeMap<String, String> {
     config.chain_id = CHAIN_ID.to_string();
     let genesis = GenesisConfig::new(CHAIN_ID, 1_000)
         .with_account(addr(1), Account::nxr_to_base(10_000))
-        .with_validator(
-            key(10).public_key(),
-            ClusterId::AFRICA,
-            ValidatorInfo::MIN_STAKE,
-        )
-        .with_validator(
-            key(11).public_key(),
-            ClusterId::AFRICA,
-            ValidatorInfo::MIN_STAKE,
-        )
-        .with_validator(
-            key(12).public_key(),
-            ClusterId::EUROPE,
-            ValidatorInfo::MIN_STAKE,
-        );
+        .with_validator_key(&key(10), ClusterId::AFRICA, ValidatorInfo::MIN_STAKE)
+        .with_validator_key(&key(11), ClusterId::AFRICA, ValidatorInfo::MIN_STAKE)
+        .with_validator_key(&key(12), ClusterId::EUROPE, ValidatorInfo::MIN_STAKE);
     let mut chain = Blockchain::new(config, genesis).unwrap();
     put("chain.genesis_hash", chain.tip().hash().to_hex());
     put(

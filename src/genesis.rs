@@ -1,6 +1,6 @@
 //! Genesis configuration for bootstrapping a Nexora chain.
 
-use crate::crypto::{Address, PublicKey};
+use crate::crypto::{Address, PrivateKey, PublicKey, VrfPublicKey};
 use crate::types::cluster::ClusterId;
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +11,15 @@ pub struct GenesisAccount {
     pub balance: u128,
 }
 
-/// Validator allocated at genesis.
+/// Validator allocated at genesis, bonded from block 0.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenesisValidator {
+    /// Ed25519 consensus key.
     pub public_key: PublicKey,
+    /// sr25519 VRF key, derived from the same seed as the consensus key.
+    pub vrf_public_key: VrfPublicKey,
+    /// Account that owns the stake and receives rewards.
+    pub operator: Address,
     pub cluster_id: ClusterId,
     pub stake: u128,
 }
@@ -43,17 +48,33 @@ impl GenesisConfig {
         self
     }
 
-    pub fn with_validator(
-        mut self,
-        public_key: PublicKey,
+    pub fn with_validator(mut self, validator: GenesisValidator) -> Self {
+        self.validators.push(validator);
+        self
+    }
+
+    /// A validator whose keys come from `key`'s seed and whose operator is
+    /// `operator`.
+    pub fn with_validator_operated_by(
+        self,
+        key: &PrivateKey,
+        operator: Address,
         cluster_id: ClusterId,
         stake: u128,
     ) -> Self {
-        self.validators.push(GenesisValidator {
-            public_key,
+        self.with_validator(GenesisValidator {
+            public_key: key.public_key(),
+            vrf_public_key: key.vrf_key().public_key(),
+            operator,
             cluster_id,
             stake,
-        });
-        self
+        })
+    }
+
+    /// A validator operated by its own consensus address: convenient for dev
+    /// chains and tests, where nobody needs a separate cold account.
+    pub fn with_validator_key(self, key: &PrivateKey, cluster_id: ClusterId, stake: u128) -> Self {
+        let operator = Address::from_public_key(&key.public_key());
+        self.with_validator_operated_by(key, operator, cluster_id, stake)
     }
 }

@@ -116,7 +116,7 @@ fn four_validator_genesis(keys: &[PrivateKey]) -> GenesisConfig {
     ];
     let mut genesis = GenesisConfig::new(ChainConfig::dev().chain_id, now_ms());
     for (key, cluster) in keys.iter().zip(clusters) {
-        genesis = genesis.with_validator(key.public_key(), cluster, ValidatorInfo::MIN_STAKE);
+        genesis = genesis.with_validator_key(key, cluster, ValidatorInfo::MIN_STAKE);
     }
     genesis
 }

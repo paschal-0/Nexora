@@ -24,7 +24,7 @@ pub enum VoteType {
 }
 
 impl VoteType {
-    fn tag(self) -> u8 {
+    pub fn tag(self) -> u8 {
         match self {
             VoteType::Prevote => 1,
             VoteType::Precommit => 2,
@@ -279,7 +279,7 @@ mod tests {
         for &stake in stakes {
             let key = PrivateKey::generate();
             let id = set
-                .register(key.public_key(), ClusterId::AFRICA, stake, 0)
+                .register(ValidatorInfo::from_key(&key, ClusterId::AFRICA, stake, 0))
                 .unwrap();
             set.bond(id).unwrap();
             keys.push(key);

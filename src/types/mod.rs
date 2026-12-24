@@ -6,6 +6,7 @@ pub mod account;
 pub mod activity;
 pub mod block;
 pub mod cluster;
+pub mod evidence;
 pub mod transaction;
 pub mod validator;
 

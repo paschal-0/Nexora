@@ -1,6 +1,6 @@
 //! Text formats shared by genesis files, the RPC API and the CLI.
 
-use crate::crypto::{Address, Hash, PrivateKey, PublicKey, Signature};
+use crate::crypto::{Address, Hash, PrivateKey, PublicKey, Signature, VrfPublicKey};
 use crate::types::account::Account;
 
 fn strip_0x(s: &str) -> &str {
@@ -32,6 +32,10 @@ pub fn parse_hash(s: &str) -> Result<Hash, String> {
 
 pub fn parse_public_key(s: &str) -> Result<PublicKey, String> {
     PublicKey::from_bytes(&decode_fixed(s, "public key")?).map_err(|e| e.to_string())
+}
+
+pub fn parse_vrf_public_key(s: &str) -> Result<VrfPublicKey, String> {
+    VrfPublicKey::from_bytes(&decode_fixed(s, "VRF public key")?)
 }
 
 pub fn parse_signature(s: &str) -> Result<Signature, String> {

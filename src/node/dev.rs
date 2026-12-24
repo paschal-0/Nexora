@@ -36,8 +36,8 @@ pub fn genesis(genesis_time_ms: u64) -> GenesisFile {
             Address::from_public_key(&faucet_key().public_key()),
             Account::nxr_to_base(DEV_FAUCET_NXR),
         )
-        .with_validator(
-            validator_key().public_key(),
+        .with_validator_key(
+            &validator_key(),
             ClusterId::AFRICA,
             ValidatorInfo::MIN_STAKE,
         );

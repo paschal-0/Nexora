@@ -48,6 +48,24 @@ pub struct ChainConfig {
     /// epoch to count toward its cluster's `UniqueSigners`. Every counted
     /// Sybil address has to lock this much at the same time.
     pub min_signer_balance: u128,
+
+    /// A validator that misses this many of its leader slots in a row is
+    /// slashed for downtime and jailed.
+    #[serde(default = "default_max_consecutive_missed")]
+    pub max_consecutive_missed_slots: u64,
+
+    /// Misbehaviour evidence older than this many blocks is no longer
+    /// accepted.
+    #[serde(default = "default_max_evidence_age")]
+    pub max_evidence_age_blocks: u64,
+}
+
+fn default_max_consecutive_missed() -> u64 {
+    50
+}
+
+fn default_max_evidence_age() -> u64 {
+    10_000
 }
 
 impl Default for ChainConfig {
@@ -70,6 +88,8 @@ impl Default for ChainConfig {
             max_txs_per_block: 1_000,
             max_block_size_bytes: 2 * 1024 * 1024, // 2 MB
             min_signer_balance: 10_000_000_000,    // 10 NXR
+            max_consecutive_missed_slots: default_max_consecutive_missed(),
+            max_evidence_age_blocks: default_max_evidence_age(),
         }
     }
 }
@@ -85,6 +105,7 @@ impl ChainConfig {
             min_validator_stake: 100_000_000, // 0.1 NXR (low for testing)
             unbonding_period_ms: 60_000,      // 1 minute
             min_validators_per_cluster: 1,    // allow single-node clusters
+            max_consecutive_missed_slots: 10,
             ..Default::default()
         }
     }
@@ -92,6 +113,16 @@ impl ChainConfig {
     /// Epoch duration in milliseconds.
     pub fn epoch_duration_ms(&self) -> u64 {
         self.slot_duration_ms * self.slots_per_epoch
+    }
+
+    /// Whole epochs covering `duration_ms` (at least one).
+    pub fn epochs_for(&self, duration_ms: u64) -> u64 {
+        duration_ms.div_ceil(self.epoch_duration_ms().max(1)).max(1)
+    }
+
+    /// The unbonding period in epochs.
+    pub fn unbonding_epochs(&self) -> u64 {
+        self.epochs_for(self.unbonding_period_ms)
     }
 }
 

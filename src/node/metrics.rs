@@ -228,14 +228,17 @@ impl Metrics {
 
     /// Prometheus text exposition (format 0.0.4).
     pub fn render<S: Storage>(&self, chain: &SharedChain<S>, info: &NodeInfo) -> String {
-        let (height, finalized, tip_ms, slot, mempool, chain_id, validators) = {
+        let (height, finalized, tip_ms, slot, mempool, chain_id, validators, staked, evidence) = {
             let chain = chain.lock().unwrap_or_else(|e| e.into_inner());
-            let mut validators: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            let mut validators: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
             for v in chain.validators.all() {
                 let entry = validators.entry(cluster_label(v.cluster_id)).or_default();
                 entry.0 += 1;
                 if v.is_eligible() {
                     entry.1 += 1;
+                }
+                if v.is_jailed() {
+                    entry.2 += 1;
                 }
             }
             (
@@ -246,6 +249,8 @@ impl Metrics {
                 chain.mempool.len(),
                 chain.config.chain_id.clone(),
                 validators,
+                chain.validators.total_stake(),
+                chain.pending_evidence().len(),
             )
         };
         let m = self.with(|m| m.clone());
@@ -307,9 +312,10 @@ impl Metrics {
             &mut out,
             "nexora_validators",
             "gauge",
-            "Validators per cluster (state=eligible counts only those that can be selected).",
+            "Validators per cluster (state=eligible counts only those that can be selected; \
+             state=jailed those slashed and not yet unjailed).",
         );
-        for (cluster, (all, eligible)) in &validators {
+        for (cluster, (all, eligible, jailed)) in &validators {
             let _ = writeln!(
                 out,
                 "nexora_validators{{cluster=\"{cluster}\",state=\"all\"}} {all}"
@@ -318,7 +324,23 @@ impl Metrics {
                 out,
                 "nexora_validators{{cluster=\"{cluster}\",state=\"eligible\"}} {eligible}"
             );
+            let _ = writeln!(
+                out,
+                "nexora_validators{{cluster=\"{cluster}\",state=\"jailed\"}} {jailed}"
+            );
         }
+        gauge(
+            &mut out,
+            "nexora_staked_nxr",
+            "Stake bonded across all validators, in NXR.",
+            staked as f64 / 1e9,
+        );
+        gauge(
+            &mut out,
+            "nexora_evidence_pending",
+            "Misbehaviour evidence waiting to be included in a block.",
+            evidence,
+        );
         labelled(
             &mut out,
             "nexora_blocks_finalized_total",

@@ -16,15 +16,15 @@ use crate::crypto::Hash;
 /// Domain tags. Bump the `/vN` suffix whenever a layout changes.
 pub mod domain {
     pub const TRANSACTION: &str = "nexora/tx/v1";
-    pub const BLOCK_HEADER: &str = "nexora/block-header/v1";
+    pub const BLOCK_HEADER: &str = "nexora/block-header/v2";
     pub const VOTE: &str = "nexora/vote/v1";
     pub const COMMIT: &str = "nexora/commit/v1";
     pub const ACCOUNT: &str = "nexora/account/v1";
     pub const STATE_ROOT: &str = "nexora/state-root/v1";
     pub const CLUSTER_SCORE: &str = "nexora/cluster-score/v1";
     pub const RECEIPT: &str = "nexora/receipt/v1";
-    pub const VRF_INPUT: &str = "nexora/vrf-input/v1";
-    pub const VRF_OUTPUT: &str = "nexora/vrf-output/v1";
+    pub const VRF_INPUT: &str = "nexora/vrf-input/v2";
+    pub const VRF_KEY: &str = "nexora/vrf-key/v1";
     pub const SLOT_SEED: &str = "nexora/slot-seed/v1";
     pub const VALIDATOR_SEED: &str = "nexora/validator-seed/v1";
     pub const BEACON_GENESIS: &str = "nexora/beacon-genesis/v1";
@@ -33,6 +33,10 @@ pub mod domain {
     pub const BEACON_SKIP: &str = "nexora/beacon-skip/v1";
     pub const PROPOSAL: &str = "nexora/proposal/v1";
     pub const PROPOSER_SEED: &str = "nexora/proposer-seed/v1";
+    pub const EVIDENCE: &str = "nexora/evidence/v1";
+    pub const STAKING_CALL: &str = "nexora/staking-call/v1";
+    pub const VALIDATOR_POP: &str = "nexora/validator-pop/v1";
+    pub const STAKING_ADDRESS: &str = "nexora/staking-address/v1";
 }
 
 /// Builds a canonical, domain-separated byte string.
@@ -105,9 +109,89 @@ impl Encoder {
     }
 }
 
+/// Reads what an [`Encoder`] wrote, for messages that arrive as bytes
+/// (staking calls). Every read is bounds-checked; [`Decoder::finish`]
+/// rejects trailing bytes, so one message has exactly one encoding.
+pub struct Decoder<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Decoder<'a> {
+    /// Start reading `data`, which must begin with `domain`'s tag.
+    pub fn new(data: &'a [u8], domain: &str) -> Result<Self, String> {
+        let mut d = Decoder { rest: data };
+        if d.bytes()? != domain.as_bytes() {
+            return Err(format!("not a {domain} message"));
+        }
+        Ok(d)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.rest.len() < n {
+            return Err("message is truncated".to_string());
+        }
+        let (head, tail) = self.rest.split_at(n);
+        self.rest = tail;
+        Ok(head)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    pub fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.fixed()?))
+    }
+
+    pub fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.fixed()?))
+    }
+
+    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        Ok(self.take(N)?.try_into().expect("took N bytes"))
+    }
+
+    pub fn bytes(&mut self) -> Result<&'a [u8], String> {
+        let len = self.u32()? as usize;
+        self.take(len)
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err("message has trailing bytes".to_string())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_decoder_reads_what_the_encoder_wrote() {
+        let mut e = Encoder::new(domain::STAKING_CALL);
+        e.u8(3).u32(9).u64(11).fixed(&[7; 4]).str("hi");
+        let bytes = e.finish();
+        let mut d = Decoder::new(&bytes, domain::STAKING_CALL).unwrap();
+        assert_eq!(d.u8().unwrap(), 3);
+        assert_eq!(d.u32().unwrap(), 9);
+        assert_eq!(d.u64().unwrap(), 11);
+        assert_eq!(d.fixed::<4>().unwrap(), [7; 4]);
+        assert_eq!(d.bytes().unwrap(), b"hi");
+        d.finish().unwrap();
+
+        assert!(Decoder::new(&bytes, domain::VOTE).is_err());
+        let mut d = Decoder::new(&bytes[..bytes.len() - 1], domain::STAKING_CALL).unwrap();
+        d.u8().unwrap();
+        d.u32().unwrap();
+        d.u64().unwrap();
+        d.fixed::<4>().unwrap();
+        assert!(d.bytes().is_err(), "truncated");
+        let d = Decoder::new(&bytes, domain::STAKING_CALL).unwrap();
+        assert!(d.finish().is_err(), "trailing bytes");
+    }
 
     #[test]
     fn test_domain_separation() {

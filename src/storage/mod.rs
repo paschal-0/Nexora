@@ -43,6 +43,10 @@ pub struct ChainMetadata {
     /// Verified commit for the tip block, once one has been collected. The
     /// next block must carry it as `last_commit`.
     pub tip_commit: Option<CommitInfo>,
+    /// The validator set that voted on the tip: the set as it stood before
+    /// the tip was applied. The tip's commit is checked against it, since
+    /// the tip itself may have changed the set (slashing, epoch changes).
+    pub tip_voters: ValidatorSet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +200,7 @@ impl InMemoryStorage {
             total_burned,
             finalized_height: 0,
             tip_commit: None,
+            tip_voters: validators.clone(),
         };
         storage.commit_chain_snapshot(block, Vec::new(), state, validators, scorer, metadata)?;
         Ok(storage)
@@ -424,8 +429,8 @@ pub(crate) mod conformance {
         let hash = block.hash();
         let account = Address::from_public_key(&PrivateKey::from_bytes(&[7; 32]).public_key());
         let state = WorldState::with_genesis_accounts(vec![(account, Account::nxr_to_base(1))]);
-        let validator = ValidatorInfo::new(
-            PrivateKey::from_bytes(&[8; 32]).public_key(),
+        let validator = ValidatorInfo::from_key(
+            &PrivateKey::from_bytes(&[8; 32]),
             ClusterId::AFRICA,
             ValidatorInfo::MIN_STAKE,
             1_000,
@@ -441,6 +446,7 @@ pub(crate) mod conformance {
             total_burned: 5,
             finalized_height: 0,
             tip_commit: None,
+            tip_voters: validators.clone(),
         };
         (block, state, validators, scorer, metadata)
     }

@@ -8,17 +8,29 @@
 //!     { "address": "0x…", "balance": "1000000000000000" }
 //!   ],
 //!   "validators": [
-//!     { "public_key": "0x…", "cluster": "africa", "stake": "1000000000000" }
+//!     {
+//!       "public_key": "0x…", "vrf_public_key": "0x…", "operator": "0x…",
+//!       "cluster": "africa", "stake": "1000000000000"
+//!     }
 //!   ]
 //! }
 //! ```
 //!
+//! A validator's `public_key` is its consensus key and `vrf_public_key` its
+//! slot-VRF key (both held by the node). `operator` is the account that
+//! owns the stake and receives rewards; it defaults to the consensus key's
+//! address, but production validators should name a separate cold account.
+//!
 //! Balances and stakes are strings in base units (1 NXR = 10^9), because
 //! u128 values do not survive JSON number parsing in most clients.
 
-use super::format::{hex0x, parse_address, parse_base_units, parse_public_key};
+use super::format::{
+    hex0x, parse_address, parse_base_units, parse_public_key, parse_vrf_public_key,
+};
 use crate::config::ChainConfig;
+use crate::crypto::Address;
 use crate::genesis::GenesisConfig;
+use crate::genesis::GenesisValidator;
 use crate::types::validator::ValidatorInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -33,6 +45,9 @@ pub struct GenesisAccountEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GenesisValidatorEntry {
     pub public_key: String,
+    pub vrf_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
     pub cluster: String,
     pub stake: String,
 }
@@ -80,6 +95,8 @@ impl GenesisFile {
                 .iter()
                 .map(|v| GenesisValidatorEntry {
                     public_key: hex0x(v.public_key.to_bytes()),
+                    vrf_public_key: hex0x(v.vrf_public_key.to_bytes()),
+                    operator: Some(v.operator.to_hex()),
                     cluster: v.cluster_id.name().to_lowercase(),
                     stake: v.stake.to_string(),
                 })
@@ -117,6 +134,11 @@ impl GenesisFile {
             if !seen_keys.insert(public_key.to_bytes()) {
                 return Err(context("duplicate public key".to_string()));
             }
+            let vrf_public_key = parse_vrf_public_key(&entry.vrf_public_key).map_err(context)?;
+            let operator = match &entry.operator {
+                Some(operator) => parse_address(operator).map_err(context)?,
+                None => Address::from_public_key(&public_key),
+            };
             let cluster = entry.cluster.parse().map_err(context)?;
             let stake = parse_base_units(&entry.stake).map_err(context)?;
             if stake < ValidatorInfo::MIN_STAKE {
@@ -125,7 +147,13 @@ impl GenesisFile {
                     ValidatorInfo::MIN_STAKE
                 )));
             }
-            genesis = genesis.with_validator(public_key, cluster, stake);
+            genesis = genesis.with_validator(GenesisValidator {
+                public_key,
+                vrf_public_key,
+                operator,
+                cluster_id: cluster,
+                stake,
+            });
         }
 
         Ok((self.config, genesis))
@@ -139,12 +167,12 @@ mod tests {
     use crate::types::cluster::ClusterId;
 
     fn sample() -> GenesisFile {
-        let validator = PrivateKey::from_bytes(&[3; 32]).public_key();
+        let validator = PrivateKey::from_bytes(&[3; 32]);
         let account = Address::from_public_key(&PrivateKey::from_bytes(&[4; 32]).public_key());
         let config = ChainConfig::dev();
         let genesis = GenesisConfig::new(config.chain_id.clone(), 1_000)
             .with_account(account, 5_000)
-            .with_validator(validator, ClusterId::ASIA, ValidatorInfo::MIN_STAKE);
+            .with_validator_key(&validator, ClusterId::ASIA, ValidatorInfo::MIN_STAKE);
         GenesisFile::from_parts(config, &genesis)
     }
 
@@ -160,6 +188,39 @@ mod tests {
         assert_eq!(genesis.accounts[0].balance, 5_000);
         assert_eq!(genesis.validators[0].cluster_id, ClusterId::ASIA);
         assert_eq!(genesis.validators[0].stake, ValidatorInfo::MIN_STAKE);
+    }
+
+    #[test]
+    fn test_operator_roundtrips_and_defaults_to_consensus_address() {
+        let validator = PrivateKey::from_bytes(&[3; 32]);
+        let (_, genesis) = sample().into_parts().unwrap();
+        assert_eq!(
+            genesis.validators[0].operator,
+            Address::from_public_key(&validator.public_key())
+        );
+        assert_eq!(
+            genesis.validators[0].vrf_public_key,
+            validator.vrf_key().public_key()
+        );
+
+        let operator = Address::from_public_key(&PrivateKey::from_bytes(&[5; 32]).public_key());
+        let mut file = sample();
+        file.validators[0].operator = Some(operator.to_hex());
+        let (_, genesis) = file.into_parts().unwrap();
+        assert_eq!(genesis.validators[0].operator, operator);
+
+        let mut file = sample();
+        file.validators[0].operator = None;
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(!json.contains("operator"));
+        let (_, genesis) = serde_json::from_str::<GenesisFile>(&json)
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(
+            genesis.validators[0].operator,
+            Address::from_public_key(&validator.public_key())
+        );
     }
 
     #[test]
@@ -189,6 +250,10 @@ mod tests {
             .into_parts()
             .unwrap_err()
             .contains("validators[0]"));
+
+        let mut bad_vrf = sample();
+        bad_vrf.validators[0].vrf_public_key = "0x1234".to_string();
+        assert!(bad_vrf.into_parts().unwrap_err().contains("VRF"));
 
         let mut duplicate = sample();
         duplicate.accounts.push(duplicate.accounts[0].clone());

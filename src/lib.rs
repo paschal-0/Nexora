@@ -14,6 +14,7 @@
 //! - `chain`      — Block production, validation and import
 //! - `storage`    — In-memory, redb and RocksDB persistence
 //! - `validators` — Validator set and lifecycle
+//! - `staking`    — Staking calls: register, add stake, unbond, unjail
 //! - `genesis`    — Genesis configuration
 //! - `node`       — Genesis files, block producer loop, JSON-RPC API
 //! - `config`     — Chain configuration
@@ -27,6 +28,7 @@ pub mod execution;
 pub mod genesis;
 pub mod mempool;
 pub mod node;
+pub mod staking;
 pub mod state;
 pub mod storage;
 pub mod types;

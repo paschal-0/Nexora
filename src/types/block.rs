@@ -5,6 +5,7 @@ use crate::crypto::keys::Signature;
 use crate::encoding::{domain, Encoder};
 use crate::types::activity::ActivityProof;
 use crate::types::cluster::ClusterId;
+pub use crate::types::evidence::{evidence_root, Evidence};
 use crate::types::transaction::SignedTransaction;
 use crate::types::validator::ValidatorId;
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ impl VrfProof {
 }
 
 /// The block header, containing all metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
     /// Protocol version.
     pub version: u32,
@@ -77,6 +78,9 @@ pub struct BlockHeader {
     /// Hash of `Block::last_commit` (`Hash::ZERO` when absent), so the header
     /// signature also covers the finality proof for the parent.
     pub last_commit_hash: Hash,
+
+    /// Merkle root of `Block::evidence` (`Hash::ZERO` when there is none).
+    pub evidence_root: Hash,
 
     /// PoRA activity proof (cluster scores + VRF seed).
     pub activity_proof: ActivityProof,
@@ -114,6 +118,7 @@ impl BlockHeader {
             .hash(&self.tx_root)
             .hash(&self.receipts_root)
             .hash(&self.last_commit_hash)
+            .hash(&self.evidence_root)
             .u64(self.activity_proof.epoch)
             .hash(&self.activity_proof.score_merkle_root)
             .hash(&self.activity_proof.vrf_seed)
@@ -132,6 +137,10 @@ impl Block {
     }
 
     /// Verify that the `tx_root` in the header matches the actual transactions.
+    pub fn verify_evidence_root(&self) -> bool {
+        evidence_root(&self.evidence) == self.header.evidence_root
+    }
+
     pub fn verify_tx_root(&self) -> bool {
         let tx_hashes: Vec<Hash> = self.transactions.iter().map(|tx| tx.hash()).collect();
         let computed_root = merkle_root(&tx_hashes);
@@ -156,6 +165,7 @@ impl Block {
             tx_root: Hash::ZERO,
             receipts_root: Hash::ZERO,
             last_commit_hash: Hash::ZERO,
+            evidence_root: Hash::ZERO,
             activity_proof,
             producer: ValidatorId::from_address(crate::crypto::Address::ZERO),
             producer_cluster: ClusterId::AFRICA,
@@ -173,35 +183,6 @@ impl Block {
 }
 
 /// Evidence of validator misbehavior (for slashing).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Evidence {
-    /// The offending validator.
-    pub validator: ValidatorId,
-
-    /// Type of misbehavior.
-    pub kind: EvidenceKind,
-
-    /// Block height at which the offense occurred.
-    pub height: u64,
-
-    /// Timestamp of the evidence.
-    pub timestamp: u64,
-}
-
-/// Types of provable misbehavior.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum EvidenceKind {
-    /// Validator signed two different blocks at the same height.
-    DoubleSign {
-        signature_a: Signature,
-        signature_b: Signature,
-    },
-}
-
-/// BFT commit information from the previous block.
-///
-/// Signatures are only meaningful together with the chain id: verify with
-/// `consensus::finality::verify_commit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitInfo {
     /// Block height this commit is for.

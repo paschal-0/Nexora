@@ -46,10 +46,15 @@ nexora testnet --hosts devnet-hosts.txt --out devnet
 ```
 
 This writes `devnet/`: the genesis (3-second slots, the production value),
-a faucet key, and per node its validator key, network identity and
-`nexora.env`. **It holds every private key of the network**: it is
-git-ignored; back it up somewhere safe. Override the defaults with
+a faucet key, and per node its validator key, operator key, network
+identity and `nexora.env`. **It holds every private key of the network**:
+it is git-ignored; back it up somewhere safe. Override the defaults with
 `--chain-id` and `--slot-ms`.
+
+The validator key signs blocks and votes and goes to the host. The
+operator key owns the stake, collects the rewards and alone can unbond or
+unjail (`nexora validator unbond|unjail --key operator.key ...`). `fleet.sh`
+never copies it; keep it offline.
 
 ## 3. Hosts, binary, launch
 

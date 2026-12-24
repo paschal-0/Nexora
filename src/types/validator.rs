@@ -1,17 +1,21 @@
 //! Validator types and lifecycle for PoRA.
 
-use crate::crypto::{Address, PublicKey};
+use crate::crypto::{Address, PublicKey, VrfPublicKey};
 use crate::types::cluster::ClusterId;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Unique identifier for a validator (same as their address).
+/// Unique identifier for a validator: the address of its consensus key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ValidatorId(pub Address);
 
 impl ValidatorId {
     pub fn from_address(addr: Address) -> Self {
         ValidatorId(addr)
+    }
+
+    pub fn of(key: &PublicKey) -> Self {
+        ValidatorId(Address::from_public_key(key))
     }
 }
 
@@ -24,46 +28,55 @@ impl fmt::Display for ValidatorId {
 /// Validator lifecycle status.
 ///
 /// ```text
-/// PENDING → BONDED → ACTIVE → BONDED (re-enters pool)
-///              ↓                   ↓
-///          UNBONDING            JAILED
-///              ↓                   ↓
-///          UNBONDED             BONDED (after unjail)
+///            register                   epoch boundary
+///  (none) ───────────► PENDING ───────────────────────► BONDED
+///                                                     │   ▲
+///                         unbond, then epoch boundary │   │ unjail, then
+///                                                     ▼   │ epoch boundary
+///  UNBONDED ◄──────────────────────────── UNBONDING   JAILED ◄── slashed
+///         stake refunded once the unbonding
+///         period (in epochs) has passed
 /// ```
+///
+/// Every change except slashing takes effect at an epoch boundary, so the
+/// validator set is fixed for the whole of an epoch. Periods are counted in
+/// epochs, which every node derives from slots, never from wall-clock time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ValidatorStatus {
-    /// Registered but not yet bonded.
+    /// Registered; becomes `Bonded` at the next epoch boundary.
     Pending,
-    /// Bonded (staked) and eligible for selection.
+    /// Staked and eligible for selection and voting.
     Bonded,
-    /// Currently producing/voting on blocks.
+    /// Reserved for a future active-set cap; treated like `Bonded`.
     Active,
-    /// In the process of unbonding (21-day cooldown).
-    Unbonding {
-        /// Timestamp (unix ms) when unbonding completes.
-        completion_time: u64,
-    },
-    /// Fully unbonded, stake returned.
+    /// Leaving: no longer eligible; stake returns at `completion_epoch`.
+    Unbonding { completion_epoch: u64 },
+    /// Gone; stake refunded to the operator.
     Unbonded,
-    /// Jailed due to misbehavior.
+    /// Slashed for misbehaviour; may unjail from `release_epoch`.
     Jailed {
-        /// Timestamp (unix ms) when jail sentence ends.
-        release_time: u64,
-        /// Reason for jailing.
+        release_epoch: u64,
         reason: SlashReason,
     },
+}
+
+/// A change the operator asked for, applied at the next epoch boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingChange {
+    Exit,
+    Unjail,
 }
 
 /// Reasons a validator can be slashed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlashReason {
-    /// Signed two different blocks at the same height.
+    /// Signed two different votes or proposals for the same height and round.
     DoubleSign,
-    /// Missed too many consecutive slots.
+    /// Missed too many of its leader slots in a row.
     Downtime,
-    /// Submitted a fraudulent activity proof.
+    /// Signed a block whose activity proof contradicts the chain's scores.
     InvalidActivityProof,
-    /// Deliberately excluded valid transactions.
+    /// Deliberately excluded valid transactions. (Not yet detected.)
     TransactionCensoring,
 }
 
@@ -83,7 +96,7 @@ impl SlashReason {
         (stake * self.penalty_bps() as u128) / 10_000
     }
 
-    /// Jail duration in milliseconds.
+    /// Jail duration in milliseconds; converted to epochs when applied.
     pub fn jail_duration_ms(&self) -> u64 {
         match self {
             SlashReason::DoubleSign => 7 * 24 * 60 * 60 * 1000, // 7 days
@@ -92,69 +105,117 @@ impl SlashReason {
             SlashReason::TransactionCensoring => 2 * 24 * 60 * 60 * 1000, // 2 days
         }
     }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            SlashReason::DoubleSign => "double_sign",
+            SlashReason::Downtime => "downtime",
+            SlashReason::InvalidActivityProof => "invalid_activity_proof",
+            SlashReason::TransactionCensoring => "transaction_censoring",
+        }
+    }
 }
 
 /// Full information about a registered validator.
+///
+/// Two separate identities: the **consensus key** (`public_key`, plus the VRF
+/// key derived from the same seed) lives hot on the node and signs blocks
+/// and votes; the **operator** is an ordinary account, kept cold, that owns
+/// the stake, receives the rewards and is the only one who can unbond or
+/// unjail. Compromising a node therefore never exposes the stake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorInfo {
-    /// Validator's unique ID (derived from address).
+    /// Address of the consensus key.
     pub id: ValidatorId,
 
-    /// Ed25519 public key for consensus signing.
+    /// Ed25519 consensus key: signs blocks and votes.
     pub public_key: PublicKey,
+
+    /// sr25519 key that proves slot VRF outputs.
+    pub vrf_public_key: VrfPublicKey,
+
+    /// Account that owns the stake and receives rewards.
+    pub operator: Address,
 
     /// The regional cluster this validator belongs to.
     pub cluster_id: ClusterId,
 
-    /// Amount of NXR tokens staked (in smallest unit).
+    /// NXR staked (in smallest unit).
     pub stake: u128,
 
     /// Current lifecycle status.
     pub status: ValidatorStatus,
 
-    /// Cumulative uptime score (0..10000 = 0%..100%, basis points).
+    /// Change requested by the operator, applied at the next epoch boundary.
+    pub pending: Option<PendingChange>,
+
+    /// Uptime score (0..10000 = 0%..100%, basis points).
     pub uptime_score: u32,
 
-    /// Number of blocks successfully produced.
+    /// Blocks this validator produced.
     pub blocks_produced: u64,
 
-    /// Number of slots this validator was selected but missed.
+    /// Leader slots it was selected for but no block came from.
     pub slots_missed: u64,
+
+    /// Leader slots missed since its last block; jailed at the threshold.
+    pub consecutive_missed: u64,
 
     /// Reputation score (0..10000 basis points, starts at 5000).
     pub reputation: u32,
 
-    /// Timestamp of registration (unix ms).
+    /// Unix ms of registration (informational).
     pub registered_at: u64,
 }
 
 impl ValidatorInfo {
-    /// Minimum stake required to become a validator (1,000 NXR in base units).
-    pub const MIN_STAKE: u128 = 1_000_000_000_000; // 1000 NXR with 9 decimals
-
-    /// Unbonding period in milliseconds (21 days).
-    pub const UNBONDING_PERIOD_MS: u64 = 21 * 24 * 60 * 60 * 1000;
+    /// Minimum stake required to become a validator (1,000 NXR with 9 decimals).
+    pub const MIN_STAKE: u128 = 1_000_000_000_000;
 
     /// Create a new validator in Pending status.
     pub fn new(
         public_key: PublicKey,
+        vrf_public_key: VrfPublicKey,
+        operator: Address,
         cluster_id: ClusterId,
         stake: u128,
         registered_at: u64,
     ) -> Self {
-        let address = Address::from_public_key(&public_key);
         ValidatorInfo {
-            id: ValidatorId::from_address(address),
+            id: ValidatorId::of(&public_key),
             public_key,
+            vrf_public_key,
+            operator,
             cluster_id,
             stake,
             status: ValidatorStatus::Pending,
+            pending: None,
             uptime_score: 10_000, // starts at 100%
             blocks_produced: 0,
             slots_missed: 0,
+            consecutive_missed: 0,
             reputation: 5_000, // starts at 50%
             registered_at,
         }
+    }
+
+    /// A Pending validator whose consensus and VRF keys come from `key` and
+    /// whose operator is `key`'s own address (dev and test setups).
+    pub fn from_key(
+        key: &crate::crypto::PrivateKey,
+        cluster_id: ClusterId,
+        stake: u128,
+        registered_at: u64,
+    ) -> Self {
+        let public_key = key.public_key();
+        Self::new(
+            public_key,
+            key.vrf_key().public_key(),
+            Address::from_public_key(&public_key),
+            cluster_id,
+            stake,
+            registered_at,
+        )
     }
 
     /// Whether this validator is eligible to produce or vote on blocks.
@@ -165,6 +226,10 @@ impl ValidatorInfo {
         ) && self.stake >= Self::MIN_STAKE
     }
 
+    pub fn is_jailed(&self) -> bool {
+        matches!(self.status, ValidatorStatus::Jailed { .. })
+    }
+
     /// Composite weight for VRF-weighted selection inside a cluster.
     ///
     /// `Weight = stake_weight * uptime_factor * reputation_factor`
@@ -172,8 +237,7 @@ impl ValidatorInfo {
         let uptime_factor = self.uptime_score as u128; // 0..10000
         let rep_factor = self.reputation as u128; // 0..10000
 
-        // Normalize: stake * (uptime/10000) * (reputation/10000)
-        // To avoid floating-point, we compute: stake * uptime * reputation / 100_000_000
+        // stake * (uptime/10000) * (reputation/10000), without floating point.
         (self.stake * uptime_factor * rep_factor) / 100_000_000
     }
 }
@@ -185,8 +249,14 @@ mod tests {
 
     fn make_test_validator(stake: u128) -> ValidatorInfo {
         let sk = PrivateKey::generate();
-        let pk = sk.public_key();
-        let mut v = ValidatorInfo::new(pk, ClusterId::AFRICA, stake, 1000);
+        let mut v = ValidatorInfo::new(
+            sk.public_key(),
+            sk.vrf_key().public_key(),
+            Address::ZERO,
+            ClusterId::AFRICA,
+            stake,
+            1000,
+        );
         v.status = ValidatorStatus::Bonded;
         v
     }
@@ -209,20 +279,19 @@ mod tests {
     fn test_validator_jailed_not_eligible() {
         let mut v = make_test_validator(ValidatorInfo::MIN_STAKE);
         v.status = ValidatorStatus::Jailed {
-            release_time: u64::MAX,
+            release_epoch: u64::MAX,
             reason: SlashReason::DoubleSign,
         };
         assert!(!v.is_eligible());
+        assert!(v.is_jailed());
     }
 
     #[test]
     fn test_selection_weight() {
         let v = make_test_validator(ValidatorInfo::MIN_STAKE);
-        let weight = v.selection_weight();
         // stake=1_000_000_000_000, uptime=10000, rep=5000
         // weight = 1_000_000_000_000 * 10000 * 5000 / 100_000_000
-        //        = 500_000_000_000
-        assert_eq!(weight, 500_000_000_000);
+        assert_eq!(v.selection_weight(), 500_000_000_000);
     }
 
     #[test]

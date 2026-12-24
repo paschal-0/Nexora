@@ -10,7 +10,7 @@ use crate::types::cluster::ClusterId;
 use serde::{Deserialize, Serialize};
 
 /// The activity proof embedded in each block header.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityProof {
     /// The epoch this proof covers.
     pub epoch: u64,
@@ -60,7 +60,7 @@ impl ActivityProof {
 }
 
 /// Activity score for a single cluster in an epoch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterScore {
     /// Which cluster this score belongs to.
     pub cluster_id: ClusterId,

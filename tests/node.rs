@@ -7,15 +7,19 @@ use jsonrpsee::http_client::HttpClientBuilder;
 use jsonrpsee::rpc_params;
 use nexora::chain::Blockchain;
 use nexora::config::ChainConfig;
+use nexora::consensus::{Vote, VoteType};
+use nexora::crypto::Hash;
 use nexora::crypto::{Address, PrivateKey};
 use nexora::genesis::GenesisConfig;
 use nexora::node::rpc::{AccountJson, BlockJson, HeadJson, TransactionJson, ValidatorJson};
-use nexora::node::{dev, rpc, Driver, DriverConfig, GenesisFile, Outbound, SharedChain};
+use nexora::node::{
+    dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain,
+};
 use nexora::storage::{InMemoryStorage, RedbStorage, Storage};
 use nexora::types::account::Account;
 use nexora::types::cluster::ClusterId;
 use nexora::types::transaction::TransactionBuilder;
-use nexora::types::validator::ValidatorInfo;
+use nexora::types::validator::{SlashReason, ValidatorId, ValidatorInfo, ValidatorStatus};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -183,8 +187,7 @@ fn validators(n: u8) -> (Vec<PrivateKey>, GenesisConfig, ChainConfig) {
         Account::nxr_to_base(1_000),
     );
     for (i, key) in keys.iter().enumerate() {
-        genesis =
-            genesis.with_validator(key.public_key(), clusters[i % 4], ValidatorInfo::MIN_STAKE);
+        genesis = genesis.with_validator_key(key, clusters[i % 4], ValidatorInfo::MIN_STAKE);
     }
     (keys, genesis, config)
 }
@@ -290,6 +293,70 @@ fn four_validators_agree_and_include_a_transfer() {
     let wins = net.nodes[0].metrics().blocks_by_cluster();
     assert_eq!(wins.values().sum::<u64>(), net.height(0), "{wins:?}");
     assert!(wins.values().filter(|w| **w > 0).count() >= 2, "{wins:?}");
+}
+
+#[test]
+fn equivocating_validator_is_slashed_automatically() {
+    let (keys, _, _) = validators(4);
+    let offender = keys[3].clone();
+    let id = ValidatorId::of(&offender.public_key());
+    let mut net = memory_net(4);
+    net.run_for(2_000);
+    // Validator 3 sends two different prevotes for the height in progress
+    // (its node is cut off, so it does nothing else).
+    net.down.insert(3);
+    let height = net.height(0) + 1;
+    let chain_id = ChainConfig::dev().chain_id;
+    for target in ["fork-a", "fork-b"] {
+        let vote = Vote::sign(
+            &offender,
+            &chain_id,
+            VoteType::Prevote,
+            height,
+            0,
+            Hash::compute(target.as_bytes()),
+            net.now,
+        );
+        for to in 0..3 {
+            net.nodes[to].handle_message(net.now, 3, NetMessage::Vote(vote.clone()));
+        }
+    }
+    net.deliver();
+    net.run_for(3_000);
+
+    net.assert_agreement();
+    for i in 0..3 {
+        let chain = net.chain(i);
+        let chain = chain.lock().unwrap();
+        let v = chain.validators.get(&id).unwrap();
+        assert!(
+            matches!(
+                v.status,
+                ValidatorStatus::Jailed {
+                    reason: SlashReason::DoubleSign,
+                    ..
+                }
+            ),
+            "node {i}: {:?}",
+            v.status
+        );
+        assert_eq!(
+            v.stake,
+            ValidatorInfo::MIN_STAKE
+                - SlashReason::DoubleSign.penalty_amount(ValidatorInfo::MIN_STAKE)
+        );
+        let slashing_blocks = (1..=chain.height())
+            .filter(|h| {
+                !chain
+                    .block_by_height(*h)
+                    .unwrap()
+                    .unwrap()
+                    .evidence
+                    .is_empty()
+            })
+            .count();
+        assert_eq!(slashing_blocks, 1, "punished exactly once");
+    }
 }
 
 #[test]

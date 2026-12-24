@@ -108,8 +108,7 @@ mod tests {
 
     fn make_test_validator(cluster: ClusterId, stake: u128) -> ValidatorInfo {
         let sk = PrivateKey::generate();
-        let pk = sk.public_key();
-        let mut v = ValidatorInfo::new(pk, cluster, stake, 1000);
+        let mut v = ValidatorInfo::from_key(&sk, cluster, stake, 1000);
         v.status = ValidatorStatus::Bonded;
         v
     }

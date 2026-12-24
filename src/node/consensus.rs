@@ -524,9 +524,13 @@ where
                         self.request_sync(now, true);
                     }
                 },
-                Action::Equivocation(evidence) => {
-                    log::warn!("validator {:?} equivocated", evidence.offender());
+                Action::Equivocation(equivocation) => {
+                    log::warn!("validator {:?} equivocated", equivocation.offender());
                     self.metrics.equivocation();
+                    // Queue it for a block: whoever proposes next slashes it.
+                    if let Err(err) = self.lock().add_evidence(equivocation.into()) {
+                        log::debug!("equivocation evidence not queued: {err}");
+                    }
                 }
             }
         }
@@ -671,7 +675,22 @@ where
                     false
                 }
             });
+        // A signed proposal with false activity scores is slashable.
+        let fraud = if !valid && cached.is_none() {
+            chain.activity_fraud(block)
+        } else {
+            None
+        };
         drop(chain);
+        if let Some(evidence) = fraud {
+            log::warn!(
+                "validator {:?} proposed false activity scores",
+                evidence.offender()
+            );
+            if let Err(err) = self.lock().add_evidence(evidence) {
+                log::debug!("activity evidence not queued: {err}");
+            }
+        }
         if cached.is_none() && slot_ok && drift_ok {
             self.validity.insert(hash, valid);
         }

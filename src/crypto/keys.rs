@@ -36,6 +36,11 @@ impl PrivateKey {
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0.to_bytes()
     }
+
+    /// The VRF key derived from this (validator) seed.
+    pub fn vrf_key(&self) -> crate::crypto::VrfSecretKey {
+        crate::crypto::VrfSecretKey::from_seed(&self.to_bytes())
+    }
 }
 
 impl fmt::Debug for PrivateKey {

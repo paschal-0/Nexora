@@ -1298,12 +1298,12 @@ mod tests {
         let mut set = ValidatorSet::new();
         for i in 0..4 {
             let vid = set
-                .register(
-                    key(i).public_key(),
+                .register(ValidatorInfo::from_key(
+                    &key(i),
                     ClusterId::AFRICA,
                     ValidatorInfo::MIN_STAKE,
                     0,
-                )
+                ))
                 .unwrap();
             set.bond(vid).unwrap();
         }

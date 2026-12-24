@@ -1,29 +1,43 @@
 //! Single-process blockchain kernel.
 //!
-//! This is the executable core used before P2P is introduced. It owns state,
-//! blocks, mempool, validators, deterministic producer selection, transaction
-//! execution, block validation and finality bookkeeping.
+//! Owns state, blocks, mempool, validators, deterministic producer
+//! selection, transaction execution, block validation, slashing and finality
+//! bookkeeping. The consensus driver (`node::consensus`) runs on top of it.
 //!
-//! ## Time
+//! ## Slots
 //!
-//! Slots are wall-clock windows of `slot_duration_ms` counted from the genesis
-//! timestamp. A block names its slot, and its timestamp must fall inside it.
-//! A slot whose producer is offline is simply skipped: heights stay contiguous,
-//! slots need not.
+//! Slots are leader-election ticks: round `r` of the next height is led by
+//! the PoRA leader of slot `tip.slot + 1 + r`. A block names its slot; its
+//! timestamp only has to be after its parent's.
 //!
 //! ## Epochs
 //!
-//! `epoch = slot / slots_per_epoch`. Crossing into a new epoch closes the
-//! previous epoch's activity into scores ([`ActivityScorer`]) and rolls the
-//! randomness beacon ([`RandomnessBeacon`]). Both are applied lazily, by the
-//! first block of the new epoch.
+//! `epoch = slot / slots_per_epoch`. Crossing into a new epoch, applied by
+//! the first block of that epoch:
+//! - closes the previous epoch's activity into scores ([`ActivityScorer`]);
+//! - rolls the randomness beacon ([`RandomnessBeacon`]);
+//! - applies pending validator-set changes (registrations, exits, unjails)
+//!   and refunds completed unbondings ([`ValidatorSet::apply_epoch_transition`]).
+//!
+//! ## Producer eligibility
+//!
+//! A slot's leader is drawn from its seed (cluster by activity with the 5%
+//! floor, then validator by stake). The producer proves its slot with an
+//! sr25519 VRF over the slot input; the output feeds the beacon.
+//!
+//! ## Accountability
+//!
+//! Blocks carry evidence of misbehaviour (double votes, double proposals,
+//! false activity proofs), which burns stake and jails the offender at once.
+//! Every block also checks who precommitted its parent: a validator missing
+//! from `max_consecutive_missed_slots` commits in a row is slashed for
+//! downtime.
 //!
 //! ## Finality
 //!
-//! A block at height `h >= 2` must carry, as `last_commit`, a BFT commit proving
-//! more than ⅔ of voting power precommitted block `h - 1`. The producer cannot
-//! build on an uncommitted tip. Collected commits are submitted through
-//! [`Blockchain::record_commit`].
+//! A block at height `h >= 2` must carry, as `last_commit`, a BFT commit
+//! proving more than ⅔ of voting power precommitted block `h - 1`. Collected
+//! commits are submitted through [`Blockchain::record_commit`].
 
 use crate::config::ChainConfig;
 use crate::consensus::{verify_commit, ActivityScorer, RandomnessBeacon, SlotScheduler};
@@ -34,34 +48,33 @@ use crate::encoding::{domain, Encoder};
 use crate::execution::{ExecutionEngine, TransactionReceipt};
 use crate::genesis::GenesisConfig;
 use crate::mempool::Mempool;
+use crate::staking::{self, staking_address, StakingContext};
 use crate::state::WorldState;
 use crate::storage::{ChainMetadata, InMemoryStorage, Storage};
 use crate::types::activity::ActivityProof;
-use crate::types::block::{commit_hash, Block, BlockHeader, CommitInfo, VrfProof};
+use crate::types::block::{
+    commit_hash, evidence_root, Block, BlockHeader, CommitInfo, Evidence, VrfProof,
+};
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
-use crate::types::validator::{ValidatorId, ValidatorInfo};
+use crate::types::validator::{SlashReason, ValidatorId, ValidatorInfo};
 use crate::validators::ValidatorSet;
 
-/// Bytes the producer signs to produce its VRF proof for a slot.
-///
-/// **Placeholder VRF.** The proof is an Ed25519 signature and the output is its
-/// hash. Ed25519 is deterministic for an honest signer, but verification does
-/// not enforce the nonce, so a malicious producer could produce several valid
-/// outputs for one slot. The only effect would be choosing among
-/// contributions to a beacon that takes effect two epochs later. Replace with
-/// an sr25519 VRF (roadmap P5).
+/// Most evidence one block carries.
+pub const MAX_EVIDENCE_PER_BLOCK: usize = 16;
+
+/// Skipped leader slots one block records; older ones in a longer gap go
+/// unrecorded. Bounds the work a block with a far-future slot can cause.
+pub const MAX_LIVENESS_SLOTS: u64 = 64;
+
+/// Evidence held for inclusion, at most.
+const MAX_EVIDENCE_POOL: usize = 256;
+
+/// Bytes the slot VRF is evaluated on.
 pub fn vrf_input(chain_id: &str, slot: u64, epoch_randomness: &Hash) -> Vec<u8> {
     let mut e = Encoder::new(domain::VRF_INPUT);
     e.str(chain_id).u64(slot).hash(epoch_randomness);
     e.finish()
-}
-
-/// VRF output derived from a proof.
-pub fn vrf_output(proof: &[u8]) -> Hash {
-    let mut e = Encoder::new(domain::VRF_OUTPUT);
-    e.bytes(proof);
-    e.digest()
 }
 
 /// Consensus inputs for one slot, after any pending epoch transition.
@@ -70,14 +83,19 @@ struct SlotView {
     scorer: ActivityScorer,
     beacon: RandomnessBeacon,
     slot_seed: Hash,
+    /// The validator set in effect for the slot's epoch.
+    validators: ValidatorSet,
+    /// Stake returned to operators by the epoch transition, if any.
+    refunds: Vec<(Address, u128)>,
 }
 
-/// Result of executing a block's transactions on top of the tip.
+/// Result of executing a block on top of the tip.
 struct BlockExecution {
     state: WorldState,
     receipts: Vec<TransactionReceipt>,
     burned: u128,
     scorer: ActivityScorer,
+    validators: ValidatorSet,
 }
 
 /// Everything `apply_block` needs, computed once during validation.
@@ -91,6 +109,7 @@ pub struct Blockchain<S: Storage = InMemoryStorage> {
     pub config: ChainConfig,
     pub state: WorldState,
     pub mempool: Mempool,
+    /// The validator set after the tip: it votes on the next height.
     pub validators: ValidatorSet,
     storage: S,
     tip_block: Block,
@@ -100,6 +119,10 @@ pub struct Blockchain<S: Storage = InMemoryStorage> {
     total_burned: u128,
     finalized_height: u64,
     tip_commit: Option<CommitInfo>,
+    /// The set that voted on the tip (see `ChainMetadata::tip_voters`).
+    tip_voters: ValidatorSet,
+    /// Misbehaviour evidence waiting to be included in a block we produce.
+    evidence_pool: Vec<Evidence>,
 }
 
 impl Blockchain<InMemoryStorage> {
@@ -134,12 +157,14 @@ impl<S: Storage> Blockchain<S> {
 
         let mut validators = ValidatorSet::new();
         for validator in genesis.validators {
-            let id = validators.register(
+            let id = validators.register(ValidatorInfo::new(
                 validator.public_key,
+                validator.vrf_public_key,
+                validator.operator,
                 validator.cluster_id,
                 validator.stake,
                 genesis.timestamp,
-            )?;
+            ))?;
             validators.bond(id)?;
         }
 
@@ -159,6 +184,7 @@ impl<S: Storage> Blockchain<S> {
             total_burned: 0,
             finalized_height: 0,
             tip_commit: None,
+            tip_voters: validators.clone(),
         };
         storage
             .commit_chain_snapshot(
@@ -175,6 +201,7 @@ impl<S: Storage> Blockchain<S> {
             mempool: Mempool::new(config.max_txs_per_block * 10),
             config,
             state,
+            tip_voters: validators.clone(),
             validators,
             storage,
             tip_block: genesis_block,
@@ -184,6 +211,7 @@ impl<S: Storage> Blockchain<S> {
             total_burned: 0,
             finalized_height: 0,
             tip_commit: None,
+            evidence_pool: Vec::new(),
         })
     }
 
@@ -239,6 +267,8 @@ impl<S: Storage> Blockchain<S> {
             total_burned: metadata.total_burned,
             finalized_height: metadata.finalized_height,
             tip_commit: metadata.tip_commit,
+            tip_voters: metadata.tip_voters,
+            evidence_pool: Vec::new(),
         })
     }
 
@@ -258,6 +288,16 @@ impl<S: Storage> Blockchain<S> {
     /// Verified commit for the tip, if one has been recorded.
     pub fn tip_commit(&self) -> Option<&CommitInfo> {
         self.tip_commit.as_ref()
+    }
+
+    /// The validator set that voted on the tip.
+    pub fn tip_voters(&self) -> &ValidatorSet {
+        &self.tip_voters
+    }
+
+    /// The epoch the tip is in.
+    pub fn epoch(&self) -> u64 {
+        self.tip().header.slot / self.config.slots_per_epoch
     }
 
     /// The slot containing `timestamp_ms`, or `None` before genesis.
@@ -317,6 +357,114 @@ impl<S: Storage> Blockchain<S> {
         }
         self.mempool.add(tx, &self.state)
     }
+
+    // ── Evidence ────────────────────────────────────────────────────────────
+
+    /// Queue misbehaviour evidence for inclusion in a block we produce.
+    /// Evidence that does not check out now, is a duplicate, or was already
+    /// punished is refused.
+    pub fn add_evidence(&mut self, evidence: Evidence) -> Result<(), String> {
+        let key = evidence.offence_key();
+        if self.evidence_pool.iter().any(|e| e.offence_key() == key) {
+            return Err("Evidence already pending".to_string());
+        }
+        let view = self.slot_view(self.slot_for_round(0));
+        self.check_evidence(&view, &evidence, self.height() + 1)?;
+        if self.evidence_pool.len() >= MAX_EVIDENCE_POOL {
+            return Err("Evidence pool is full".to_string());
+        }
+        self.evidence_pool.push(evidence);
+        Ok(())
+    }
+
+    pub fn pending_evidence(&self) -> &[Evidence] {
+        &self.evidence_pool
+    }
+
+    /// If `block` (a proposal for the next height) is signed by a registered
+    /// validator but commits to activity scores that contradict ours, the
+    /// evidence that proves it.
+    pub fn activity_fraud(&self, block: &Block) -> Option<Evidence> {
+        let header = &block.header;
+        if header.height != self.height() + 1 || header.slot <= self.tip().header.slot {
+            return None;
+        }
+        let evidence = Evidence::InvalidActivityProof {
+            header: Box::new(header.clone()),
+        };
+        let view = self.slot_view(header.slot);
+        self.check_evidence(&view, &evidence, header.height)
+            .ok()
+            .map(|_| evidence)
+    }
+
+    /// Is `evidence` valid for inclusion in a block at `height` under `view`?
+    fn check_evidence(
+        &self,
+        view: &SlotView,
+        evidence: &Evidence,
+        height: u64,
+    ) -> Result<(), String> {
+        if view.validators.is_punished(&evidence.offence_key()) {
+            return Err("Offence already punished".to_string());
+        }
+        if evidence.height() > height {
+            return Err("Evidence is from the future".to_string());
+        }
+        if evidence.height() + self.config.max_evidence_age_blocks < height {
+            return Err("Evidence is too old".to_string());
+        }
+        match evidence {
+            Evidence::DoubleVote { .. } | Evidence::DoubleProposal { .. } => {
+                evidence.verify_double_sign(&self.config.chain_id, &view.validators)
+            }
+            Evidence::InvalidActivityProof { header } => {
+                let offender = view
+                    .validators
+                    .get(&header.producer)
+                    .ok_or_else(|| "Evidence names an unknown validator".to_string())?;
+                if header.chain_id != self.config.chain_id {
+                    return Err("Evidence header is for another chain".to_string());
+                }
+                if !offender
+                    .public_key
+                    .verify(&header.signable_bytes(), &header.signature)
+                {
+                    return Err("Evidence header signature is invalid".to_string());
+                }
+                // Scores are only known for the epoch in force, so the false
+                // header must be from it.
+                if header.slot / self.config.slots_per_epoch != view.epoch {
+                    return Err("Evidence header is from another epoch".to_string());
+                }
+                let proof = &header.activity_proof;
+                let expected =
+                    ActivityProof::new(view.epoch, view.scorer.scores().to_vec(), Hash::ZERO);
+                let honest = proof.epoch == view.epoch
+                    && proof.verify_merkle_root()
+                    && proof.score_merkle_root == expected.score_merkle_root;
+                if honest {
+                    return Err("Evidence header's activity proof is correct".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Valid pending evidence for a block at `height`, at most
+    /// [`MAX_EVIDENCE_PER_BLOCK`], one per offence.
+    fn evidence_for_block(&self, view: &SlotView, height: u64) -> Vec<Evidence> {
+        let mut keys = std::collections::HashSet::new();
+        self.evidence_pool
+            .iter()
+            .filter(|e| keys.insert(e.offence_key()))
+            .filter(|e| self.check_evidence(view, e, height).is_ok())
+            .take(MAX_EVIDENCE_PER_BLOCK)
+            .cloned()
+            .collect()
+    }
+
+    // ── Producing ───────────────────────────────────────────────────────────
 
     /// Seed for a future slot (one after the tip).
     pub fn slot_seed(&self, slot: u64) -> Hash {
@@ -395,8 +543,7 @@ impl<S: Storage> Blockchain<S> {
         slot: u64,
         timestamp: u64,
     ) -> Result<Block, String> {
-        let public_key = producer_key.public_key();
-        let producer = ValidatorId::from_address(Address::from_public_key(&public_key));
+        let producer = ValidatorId::of(&producer_key.public_key());
         let height = self.height() + 1;
         if timestamp <= self.tip().header.timestamp {
             return Err("Timestamp is not after the tip's timestamp".to_string());
@@ -422,16 +569,24 @@ impl<S: Storage> Blockchain<S> {
             .into_iter()
             .cloned()
             .collect();
+        let evidence = self.evidence_for_block(&view, height);
 
-        let vrf_proof = producer_key
-            .sign(&vrf_input(
-                &self.config.chain_id,
-                slot,
-                &view.beacon.randomness(),
-            ))
-            .to_bytes()
-            .to_vec();
-        let execution = self.execute(&view.scorer, &transactions, producer, producer_cluster);
+        let (vrf_out, vrf_proof) = producer_key.vrf_key().prove(&vrf_input(
+            &self.config.chain_id,
+            slot,
+            &view.beacon.randomness(),
+        ));
+        let execution = self.execute(
+            &view,
+            slot,
+            height,
+            timestamp,
+            &transactions,
+            &evidence,
+            self.tip_commit.as_ref(),
+            producer,
+            producer_cluster,
+        );
         let tx_root = merkle_root(
             &transactions
                 .iter()
@@ -450,6 +605,7 @@ impl<S: Storage> Blockchain<S> {
             tx_root,
             receipts_root: ExecutionEngine::receipts_root(&execution.receipts),
             last_commit_hash: commit_hash(self.tip_commit.as_ref()),
+            evidence_root: evidence_root(&evidence),
             activity_proof: ActivityProof::new(
                 view.epoch,
                 view.scorer.scores().to_vec(),
@@ -458,7 +614,7 @@ impl<S: Storage> Blockchain<S> {
             producer,
             producer_cluster,
             vrf_proof: VrfProof {
-                output: vrf_output(&vrf_proof),
+                output: vrf_out,
                 proof: vrf_proof,
             },
             signature: Signature::zero(),
@@ -468,10 +624,12 @@ impl<S: Storage> Blockchain<S> {
         Ok(Block {
             header,
             transactions,
-            evidence: Vec::new(),
+            evidence,
             last_commit: self.tip_commit.clone(),
         })
     }
+
+    // ── Importing ───────────────────────────────────────────────────────────
 
     /// Validate and apply a block received at wall-clock time `now_ms`.
     /// Rejects blocks timestamped more than one slot in the future. Networked
@@ -493,6 +651,7 @@ impl<S: Storage> Blockchain<S> {
             self.finalized_height
         };
         let total_burned = self.total_burned + execution.burned;
+        let tip_voters = self.validators.clone();
 
         // Persist first, so a storage failure leaves memory untouched.
         let metadata = ChainMetadata {
@@ -504,13 +663,14 @@ impl<S: Storage> Blockchain<S> {
             total_burned,
             finalized_height,
             tip_commit: None,
+            tip_voters: tip_voters.clone(),
         };
         self.storage
             .commit_chain_snapshot(
                 block.clone(),
                 execution.receipts,
                 execution.state.clone(),
-                self.validators.clone(),
+                execution.validators.clone(),
                 execution.scorer.clone(),
                 metadata,
             )
@@ -518,6 +678,8 @@ impl<S: Storage> Blockchain<S> {
 
         self.state = execution.state;
         self.scorer = execution.scorer;
+        self.validators = execution.validators;
+        self.tip_voters = tip_voters;
         self.beacon = beacon;
         self.total_burned = total_burned;
         self.finalized_height = finalized_height;
@@ -526,6 +688,9 @@ impl<S: Storage> Blockchain<S> {
             self.mempool.remove(&tx.hash());
         }
         self.mempool.prune_stale(&self.state);
+        let validators = &self.validators;
+        self.evidence_pool
+            .retain(|e| !validators.is_punished(&e.offence_key()));
         self.tip_block = block;
         Ok(())
     }
@@ -562,8 +727,14 @@ impl<S: Storage> Blockchain<S> {
         if block.transactions.len() > self.config.max_txs_per_block {
             return Err("Block has too many transactions".to_string());
         }
+        if block.evidence.len() > MAX_EVIDENCE_PER_BLOCK {
+            return Err("Block has too much evidence".to_string());
+        }
         if !block.verify_tx_root() {
             return Err("Block tx_root is invalid".to_string());
+        }
+        if !block.verify_evidence_root() {
+            return Err("Block evidence_root is invalid".to_string());
         }
         if !header.activity_proof.verify_merkle_root() {
             return Err("Block activity proof root is invalid".to_string());
@@ -573,7 +744,9 @@ impl<S: Storage> Blockchain<S> {
         }
         self.check_last_commit(block.last_commit.as_ref())?;
 
-        let producer = self
+        // The set in force for the block's epoch decides eligibility.
+        let view = self.slot_view(header.slot);
+        let producer = view
             .validators
             .get(&header.producer)
             .ok_or_else(|| "Block producer is not registered".to_string())?;
@@ -590,7 +763,6 @@ impl<S: Storage> Blockchain<S> {
             return Err("Block producer signature is invalid".to_string());
         }
 
-        let view = self.slot_view(header.slot);
         let (expected_cluster, expected) = self
             .select_producer(&view)
             .ok_or_else(|| "No eligible producer for block slot".to_string())?;
@@ -598,25 +770,20 @@ impl<S: Storage> Blockchain<S> {
             return Err("Block producer was not selected for this slot".to_string());
         }
 
-        let proof_bytes: [u8; 64] = header
-            .vrf_proof
-            .proof
-            .as_slice()
-            .try_into()
-            .map_err(|_| "Block VRF proof must be 64 bytes".to_string())?;
         let input = vrf_input(
             &self.config.chain_id,
             header.slot,
             &view.beacon.randomness(),
         );
-        if !producer
-            .public_key
-            .verify(&input, &Signature::from_bytes(&proof_bytes))
+        match producer
+            .vrf_public_key
+            .verify(&input, &header.vrf_proof.proof)
         {
-            return Err("Block VRF proof is invalid".to_string());
-        }
-        if header.vrf_proof.output != vrf_output(&header.vrf_proof.proof) {
-            return Err("Block VRF output does not match proof".to_string());
+            None => return Err("Block VRF proof is invalid".to_string()),
+            Some(output) if output != header.vrf_proof.output => {
+                return Err("Block VRF output does not match proof".to_string())
+            }
+            Some(_) => {}
         }
 
         let proof = &header.activity_proof;
@@ -629,9 +796,23 @@ impl<S: Storage> Blockchain<S> {
             return Err("Block activity proof does not match recomputed scores".to_string());
         }
 
+        let mut offences = std::collections::HashSet::new();
+        for evidence in &block.evidence {
+            if !offences.insert(evidence.offence_key()) {
+                return Err("Block repeats evidence for one offence".to_string());
+            }
+            self.check_evidence(&view, evidence, header.height)
+                .map_err(|e| format!("Block evidence is invalid: {e}"))?;
+        }
+
         let execution = self.execute(
-            &view.scorer,
+            &view,
+            header.slot,
+            header.height,
+            header.timestamp,
             &block.transactions,
+            &block.evidence,
+            block.last_commit.as_ref(),
             header.producer,
             header.producer_cluster,
         );
@@ -661,16 +842,23 @@ impl<S: Storage> Blockchain<S> {
         self.check_commit_for_tip(commit)
     }
 
+    /// A commit for the tip must carry a quorum of the set that voted on it.
     fn check_commit_for_tip(&self, commit: &CommitInfo) -> Result<(), String> {
         if commit.height != self.height() || commit.block_hash != self.tip().hash() {
             return Err("Commit is not for the current tip".to_string());
         }
-        verify_commit(commit, &self.config.chain_id, &self.validators)
+        verify_commit(commit, &self.config.chain_id, &self.tip_voters)
     }
 
     fn slot_view(&self, slot: u64) -> SlotView {
         let epoch = slot / self.config.slots_per_epoch;
-        let active_clusters = Self::active_clusters_from(&self.validators);
+        let mut validators = self.validators.clone();
+        let refunds = if epoch > self.epoch() {
+            validators.apply_epoch_transition(epoch, self.config.unbonding_epochs())
+        } else {
+            Vec::new()
+        };
+        let active_clusters = Self::active_clusters_from(&validators);
 
         let mut scorer = self.scorer.clone();
         scorer.advance_to_epoch(epoch, &active_clusters, &self.state);
@@ -683,11 +871,13 @@ impl<S: Storage> Blockchain<S> {
             scorer,
             beacon,
             slot_seed,
+            validators,
+            refunds,
         }
     }
 
     fn select_producer(&self, view: &SlotView) -> Option<(ClusterId, ValidatorId)> {
-        let active_clusters = Self::active_clusters_from(&self.validators);
+        let active_clusters = Self::active_clusters_from(&view.validators);
         let scores: Vec<_> = view
             .scorer
             .scores()
@@ -697,22 +887,125 @@ impl<S: Storage> Blockchain<S> {
             .collect();
         let weights = view.scorer.selection_weights(&scores);
         let cluster = SlotScheduler::select_cluster(&weights, &view.slot_seed)?;
-        let validators = self.validators.eligible_in_cluster(cluster);
+        let validators = view.validators.eligible_in_cluster(cluster);
         let producer = SlotScheduler::select_validator(&validators, &view.slot_seed)?;
         Some((cluster, producer))
     }
 
+    /// Release epoch for a sentence for `reason` starting in `epoch`.
+    fn release_epoch(&self, epoch: u64, reason: SlashReason) -> u64 {
+        epoch.saturating_add(self.config.epochs_for(reason.jail_duration_ms()))
+    }
+
+    /// Liveness bookkeeping for a block at `slot` carrying `commit` (the
+    /// commit for the tip). Every eligible member of the set that voted on
+    /// the tip whose precommit is missing from the commit misses a block; at
+    /// `max_consecutive_missed_slots` in a row it is slashed for downtime.
+    /// Leaders of skipped slots are counted in `slots_missed` (a statistic
+    /// only: a whole-network stall must not slash everyone). Returns the
+    /// stake burned.
+    fn record_liveness(
+        &self,
+        validators: &mut ValidatorSet,
+        commit: Option<&CommitInfo>,
+        slot: u64,
+        epoch: u64,
+        producer: ValidatorId,
+    ) -> u128 {
+        let first = (self.tip().header.slot + 1).max(slot.saturating_sub(MAX_LIVENESS_SLOTS));
+        for skipped in first..slot {
+            if let Some((_, leader)) = self.expected_producer(skipped) {
+                if leader != producer {
+                    if let Ok(v) = validators.get_mut(&leader) {
+                        v.slots_missed += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(v) = validators.get_mut(&producer) {
+            v.blocks_produced += 1;
+        }
+
+        let Some(commit) = commit else {
+            return 0;
+        };
+        let signed: std::collections::HashSet<ValidatorId> =
+            commit.signatures.iter().map(|s| s.validator).collect();
+        let mut burned = 0;
+        for voter in self.tip_voters.eligible() {
+            let id = voter.id;
+            let Ok(v) = validators.get_mut(&id) else {
+                continue;
+            };
+            if !v.is_eligible() {
+                continue;
+            }
+            if signed.contains(&id) {
+                v.consecutive_missed = 0;
+                continue;
+            }
+            v.consecutive_missed += 1;
+            if v.consecutive_missed >= self.config.max_consecutive_missed_slots {
+                let release = self.release_epoch(epoch, SlashReason::Downtime);
+                burned += validators
+                    .slash(id, SlashReason::Downtime, release)
+                    .unwrap_or(0);
+            }
+        }
+        burned
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
-        scorer: &ActivityScorer,
+        view: &SlotView,
+        slot: u64,
+        height: u64,
+        timestamp: u64,
         transactions: &[SignedTransaction],
+        evidence: &[Evidence],
+        commit: Option<&CommitInfo>,
         producer: ValidatorId,
         producer_cluster: ClusterId,
     ) -> BlockExecution {
         let mut state = self.state.clone();
-        let mut scorer = scorer.clone();
+        let mut scorer = view.scorer.clone();
+        let mut validators = view.validators.clone();
+        let mut burned = 0u128;
+
+        // 1. The epoch transition's refunds.
+        for (operator, amount) in &view.refunds {
+            Self::credit(&mut state, *operator, *amount);
+        }
+
+        // 2. Punish evidence (already checked).
+        let keep_from = height.saturating_sub(self.config.max_evidence_age_blocks);
+        for ev in evidence {
+            let release = self.release_epoch(view.epoch, ev.reason());
+            burned += validators
+                .slash(ev.offender(), ev.reason(), release)
+                .unwrap_or(0);
+            validators.mark_punished(ev.offence_key(), ev.height(), keep_from);
+        }
+
+        // 3. Liveness.
+        burned += self.record_liveness(&mut validators, commit, slot, view.epoch, producer);
+
+        // 4. Transactions.
+        let staking = staking_address();
+        let ctx = StakingContext {
+            chain_id: &self.config.chain_id,
+            epoch: view.epoch,
+            now_ms: timestamp,
+            max_clusters: self.config.max_clusters,
+        };
         let mut receipts = Vec::with_capacity(transactions.len());
         for tx in transactions {
+            if tx.to == Some(staking) {
+                // Staking is not regional activity: it earns no score.
+                receipts.push(staking::execute(&mut state, &mut validators, tx, &ctx));
+                continue;
+            }
             let recipient_home = tx.to.and_then(|to| state.get_account(&to).home_cluster);
             let receipt = ExecutionEngine::execute_tx(&mut state, tx);
             if receipt.success {
@@ -728,34 +1021,37 @@ impl<S: Storage> Blockchain<S> {
             .map(|(tx, receipt)| receipt.gas_used as u128 * tx.gas_price as u128)
             .sum();
 
-        // 70% producer, 20% split across cluster peers, the rest burned. Any
-        // rounding remainder, and the peer share when there are no peers, is
-        // burned too, so nothing silently disappears from the supply.
+        // 5. Rewards, to operators: 70% producer, 20% split across cluster
+        // peers, the rest burned. Any rounding remainder, and the peer share
+        // when there are no peers, is burned too.
         let reward_pool = self.config.block_reward + successful_fees;
         let producer_reward = reward_pool * 70 / 100;
-        Self::credit(&mut state, producer.0, producer_reward);
-
-        let peers: Vec<&ValidatorInfo> = self
-            .validators
+        let mut paid = 0u128;
+        if let Some(v) = validators.get(&producer) {
+            Self::credit(&mut state, v.operator, producer_reward);
+            paid += producer_reward;
+        }
+        let peers: Vec<Address> = validators
             .eligible_in_cluster(producer_cluster)
             .into_iter()
             .filter(|validator| validator.id != producer)
+            .map(|validator| validator.operator)
             .collect();
-        let mut peer_paid = 0u128;
         if !peers.is_empty() {
             let per_peer = (reward_pool * 20 / 100) / peers.len() as u128;
-            for peer in &peers {
-                Self::credit(&mut state, peer.id.0, per_peer);
+            for operator in &peers {
+                Self::credit(&mut state, *operator, per_peer);
             }
-            peer_paid = per_peer * peers.len() as u128;
+            paid += per_peer * peers.len() as u128;
         }
-        let burned = reward_pool - producer_reward - peer_paid;
+        burned += reward_pool - paid;
 
         BlockExecution {
             state,
             receipts,
             burned,
             scorer,
+            validators,
         }
     }
 
@@ -769,6 +1065,7 @@ impl<S: Storage> Blockchain<S> {
             total_burned: self.total_burned,
             finalized_height: self.finalized_height,
             tip_commit: self.tip_commit.clone(),
+            tip_voters: self.tip_voters.clone(),
         }
     }
 
@@ -798,10 +1095,12 @@ impl<S: Storage> Blockchain<S> {
 mod tests {
     use super::*;
     use crate::consensus::{FinalityRound, Vote, VoteType};
+    use crate::staking::StakingCall;
     #[cfg(feature = "rocksdb-storage")]
     use crate::storage::RocksDbStorage;
     use crate::types::account::Account;
     use crate::types::transaction::TransactionBuilder;
+    use crate::types::validator::ValidatorStatus;
 
     const GENESIS_TS: u64 = 1_000;
 
@@ -818,6 +1117,8 @@ mod tests {
         chain: Blockchain,
         validators: Vec<PrivateKey>,
         sender: PrivateKey,
+        /// Validators that never precommit.
+        offline: Vec<ValidatorId>,
     }
 
     impl Net {
@@ -829,16 +1130,13 @@ mod tests {
             let mut genesis = GenesisConfig::new(config.chain_id.clone(), GENESIS_TS)
                 .with_account(addr_of(&sender), Account::nxr_to_base(10_000));
             for (validator, &cluster) in validators.iter().zip(clusters) {
-                genesis = genesis.with_validator(
-                    validator.public_key(),
-                    cluster,
-                    ValidatorInfo::MIN_STAKE,
-                );
+                genesis = genesis.with_validator_key(validator, cluster, ValidatorInfo::MIN_STAKE);
             }
             Net {
                 chain: Blockchain::new(config, genesis).unwrap(),
                 validators,
                 sender,
+                offline: Vec::new(),
             }
         }
 
@@ -859,9 +1157,14 @@ mod tests {
             let chain_id = self.chain.config.chain_id.clone();
             let height = self.chain.height();
             let hash = self.chain.tip().hash();
-            let mut round = FinalityRound::new(chain_id.clone(), height, 0, &self.chain.validators);
+            let voters = self.chain.tip_voters().clone();
+            let mut round = FinalityRound::new(chain_id.clone(), height, 0, &voters);
             let mut commit = None;
             for validator in &self.validators {
+                let id = ValidatorId::of(&validator.public_key());
+                if self.offline.contains(&id) || !voters.get(&id).is_some_and(|v| v.is_eligible()) {
+                    continue;
+                }
                 let vote = Vote::sign(
                     validator,
                     &chain_id,
@@ -1125,8 +1428,24 @@ mod tests {
     fn test_reject_bad_vrf_proof() {
         let net = Net::single();
         let mut block = net.produce(1);
-        block.header.vrf_proof.proof[0] ^= 1;
-        block.header.vrf_proof.output = vrf_output(&block.header.vrf_proof.proof);
+        block.header.vrf_proof.proof[40] ^= 1;
+        resign(&mut block, &net.validators[0]);
+        assert!(net
+            .chain
+            .validate_block(&block)
+            .unwrap_err()
+            .contains("VRF"));
+
+        // A valid proof by another key does not prove this producer's slot.
+        let mut block = net.produce(1);
+        let slot = block.header.slot;
+        let input = vrf_input(
+            &net.chain.config.chain_id,
+            slot,
+            &net.chain.slot_view(slot).beacon.randomness(),
+        );
+        let (output, proof) = key(7).vrf_key().prove(&input);
+        block.header.vrf_proof = VrfProof { output, proof };
         resign(&mut block, &net.validators[0]);
         assert!(net
             .chain
@@ -1291,11 +1610,7 @@ mod tests {
         let config = ChainConfig::dev();
         let genesis = GenesisConfig::new(config.chain_id.clone(), GENESIS_TS)
             .with_account(addr_of(&sender_key), Account::nxr_to_base(10_000))
-            .with_validator(
-                producer_key.public_key(),
-                ClusterId::AFRICA,
-                ValidatorInfo::MIN_STAKE,
-            );
+            .with_validator_key(&producer_key, ClusterId::AFRICA, ValidatorInfo::MIN_STAKE);
 
         let storage = RocksDbStorage::open(dir.path()).unwrap();
         let mut chain = Blockchain::bootstrap(config.clone(), genesis, storage).unwrap();
@@ -1352,5 +1667,339 @@ mod tests {
             reopened.state.balance_of(&recipient),
             Account::nxr_to_base(3)
         );
+    }
+
+    // ── P5: staking, slashing, liveness ─────────────────────────────────────
+
+    impl Net {
+        /// Send a staking call from the sender (who operates the validators
+        /// it registers).
+        fn stake_call(&mut self, nonce: u64, call: &StakingCall, value: u128) {
+            let tx = TransactionBuilder::new(nonce, ClusterId::AFRICA)
+                .chain_id(self.chain.config.chain_id.clone())
+                .to(staking_address())
+                .value(value)
+                .data(call.encode())
+                .sign(&self.sender);
+            self.chain.add_transaction(tx).unwrap();
+        }
+
+        /// Produce blocks at consecutive slots until the mempool is empty.
+        fn drain_mempool(&mut self) {
+            for _ in 0..20 {
+                if self.chain.mempool.is_empty() {
+                    return;
+                }
+                let slot = self.chain.tip().header.slot + 1;
+                self.advance(slot);
+            }
+            panic!("mempool never drained");
+        }
+
+        /// Produce one block in the first slot of `epoch`.
+        fn advance_to_epoch(&mut self, epoch: u64) {
+            self.advance(epoch * self.chain.config.slots_per_epoch);
+        }
+
+        fn info(&self, key: &PrivateKey) -> ValidatorInfo {
+            self.chain
+                .validators
+                .get(&ValidatorId::of(&key.public_key()))
+                .cloned()
+                .unwrap()
+        }
+    }
+
+    fn double_vote(key: &PrivateKey, chain_id: &str, height: u64) -> Evidence {
+        let vote = |hash: &str| {
+            Vote::sign(
+                key,
+                chain_id,
+                VoteType::Precommit,
+                height,
+                0,
+                Hash::compute(hash.as_bytes()),
+                5,
+            )
+        };
+        Evidence::DoubleVote {
+            first: vote("a"),
+            second: vote("b"),
+        }
+    }
+
+    #[test]
+    fn test_rewards_go_to_operator_not_consensus_key() {
+        let validator = key(100);
+        let operator = addr_of(&key(77));
+        let config = ChainConfig::dev();
+        let genesis = GenesisConfig::new(config.chain_id.clone(), GENESIS_TS)
+            .with_validator_operated_by(
+                &validator,
+                operator,
+                ClusterId::AFRICA,
+                ValidatorInfo::MIN_STAKE,
+            );
+        let mut net = Net {
+            chain: Blockchain::new(config, genesis).unwrap(),
+            validators: vec![validator.clone()],
+            sender: key(1),
+            offline: Vec::new(),
+        };
+        net.advance(1);
+        assert!(net.chain.state.balance_of(&operator) > 0);
+        assert_eq!(net.chain.state.balance_of(&addr_of(&validator)), 0);
+    }
+
+    #[test]
+    fn test_registration_bonds_at_next_epoch_and_unbonding_refunds() {
+        let mut net = Net::single();
+        let newcomer = key(50);
+        let operator = addr_of(&net.sender);
+        let call = StakingCall::register(
+            &net.chain.config.chain_id,
+            &newcomer,
+            operator,
+            ClusterId::AFRICA,
+        );
+        let before = net.chain.state.balance_of(&operator);
+        net.stake_call(0, &call, ValidatorInfo::MIN_STAKE);
+        net.drain_mempool();
+        net.validators.push(newcomer.clone());
+
+        let receipt = &net.chain.receipts_by_height(1).unwrap().unwrap()[0];
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert_eq!(
+            net.chain.state.balance_of(&operator),
+            before - ValidatorInfo::MIN_STAKE - receipt.gas_used as u128
+        );
+        assert_eq!(net.info(&newcomer).status, ValidatorStatus::Pending);
+        assert_eq!(net.info(&newcomer).operator, operator);
+
+        net.advance_to_epoch(1);
+        assert_eq!(net.info(&newcomer).status, ValidatorStatus::Bonded);
+        assert_eq!(net.chain.validators.eligible().len(), 2);
+
+        // Unbond: leaves at the next boundary, refunded after the period.
+        let id = ValidatorId::of(&newcomer.public_key());
+        net.stake_call(1, &StakingCall::Unbond { validator: id }, 0);
+        net.drain_mempool();
+        let epoch = net.chain.epoch() + 1;
+        net.advance_to_epoch(epoch);
+        let completion = epoch + net.chain.config.unbonding_epochs();
+        assert_eq!(
+            net.info(&newcomer).status,
+            ValidatorStatus::Unbonding {
+                completion_epoch: completion
+            }
+        );
+        assert!(!net.info(&newcomer).is_eligible());
+
+        let balance = net.chain.state.balance_of(&operator);
+        net.advance_to_epoch(completion);
+        assert_eq!(net.info(&newcomer).status, ValidatorStatus::Unbonded);
+        assert_eq!(net.info(&newcomer).stake, 0);
+        assert!(net.chain.state.balance_of(&operator) >= balance + ValidatorInfo::MIN_STAKE);
+    }
+
+    #[test]
+    fn test_staking_tx_earns_no_activity() {
+        let mut net = Net::single();
+        let call = StakingCall::register(
+            &net.chain.config.chain_id,
+            &key(50),
+            addr_of(&net.sender),
+            ClusterId::AFRICA,
+        );
+        net.stake_call(0, &call, ValidatorInfo::MIN_STAKE);
+        net.drain_mempool();
+        net.validators.push(key(50));
+        net.advance_to_epoch(1);
+        let africa = net
+            .chain
+            .tip()
+            .header
+            .activity_proof
+            .cluster_scores
+            .iter()
+            .find(|s| s.cluster_id == ClusterId::AFRICA)
+            .unwrap()
+            .clone();
+        assert_eq!(africa.tx_count, 0);
+    }
+
+    #[test]
+    fn test_double_vote_evidence_slashes_and_jails() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        net.advance(1);
+        let offender = net.validators[3].clone();
+        let stake = net.info(&offender).stake;
+        let evidence = double_vote(&offender, &net.chain.config.chain_id, 1);
+        net.chain.add_evidence(evidence.clone()).unwrap();
+        assert!(
+            net.chain.add_evidence(evidence.clone()).is_err(),
+            "duplicate"
+        );
+
+        let burned = net.chain.total_burned();
+        let block = net.advance(2);
+        assert_eq!(block.evidence, vec![evidence.clone()]);
+        let info = net.info(&offender);
+        assert!(matches!(
+            info.status,
+            ValidatorStatus::Jailed {
+                reason: SlashReason::DoubleSign,
+                ..
+            }
+        ));
+        let penalty = SlashReason::DoubleSign.penalty_amount(stake);
+        assert_eq!(info.stake, stake - penalty);
+        assert!(net.chain.total_burned() >= burned + penalty);
+        assert!(net.chain.pending_evidence().is_empty());
+
+        // Punished once only.
+        let err = net.chain.add_evidence(evidence).unwrap_err();
+        assert!(err.contains("punished"), "{err}");
+        // A jailed validator is never picked to produce.
+        for slot in 3..40 {
+            let (_, leader) = net.chain.expected_producer(slot).unwrap();
+            assert_ne!(leader, info.id);
+        }
+        net.advance(3);
+    }
+
+    #[test]
+    fn test_reject_block_with_bogus_or_unknown_evidence() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 2]);
+        net.advance(1);
+        net.finalize_tip();
+        // Two votes for the same block are not an offence.
+        let vote = Vote::sign(
+            &net.validators[1],
+            &net.chain.config.chain_id,
+            VoteType::Precommit,
+            1,
+            0,
+            Hash::compute(b"a"),
+            5,
+        );
+        let bogus = Evidence::DoubleVote {
+            first: vote.clone(),
+            second: vote,
+        };
+        assert!(net.chain.add_evidence(bogus.clone()).is_err());
+        // Evidence against a non-validator is refused too.
+        assert!(net
+            .chain
+            .add_evidence(double_vote(&key(9), &net.chain.config.chain_id, 1))
+            .is_err());
+
+        // A producer cannot smuggle bogus evidence in.
+        let slot = 2;
+        let producer = net.producer_key(slot).clone();
+        let mut block = net.produce(slot);
+        block.evidence = vec![bogus];
+        block.header.evidence_root = evidence_root(&block.evidence);
+        resign(&mut block, &producer);
+        let err = net.chain.validate_block(&block).unwrap_err();
+        assert!(err.contains("evidence"), "{err}");
+    }
+
+    #[test]
+    fn test_downtime_slashes_validator_missing_from_commits() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        let absent = net.validators[3].clone();
+        net.offline.push(ValidatorId::of(&absent.public_key()));
+        let stake = net.info(&absent).stake;
+        let limit = net.chain.config.max_consecutive_missed_slots;
+        // Block 1 carries no commit; each later block records one miss.
+        for slot in 1..=limit {
+            net.advance(slot);
+            assert!(
+                !net.info(&absent).is_jailed(),
+                "jailed early at slot {slot}"
+            );
+        }
+        net.advance(limit + 1);
+        let info = net.info(&absent);
+        assert!(matches!(
+            info.status,
+            ValidatorStatus::Jailed {
+                reason: SlashReason::Downtime,
+                ..
+            }
+        ));
+        assert_eq!(
+            info.stake,
+            stake - SlashReason::Downtime.penalty_amount(stake)
+        );
+        // Validators that signed every commit are untouched.
+        assert_eq!(net.info(&net.validators[0]).consecutive_missed, 0);
+        assert!(net.info(&net.validators[0]).is_eligible());
+    }
+
+    #[test]
+    fn test_network_stall_slashes_nobody() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        net.advance(1);
+        // A long gap with no blocks at all, then the chain resumes.
+        net.advance(500);
+        net.advance(501);
+        for v in &net.validators {
+            assert!(net.info(v).is_eligible());
+        }
+        let missed: u64 = net
+            .validators
+            .iter()
+            .map(|v| net.info(v).slots_missed)
+            .sum();
+        assert!(missed > 0, "skipped leader slots are still counted");
+    }
+
+    #[test]
+    fn test_false_activity_proof_is_provable() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 3]);
+        net.advance(1);
+        net.finalize_tip();
+        let slot = 2;
+        let honest = net.produce(slot);
+        assert!(net.chain.activity_fraud(&honest).is_none());
+
+        // The producer inflates its cluster's score.
+        let producer = net.producer_key(slot).clone();
+        let mut block = honest.clone();
+        let proof = &block.header.activity_proof;
+        let mut scores = proof.cluster_scores.clone();
+        scores[0].normalized_score += 1_000;
+        block.header.activity_proof = ActivityProof::new(proof.epoch, scores, proof.vrf_seed);
+        resign(&mut block, &producer);
+        assert!(net
+            .chain
+            .validate_block(&block)
+            .unwrap_err()
+            .contains("activity proof"));
+
+        let evidence = net.chain.activity_fraud(&block).expect("fraud is provable");
+        net.chain.add_evidence(evidence).unwrap();
+        net.chain.apply_block(honest).unwrap();
+        // The evidence stays valid for the rest of the epoch.
+        net.advance(3);
+        let info = net.info(&producer);
+        assert!(matches!(
+            info.status,
+            ValidatorStatus::Jailed {
+                reason: SlashReason::InvalidActivityProof,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_reopened_chain_keeps_tip_voters() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 2]);
+        net.advance(1);
+        let storage = net.chain.storage().clone();
+        let reopened = Blockchain::open(net.chain.config.clone(), storage).unwrap();
+        assert_eq!(reopened.tip_voters(), net.chain.tip_voters());
     }
 }

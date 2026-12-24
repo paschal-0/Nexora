@@ -81,6 +81,7 @@ See §5. The short answer: **change `slot_duration_ms` from 2000 to 3000 today.*
 | P2 | **Done.** `consensus::machine` (pure Tendermint state machine), `consensus::sim` (seeded simulator, Byzantine harness, continuous invariants). 10,000 seeds with up to ⅓ Byzantine power: zero violations. 1,000 seeds per push, 20,000 nightly. Not yet driving the node; that is P3. |
 | P3 | **Core done.** `node::consensus::Driver` runs the P2 machine against the chain and real clock; `node::network` connects validators over libp2p (TCP + Noise + Yamux) as a direct full mesh; block sync with commit certificates; `nexora testnet`. Four local processes finalize ~1 block/s and recover from a hard kill. **Still open:** Kademlia discovery, gossipsub for non-validators, peer scoring and rate limits, and the 24-hour run on separate VMs. |
 | P4 | **Tooling done; awaiting the cloud run.** Prometheus metrics in the node (slot wins and missed slots per cluster, finality lag, block interval, RTT matrix via libp2p ping, peers, mempool). `nexora testnet --hosts` generates a multi-host devnet. `deploy/`: Terraform for 4 regions, systemd unit, `fleet.sh` (setup, build, deploy, rolling upgrade), Prometheus + Loki + Grafana with the devnet dashboard and alert rules. See `deploy/README.md`. **Open:** provision it, run 7 days, retune the slot from measured RTT. |
+| P5 | **Done (in code; devnet run pending with P4).** sr25519 VRF (`schnorrkel`) proves every slot; separate hot consensus key and cold operator account. Staking calls as transactions (register with proof of possession, add stake, unbond, unjail); every set change applied at the epoch boundary, unbonding refunded after the period. Evidence in blocks (`evidence_root` in the header): double votes, double proposals, false activity proofs; burned and jailed at once, each offence punished once. Downtime: missing from `max_consecutive_missed_slots` consecutive commits. Rewards go to operators. **Exit, measured:** over 10,000 slots of a real chain the zero-activity cluster won 5.5% (`tests/pora.rs`); an equivocating validator on a live 4-node network is slashed automatically (`tests/node.rs`). |
 
 Two places where the implementation deliberately goes beyond the paper, both
 found by the simulator and explained in `consensus/machine.rs`: votes are
@@ -239,6 +240,28 @@ spec.
 **Exit:** over 10,000 slots on devnet, a zero-activity cluster wins ≈5% of slots
 (the floor holds), and a deliberately equivocating validator is slashed
 automatically.
+
+**As built** (see Progress for status):
+
+- The VRF key is derived from the validator's consensus seed, so a node keeps a
+  single hot secret; only the VRF public key is registered. Proofs are
+  deterministic (nonce bound to the key and input), so blocks are reproducible.
+- `ValidatorId` stays the consensus key's address. The **operator** (an ordinary
+  account) owns the stake, receives rewards and alone may unbond or unjail.
+  Staking calls are transactions to a reserved address; stake leaves the
+  operator's balance and is held by the validator set. Staking transactions
+  earn no activity score.
+- Downtime counts commits, not skipped slots: a validator whose precommit is
+  missing from N consecutive commits is slashed. Counting skipped leader slots
+  instead would slash everyone after a network-wide stall, and brick a
+  one-validator dev chain after a restart. Skipped leader slots are still
+  recorded (`slots_missed`) as a statistic.
+- Known limit: a proposer may leave valid precommits out of the commit it
+  includes. It takes N proposers in a row doing so to slash an honest
+  validator; P7 should reward commit inclusion or count votes seen in
+  consensus instead.
+- A false activity proof is provable only within the epoch it lies about
+  (scores for older epochs are not kept).
 
 ---
 
@@ -453,7 +476,7 @@ network to show is where projects die.
 
 ## 8. Start here, this week
 
-P0–P2 are done; the P3 core and the P4 tooling are built (see §3, Progress).
+P0–P2 and P5 are done; the P3 core and the P4 tooling are built (see §3, Progress).
 The next step is **the first cross-region run**: it needs an AWS account and
 a budget, so it is an operator task rather than a coding one.
 
@@ -464,5 +487,8 @@ a budget, so it is an operator task rather than a coding one.
 3. From the RTT matrix and finality-lag panels, decide whether 3 s slots hold
    or can come down (§5), and re-genesis if they change.
 
-In parallel, the code side of P3 that remains: Kademlia discovery, gossipsub
-for transactions and non-validator peers, peer scoring and rate limits.
+In parallel, the code side of P3 that remains (Kademlia discovery, gossipsub
+for transactions and non-validator peers, peer scoring and rate limits), and
+P6, region attestation. P5 is in code: the cloud run should also exercise
+staking (`nexora validator register|unbond|list`) and watch the
+`state="jailed"` validators panel.

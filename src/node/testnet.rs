@@ -10,7 +10,8 @@
 //!   slot, and gets a `nexora.env` for the systemd unit in `deploy/`.
 //!
 //! Either way the output holds a shared genesis and, per validator, a
-//! directory with its validator key and network identity. Keys are freshly
+//! directory with its validator key, operator key (the cold account that owns
+//! the stake; move it off the host) and network identity. Keys are freshly
 //! random, and nothing is ever overwritten.
 
 use super::network::load_or_create_identity;
@@ -339,7 +340,19 @@ pub fn generate(
             ));
         }
         let identity = load_or_create_identity(&node_key)?;
-        genesis = genesis.with_validator(key.public_key(), host.cluster, ValidatorInfo::MIN_STAKE);
+        // The operator owns the stake and collects rewards; it stays off the
+        // node (keep operator.key offline in a real deployment).
+        let operator = PrivateKey::generate();
+        write_new(
+            &dir.join("operator.key"),
+            &(hex::encode(operator.to_bytes()) + "\n"),
+        )?;
+        genesis = genesis.with_validator_operated_by(
+            &key,
+            Address::from_public_key(&operator.public_key()),
+            host.cluster,
+            ValidatorInfo::MIN_STAKE,
+        );
         let (p2p_listen, rpc_addr, metrics_addr) = if remote {
             (
                 format!("/ip4/0.0.0.0/tcp/{p2p_port}"),
@@ -420,6 +433,19 @@ mod tests {
         assert_eq!(config.chain_id, "nexora-local-testnet");
         assert_eq!(config.slot_duration_ms, 1_000);
         assert_eq!(genesis.validators.len(), 4);
+        // Each validator is operated by its own cold key, not its node key.
+        for (node, validator) in net.nodes.iter().zip(&genesis.validators) {
+            let operator =
+                crate::node::format::load_private_key(&node.dir.join("operator.key")).unwrap();
+            assert_eq!(
+                validator.operator,
+                Address::from_public_key(&operator.public_key())
+            );
+            assert_ne!(
+                validator.operator,
+                Address::from_public_key(&validator.public_key)
+            );
+        }
 
         let args = net.node_args(2);
         assert_eq!(args.iter().filter(|a| *a == "--peer").count(), 3);

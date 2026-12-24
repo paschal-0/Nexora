@@ -6,6 +6,8 @@
 //! nexora status                     # query a running node
 //! nexora transfer --key <hex> --to 0x… --amount 1.5
 //! nexora keygen --out key.hex
+//! nexora validator register --key operator.key --validator-key validator.key --cluster europe --stake 1000
+//! nexora validator list
 //! nexora testnet --validators 4                 # local multi-node network
 //! nexora testnet --hosts hosts.txt --out devnet # one node per machine
 //! ```
@@ -21,13 +23,15 @@ use nexora::node::format::{
     format_nxr, hex0x, load_private_key, parse_address, parse_nxr, parse_private_key,
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
-use nexora::node::rpc::{AccountJson, HeadJson, TransactionJson};
+use nexora::node::rpc::{AccountJson, HeadJson, TransactionJson, ValidatorJson};
 use nexora::node::{
     dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
 };
+use nexora::staking::{staking_address, StakingCall};
 use nexora::storage::{RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
 use nexora::types::transaction::TransactionBuilder;
+use nexora::types::validator::ValidatorId;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -122,6 +126,9 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
+    /// Manage validators: staking calls signed by the operator account.
+    #[command(subcommand)]
+    Validator(ValidatorCommand),
     /// Create a multi-validator network: on this machine, or one node per
     /// host with --hosts.
     Testnet {
@@ -168,6 +175,69 @@ enum Command {
     },
 }
 
+/// Operator key and node to submit through, shared by staking calls.
+#[derive(Args)]
+struct OperatorArgs {
+    /// Operator key (owns the stake, pays and is refunded): a 32-byte hex
+    /// seed, or a path to a file containing one.
+    #[arg(long)]
+    key: String,
+    #[arg(long, default_value_t = 1)]
+    gas_price: u64,
+    #[arg(long, default_value = DEFAULT_RPC)]
+    rpc: String,
+}
+
+#[derive(Subcommand)]
+enum ValidatorCommand {
+    /// Register a new validator operated by --key. It joins at the next
+    /// epoch boundary.
+    Register {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        /// The node's validator (consensus) key file or hex seed. Only its
+        /// public keys and a proof of possession go on chain.
+        #[arg(long)]
+        validator_key: String,
+        #[arg(long)]
+        cluster: ClusterId,
+        /// Stake in NXR (at least 1000).
+        #[arg(long)]
+        stake: String,
+    },
+    /// Add stake to a validator you operate.
+    AddStake {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        /// Validator id (0x address of its consensus key).
+        #[arg(long)]
+        validator: String,
+        /// Amount in NXR.
+        #[arg(long)]
+        amount: String,
+    },
+    /// Leave the validator set at the next epoch boundary; the stake returns
+    /// to the operator after the unbonding period.
+    Unbond {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        #[arg(long)]
+        validator: String,
+    },
+    /// Return a jailed validator to the set once its sentence is served.
+    Unjail {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        #[arg(long)]
+        validator: String,
+    },
+    /// List the chain's validators.
+    List {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let cli = Cli::parse();
@@ -192,6 +262,7 @@ fn main() -> ExitCode {
                 gas_price,
                 rpc,
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
+            Some(Command::Validator(command)) => validator(command).await,
             Some(Command::Testnet {
                 validators,
                 hosts,
@@ -420,14 +491,131 @@ async fn transfer(
     gas_price: u64,
     url: &str,
 ) -> Result<(), String> {
-    let key = match parse_private_key(key) {
-        Ok(key) => key,
-        Err(_) => load_private_key(Path::new(key))?,
-    };
+    let key = read_key(key)?;
     let to = parse_address(to)?;
     let value = parse_nxr(amount)?;
     let from = Address::from_public_key(&key.public_key());
+    let hash = submit(&key, to, value, Vec::new(), cluster, gas_price, url).await?;
+    println!("sent {} NXR {} -> {}", format_nxr(value), from, to);
+    println!("tx hash: {hash}");
+    Ok(())
+}
 
+fn read_key(key: &str) -> Result<PrivateKey, String> {
+    match parse_private_key(key) {
+        Ok(key) => Ok(key),
+        Err(_) => load_private_key(Path::new(key)),
+    }
+}
+
+async fn validator(command: ValidatorCommand) -> Result<(), String> {
+    let (operator, call, value) = match command {
+        ValidatorCommand::List { rpc } => return list_validators(&rpc).await,
+        ValidatorCommand::Register {
+            operator,
+            validator_key,
+            cluster,
+            stake,
+        } => {
+            let op_key = read_key(&operator.key)?;
+            let validator_key = read_key(&validator_key)?;
+            let head: HeadJson = client(&operator.rpc)?
+                .request("nexora_head", rpc_params![])
+                .await
+                .map_err(|e| format!("RPC {}: {e}", operator.rpc))?;
+            let call = StakingCall::register(
+                &head.chain_id,
+                &validator_key,
+                Address::from_public_key(&op_key.public_key()),
+                cluster,
+            );
+            println!(
+                "validator {} (cluster {})",
+                ValidatorId::of(&validator_key.public_key()).0,
+                cluster.name().to_lowercase()
+            );
+            (operator, call, parse_nxr(&stake)?)
+        }
+        ValidatorCommand::AddStake {
+            operator,
+            validator,
+            amount,
+        } => {
+            let validator = ValidatorId(parse_address(&validator)?);
+            (
+                operator,
+                StakingCall::AddStake { validator },
+                parse_nxr(&amount)?,
+            )
+        }
+        ValidatorCommand::Unbond {
+            operator,
+            validator,
+        } => {
+            let validator = ValidatorId(parse_address(&validator)?);
+            (operator, StakingCall::Unbond { validator }, 0)
+        }
+        ValidatorCommand::Unjail {
+            operator,
+            validator,
+        } => {
+            let validator = ValidatorId(parse_address(&validator)?);
+            (operator, StakingCall::Unjail { validator }, 0)
+        }
+    };
+    let key = read_key(&operator.key)?;
+    let hash = submit(
+        &key,
+        staking_address(),
+        value,
+        call.encode(),
+        ClusterId::AFRICA,
+        operator.gas_price,
+        &operator.rpc,
+    )
+    .await?;
+    println!("staking call sent; tx hash: {hash}");
+    println!("takes effect at the next epoch boundary once included");
+    Ok(())
+}
+
+async fn list_validators(url: &str) -> Result<(), String> {
+    let validators: Vec<ValidatorJson> = client(url)?
+        .request("nexora_getValidators", rpc_params![])
+        .await
+        .map_err(|e| format!("RPC {url}: {e}"))?;
+    println!(
+        "{:<44} {:<9} {:>14} {:<10} {:>7} {:>7}",
+        "validator", "cluster", "stake (NXR)", "status", "blocks", "missed"
+    );
+    for v in validators {
+        let stake = v.stake.parse::<u128>().map(format_nxr).unwrap_or(v.stake);
+        let mut status = v.status;
+        if let Some(epoch) = v.until_epoch {
+            status = format!("{status}→e{epoch}");
+        }
+        println!(
+            "{:<44} {:<9} {:>14} {:<10} {:>7} {:>7}",
+            v.id, v.cluster, stake, status, v.blocks_produced, v.slots_missed
+        );
+        if let Some(reason) = v.jail_reason {
+            println!("    jailed for {reason}");
+        }
+    }
+    Ok(())
+}
+
+/// Sign and submit a transaction from `key`, at its next nonce.
+async fn submit(
+    key: &PrivateKey,
+    to: Address,
+    value: u128,
+    data: Vec<u8>,
+    cluster: ClusterId,
+    gas_price: u64,
+    url: &str,
+) -> Result<String, String> {
+    let from = Address::from_public_key(&key.public_key());
     let client = client(url)?;
     let rpc_err = |e: jsonrpsee::core::ClientError| format!("RPC {url}: {e}");
     let head: HeadJson = client
@@ -438,23 +626,20 @@ async fn transfer(
         .request("nexora_getAccount", rpc_params![from.to_hex()])
         .await
         .map_err(rpc_err)?;
-
     let tx = TransactionBuilder::new(account.nonce, cluster)
         .chain_id(head.chain_id)
         .to(to)
         .value(value)
+        .data(data)
         .gas_price(gas_price)
-        .sign(&key);
-    let hash: String = client
+        .sign(key);
+    client
         .request(
             "nexora_sendTransaction",
             rpc_params![TransactionJson::from(&tx)],
         )
         .await
-        .map_err(rpc_err)?;
-    println!("sent {} NXR {} -> {}", format_nxr(value), from, to);
-    println!("tx hash: {hash}");
-    Ok(())
+        .map_err(rpc_err)
 }
 
 fn simulate(

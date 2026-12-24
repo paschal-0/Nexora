@@ -44,6 +44,8 @@ libp2p = { version = "0.57", features = [
     "ed25519",
 ] }
 futures = "0.3"
+schnorrkel = "0.11"
+merlin = "3"
 
 [features]
 default = []

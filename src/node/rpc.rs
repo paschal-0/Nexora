@@ -24,7 +24,7 @@ use crate::storage::Storage;
 use crate::types::block::Block;
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
-use crate::types::validator::{ValidatorInfo, ValidatorStatus};
+use crate::types::validator::{PendingChange, ValidatorInfo, ValidatorStatus};
 use jsonrpsee::server::{Server, ServerHandle};
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::RpcModule;
@@ -221,9 +221,24 @@ pub struct AccountJson {
 pub struct ValidatorJson {
     pub id: String,
     pub public_key: String,
+    pub vrf_public_key: String,
+    /// The account that owns the stake and receives rewards.
+    pub operator: String,
     pub cluster: String,
     pub stake: String,
     pub status: String,
+    /// Epoch a jailing ends or an unbonding completes, if either applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_epoch: Option<u64>,
+    /// Why a jailed validator was slashed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jail_reason: Option<String>,
+    /// A change queued for the next epoch boundary: `exit` or `unjail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+    pub blocks_produced: u64,
+    pub slots_missed: u64,
+    pub consecutive_missed: u64,
 }
 
 impl From<&ValidatorInfo> for ValidatorJson {
@@ -236,12 +251,34 @@ impl From<&ValidatorInfo> for ValidatorJson {
             ValidatorStatus::Unbonded => "unbonded",
             ValidatorStatus::Jailed { .. } => "jailed",
         };
+        let (until_epoch, jail_reason) = match v.status {
+            ValidatorStatus::Jailed {
+                release_epoch,
+                reason,
+            } => (Some(release_epoch), Some(reason.name().to_string())),
+            ValidatorStatus::Unbonding { completion_epoch } => (Some(completion_epoch), None),
+            _ => (None, None),
+        };
         ValidatorJson {
             id: v.id.0.to_hex(),
             public_key: hex0x(v.public_key.to_bytes()),
+            vrf_public_key: hex0x(v.vrf_public_key.to_bytes()),
+            operator: v.operator.to_hex(),
             cluster: v.cluster_id.name().to_lowercase(),
             stake: v.stake.to_string(),
             status: status.to_string(),
+            until_epoch,
+            jail_reason,
+            pending: v.pending.map(|p| {
+                match p {
+                    PendingChange::Exit => "exit",
+                    PendingChange::Unjail => "unjail",
+                }
+                .to_string()
+            }),
+            blocks_produced: v.blocks_produced,
+            slots_missed: v.slots_missed,
+            consecutive_missed: v.consecutive_missed,
         }
     }
 }
