@@ -3,7 +3,8 @@
 #
 # Ports:
 #   30333  p2p        open to everyone (Noise-authenticated, like any chain)
-#   8545   JSON-RPC   operators and the monitor
+#   9944   attestation UDP, open to everyone (answers only registered anchors)
+#   8545   JSON-RPC   operators, region anchors and the monitor
 #   9615   metrics    the monitor
 #   9100   host stats the monitor (node exporter)
 #   22     SSH        operators
@@ -42,6 +43,7 @@ module "africa" {
   ssh_public_key = var.ssh_public_key
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
+  anchor_cidrs   = var.anchor_cidrs
 }
 
 module "europe" {
@@ -57,6 +59,7 @@ module "europe" {
   ssh_public_key = var.ssh_public_key
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
+  anchor_cidrs   = var.anchor_cidrs
 }
 
 module "asia" {
@@ -72,6 +75,7 @@ module "asia" {
   ssh_public_key = var.ssh_public_key
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
+  anchor_cidrs   = var.anchor_cidrs
 }
 
 module "americas" {
@@ -87,6 +91,7 @@ module "americas" {
   ssh_public_key = var.ssh_public_key
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
+  anchor_cidrs   = var.anchor_cidrs
 }
 
 locals {

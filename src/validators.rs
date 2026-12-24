@@ -6,6 +6,7 @@
 //! set that schedules leaders and votes is fixed for a whole epoch. Slashing
 //! is the exception: a misbehaving validator is jailed at once.
 
+use crate::attestation::{asn_cap, AttestationRules, AttestationState, Verdict};
 use crate::crypto::{Address, Hash};
 use crate::types::cluster::ClusterId;
 use crate::types::validator::{
@@ -21,6 +22,9 @@ pub struct ValidatorSet {
     /// Evidence already acted on, by key, with the height it concerns: the
     /// same offence is never punished twice.
     punished: BTreeMap<Hash, u64>,
+    /// Region anchors and the attestation reports of the epoch in progress.
+    #[serde(default)]
+    pub attestation: AttestationState,
 }
 
 impl ValidatorSet {
@@ -33,6 +37,7 @@ impl ValidatorSet {
         ValidatorSet {
             validators,
             punished: BTreeMap::new(),
+            attestation: AttestationState::default(),
         }
     }
 
@@ -177,6 +182,84 @@ impl ValidatorSet {
         refunds
     }
 
+    /// Judge the region claims for `epoch`, which just ended: a validator
+    /// that failed attestation `rules.fail_epochs` epochs in a row is
+    /// slashed and jailed until `release_epoch`. Then re-apply the ASN cap.
+    /// Returns the stake burned. Call before [`Self::apply_epoch_transition`].
+    pub fn close_attestation_epoch(
+        &mut self,
+        epoch: u64,
+        rules: &AttestationRules,
+        release_epoch: u64,
+    ) -> u128 {
+        let mut ids: Vec<ValidatorId> = self.validators.keys().copied().collect();
+        ids.sort();
+        let mut burned = 0;
+        for id in &ids {
+            let v = &self.validators[id];
+            if !matches!(v.status, ValidatorStatus::Bonded | ValidatorStatus::Active) {
+                continue;
+            }
+            let verdict = self.attestation.verdict(*id, v.cluster_id, epoch, rules);
+            let v = self.validators.get_mut(id).expect("listed");
+            match verdict {
+                Verdict::NoVerdict => {}
+                Verdict::Pass { asn } => {
+                    v.failed_attestations = 0;
+                    v.asn = asn;
+                }
+                Verdict::Fail => {
+                    v.failed_attestations += 1;
+                    if v.failed_attestations >= rules.fail_epochs {
+                        v.failed_attestations = 0;
+                        burned += self
+                            .slash(*id, SlashReason::FalseRegionClaim, release_epoch)
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+        self.apply_asn_cap(rules.asn_cap_bps);
+        self.attestation.reset(epoch + 1);
+        burned
+    }
+
+    /// In each attested cluster, let at most the capped number of bonded
+    /// validators share one known ASN; the rest (lowest stake, then newest)
+    /// sit out until the next boundary.
+    fn apply_asn_cap(&mut self, cap_bps: u32) {
+        let mut groups: BTreeMap<(ClusterId, u32), Vec<ValidatorId>> = BTreeMap::new();
+        let mut members: BTreeMap<ClusterId, usize> = BTreeMap::new();
+        for v in self.validators.values_mut() {
+            v.asn_capped = false;
+            if !matches!(v.status, ValidatorStatus::Bonded | ValidatorStatus::Active)
+                || !self.attestation.is_attested(v.cluster_id)
+            {
+                continue;
+            }
+            *members.entry(v.cluster_id).or_default() += 1;
+            if v.asn != 0 {
+                groups.entry((v.cluster_id, v.asn)).or_default().push(v.id);
+            }
+        }
+        for ((cluster, _), mut ids) in groups {
+            let cap = asn_cap(members[&cluster], cap_bps);
+            if ids.len() <= cap {
+                continue;
+            }
+            ids.sort_by(|a, b| {
+                let (va, vb) = (&self.validators[a], &self.validators[b]);
+                vb.stake
+                    .cmp(&va.stake)
+                    .then(va.registered_at.cmp(&vb.registered_at))
+                    .then(a.cmp(b))
+            });
+            for id in &ids[cap..] {
+                self.validators.get_mut(id).expect("listed").asn_capped = true;
+            }
+        }
+    }
+
     /// Has this evidence already been punished?
     pub fn is_punished(&self, key: &Hash) -> bool {
         self.punished.contains_key(key)
@@ -255,6 +338,132 @@ mod tests {
             stake,
             1_000,
         )
+    }
+
+    mod attestation {
+        use super::*;
+        use crate::attestation::{AnchorInfo, AnchorReport, Observation};
+
+        const CHAIN: &str = "c";
+
+        fn rules(cap_bps: u32) -> AttestationRules {
+            AttestationRules {
+                max_rtt_us: 45_000,
+                min_samples: 3,
+                fail_epochs: 2,
+                asn_cap_bps: cap_bps,
+            }
+        }
+
+        /// `n` bonded Africa validators (stake rising with index) and three
+        /// Africa anchors.
+        fn setup(n: usize) -> (ValidatorSet, Vec<ValidatorId>, Vec<PrivateKey>) {
+            let mut set = ValidatorSet::new();
+            let mut ids = Vec::new();
+            for i in 0..n {
+                let id = set
+                    .register(validator(ValidatorInfo::MIN_STAKE + i as u128))
+                    .unwrap();
+                set.bond(id).unwrap();
+                ids.push(id);
+            }
+            let anchors: Vec<PrivateKey> = (0..3)
+                .map(|i| PrivateKey::from_bytes(&[90 + i; 32]))
+                .collect();
+            for (i, a) in anchors.iter().enumerate() {
+                set.attestation
+                    .add_anchor(AnchorInfo {
+                        public_key: a.public_key(),
+                        cluster_id: ClusterId::AFRICA,
+                        name: format!("a{i}"),
+                    })
+                    .unwrap();
+            }
+            (set, ids, anchors)
+        }
+
+        fn report_all(
+            set: &mut ValidatorSet,
+            anchors: &[PrivateKey],
+            epoch: u64,
+            obs: &[(ValidatorId, u32, u32)],
+        ) {
+            for a in anchors {
+                let observations = obs
+                    .iter()
+                    .map(|&(validator, rtt_ms, asn)| Observation {
+                        validator,
+                        median_rtt_us: rtt_ms * 1_000,
+                        samples: 5,
+                        asn,
+                    })
+                    .collect();
+                let r = AnchorReport::sign(a, CHAIN, epoch, observations);
+                set.attestation.submit(&r, CHAIN, epoch).unwrap();
+            }
+        }
+
+        #[test]
+        fn false_claim_is_slashed_after_consecutive_failures() {
+            let (mut set, ids, anchors) = setup(2);
+            let (near, far) = (ids[0], ids[1]);
+            let r = rules(10_000);
+            report_all(&mut set, &anchors, 0, &[(near, 10, 0), (far, 130, 0)]);
+            assert_eq!(set.close_attestation_epoch(0, &r, 9), 0);
+            assert_eq!(set.get(&far).unwrap().failed_attestations, 1);
+
+            // A passing epoch resets the streak.
+            report_all(&mut set, &anchors, 1, &[(near, 10, 0), (far, 30, 0)]);
+            set.close_attestation_epoch(1, &r, 9);
+            assert_eq!(set.get(&far).unwrap().failed_attestations, 0);
+
+            // An epoch with no reports changes nothing.
+            set.close_attestation_epoch(2, &r, 9);
+            report_all(&mut set, &anchors, 3, &[(near, 10, 0), (far, 130, 0)]);
+            set.close_attestation_epoch(3, &r, 9);
+            report_all(&mut set, &anchors, 4, &[(near, 10, 0), (far, 130, 0)]);
+            let burned = set.close_attestation_epoch(4, &r, 9);
+            let v = set.get(&far).unwrap();
+            assert_eq!(
+                v.status,
+                ValidatorStatus::Jailed {
+                    release_epoch: 9,
+                    reason: SlashReason::FalseRegionClaim
+                }
+            );
+            assert_eq!(
+                burned,
+                SlashReason::FalseRegionClaim.penalty_amount(ValidatorInfo::MIN_STAKE + 1)
+            );
+            assert!(set.get(&near).unwrap().is_eligible());
+            assert_eq!(set.attestation.report_count(), 0, "reports cleared");
+        }
+
+        #[test]
+        fn asn_cap_benches_the_excess_by_stake() {
+            let (mut set, ids, anchors) = setup(4);
+            // Three share AS16509, one is elsewhere: cap ⅓ of 4 → 1 each.
+            let obs: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, 10, if i < 3 { 16_509 } else { 37_100 }))
+                .collect();
+            report_all(&mut set, &anchors, 0, &obs);
+            set.close_attestation_epoch(0, &rules(3_334), 9);
+            let capped: Vec<bool> = ids
+                .iter()
+                .map(|id| set.get(id).unwrap().asn_capped)
+                .collect();
+            // The highest stake of the three (index 2) stays.
+            assert_eq!(capped, vec![true, true, false, false]);
+            assert_eq!(set.eligible().len(), 2);
+            assert_eq!(set.get(&ids[0]).unwrap().asn, 16_509);
+
+            // With the cap disabled, everyone is back.
+            report_all(&mut set, &anchors, 1, &obs);
+            set.close_attestation_epoch(1, &rules(10_000), 9);
+            assert_eq!(set.eligible().len(), 4);
+        }
     }
 
     #[test]

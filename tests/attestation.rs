@@ -1,0 +1,273 @@
+//! Region attestation end to end (ROADMAP §P6 exit criterion): real anchor
+//! probes over UDP against real validator responders, reports carried by
+//! transactions, verdicts applied by the chain at epoch boundaries.
+//!
+//! Distance is simulated with an injected reply delay: a validator "in
+//! us-east-1" claiming Africa answers ~120 ms late, as the physics of a
+//! Virginia–Lagos round trip demands, however good its software is.
+
+use nexora::attestation::AnchorReport;
+use nexora::chain::Blockchain;
+use nexora::config::ChainConfig;
+use nexora::consensus::{FinalityRound, Vote, VoteType};
+use nexora::crypto::{Address, PrivateKey};
+use nexora::genesis::GenesisConfig;
+use nexora::node::anchor::measure_cluster;
+use nexora::node::attest::{run_responder, ProbeConfig, ResponderConfig};
+use nexora::node::rpc::ValidatorJson;
+use nexora::staking::{staking_address, StakingCall};
+use nexora::types::account::Account;
+use nexora::types::cluster::ClusterId;
+use nexora::types::transaction::TransactionBuilder;
+use nexora::types::validator::{SlashReason, ValidatorId, ValidatorInfo, ValidatorStatus};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+
+const ANCHORS: u8 = 3;
+
+fn key(seed: u8) -> PrivateKey {
+    PrivateKey::from_bytes(&[seed; 32])
+}
+
+fn addr(key: &PrivateKey) -> Address {
+    Address::from_public_key(&key.public_key())
+}
+
+fn anchor_key(i: u8) -> PrivateKey {
+    key(200 + i)
+}
+
+struct Harness {
+    chain: Blockchain,
+    validators: Vec<PrivateKey>,
+    anchor_nonces: Vec<u64>,
+}
+
+impl Harness {
+    /// Validators: `near` (Africa), `far` (claims Africa), `eu` (Europe,
+    /// unattested). Endpoints point at the given responder addresses.
+    fn new(endpoints: [Option<String>; 2]) -> Self {
+        let mut config = ChainConfig::dev();
+        config.slots_per_epoch = 6;
+        let (near, far, eu) = (key(100), key(101), key(102));
+        let mut genesis = GenesisConfig::new(config.chain_id.clone(), 1_000);
+        for i in 0..ANCHORS {
+            let a = anchor_key(i);
+            genesis = genesis
+                .with_account(addr(&a), Account::nxr_to_base(100))
+                .with_anchor(a.public_key(), ClusterId::AFRICA, format!("africa-{i}"));
+        }
+        for (k, endpoint) in [&near, &far].into_iter().zip(endpoints) {
+            genesis = genesis.with_validator_key(k, ClusterId::AFRICA, ValidatorInfo::MIN_STAKE);
+            if let Some(e) = endpoint {
+                genesis = genesis.with_endpoint(e);
+            }
+        }
+        genesis = genesis.with_validator_key(&eu, ClusterId::EUROPE, ValidatorInfo::MIN_STAKE);
+        Harness {
+            chain: Blockchain::new(config, genesis).unwrap(),
+            validators: vec![near, far, eu],
+            anchor_nonces: vec![0; ANCHORS as usize],
+        }
+    }
+
+    fn info(&self, k: &PrivateKey) -> ValidatorInfo {
+        self.chain
+            .validators
+            .get(&ValidatorId::of(&k.public_key()))
+            .cloned()
+            .unwrap()
+    }
+
+    fn finalize_tip(&mut self) {
+        let chain_id = self.chain.config.chain_id.clone();
+        let height = self.chain.height();
+        let hash = self.chain.tip().hash();
+        let voters = self.chain.tip_voters().clone();
+        let mut round = FinalityRound::new(chain_id.clone(), height, 0, &voters);
+        let mut commit = None;
+        for v in &self.validators {
+            let id = ValidatorId::of(&v.public_key());
+            if !voters.get(&id).is_some_and(|i| i.is_eligible()) {
+                continue;
+            }
+            let vote = Vote::sign(v, &chain_id, VoteType::Precommit, height, 0, hash, 5);
+            if let Some(c) = round.submit_vote(vote).unwrap() {
+                commit = Some(c);
+            }
+        }
+        self.chain.record_commit(commit.unwrap()).unwrap();
+    }
+
+    fn step(&mut self) {
+        if self.chain.height() > 0 {
+            self.finalize_tip();
+        }
+        let slot = self.chain.tip().header.slot + 1;
+        let (_, producer) = self.chain.expected_producer(slot).unwrap();
+        let producer = self
+            .validators
+            .iter()
+            .find(|k| ValidatorId::of(&k.public_key()) == producer)
+            .unwrap()
+            .clone();
+        let block = self
+            .chain
+            .produce_block(&producer, slot, self.chain.slot_start(slot))
+            .unwrap();
+        self.chain.apply_block(block).unwrap();
+    }
+
+    /// The epoch the next block is in.
+    fn next_epoch(&self) -> u64 {
+        (self.chain.tip().header.slot + 1) / self.chain.config.slots_per_epoch
+    }
+
+    /// Produce blocks until the next block opens a new epoch.
+    fn finish_epoch(&mut self) {
+        let epoch = self.next_epoch();
+        while self.next_epoch() == epoch {
+            self.step();
+        }
+    }
+
+    /// Every anchor probes the Africa validators and submits its report.
+    async fn anchors_report(&mut self, probe: &ProbeConfig) {
+        let epoch = self.next_epoch();
+        let listing: Vec<ValidatorJson> = self
+            .chain
+            .validators
+            .all()
+            .into_iter()
+            .map(ValidatorJson::from)
+            .collect();
+        let chain_id = self.chain.config.chain_id.clone();
+        for i in 0..ANCHORS {
+            let a = anchor_key(i);
+            let observations = measure_cluster(
+                &listing,
+                ClusterId::AFRICA,
+                &chain_id,
+                &a,
+                epoch,
+                probe,
+                None,
+            )
+            .await;
+            let report = AnchorReport::sign(&a, &chain_id, epoch, observations);
+            let tx = TransactionBuilder::new(self.anchor_nonces[i as usize], ClusterId::AFRICA)
+                .chain_id(chain_id.clone())
+                .to(staking_address())
+                .data(StakingCall::Attest(report).encode())
+                .sign(&a);
+            self.chain.add_transaction(tx).unwrap();
+            self.anchor_nonces[i as usize] += 1;
+        }
+    }
+}
+
+/// A validator node's challenge responder, answering `delay` late.
+async fn responder(k: &PrivateKey, chain_id: &str, delay_ms: u64) -> String {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = socket.local_addr().unwrap().to_string();
+    let anchors: Vec<_> = (0..ANCHORS).map(|i| anchor_key(i).public_key()).collect();
+    let config = ResponderConfig {
+        chain_id: chain_id.to_string(),
+        key: k.clone(),
+        max_per_second: 1_000,
+        delay: Duration::from_millis(delay_ms),
+    };
+    tokio::spawn(run_responder(socket, config, move |a| anchors.contains(a)));
+    endpoint
+}
+
+fn quick_probe() -> ProbeConfig {
+    ProbeConfig {
+        samples: 6,
+        spacing: Duration::from_millis(5),
+        timeout: Duration::from_millis(600),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn validator_in_us_east_cannot_claim_africa() {
+    let chain_id = ChainConfig::dev().chain_id;
+    // ~2 ms on loopback: in Lagos. ~120 ms: in Virginia.
+    let near = responder(&key(100), &chain_id, 0).await;
+    let far = responder(&key(101), &chain_id, 120).await;
+    let mut h = Harness::new([Some(near), Some(far)]);
+    let fail_epochs = h.chain.config.attestation_fail_epochs as u64;
+    let stake = ValidatorInfo::MIN_STAKE;
+
+    h.step();
+    for epoch in 0..fail_epochs {
+        h.anchors_report(&quick_probe()).await;
+        h.finish_epoch();
+        h.step(); // the boundary block judges the epoch
+        let far_info = h.info(&h.validators[1].clone());
+        if epoch + 1 < fail_epochs {
+            assert_eq!(far_info.failed_attestations, epoch as u32 + 1);
+            assert!(far_info.is_eligible(), "slashed too early");
+        }
+        let near_info = h.info(&h.validators[0].clone());
+        assert_eq!(near_info.failed_attestations, 0, "near validator failed");
+        assert!(near_info.is_eligible());
+    }
+
+    let far_info = h.info(&h.validators[1].clone());
+    assert!(
+        matches!(
+            far_info.status,
+            ValidatorStatus::Jailed {
+                reason: SlashReason::FalseRegionClaim,
+                ..
+            }
+        ),
+        "{:?}",
+        far_info.status
+    );
+    assert_eq!(
+        far_info.stake,
+        stake - SlashReason::FalseRegionClaim.penalty_amount(stake)
+    );
+    // The unattested Europe validator is untouched, and the chain goes on.
+    assert!(h.info(&h.validators[2].clone()).is_eligible());
+    let height = h.chain.height();
+    for _ in 0..6 {
+        h.step();
+    }
+    assert_eq!(h.chain.height(), height + 6);
+    for slot in h.chain.tip().header.slot + 1..h.chain.tip().header.slot + 30 {
+        let (_, leader) = h.chain.expected_producer(slot).unwrap();
+        assert_ne!(leader, far_info.id, "a jailed validator leads no slot");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn validator_without_an_endpoint_fails_attestation() {
+    let chain_id = ChainConfig::dev().chain_id;
+    let near = responder(&key(100), &chain_id, 0).await;
+    let mut h = Harness::new([Some(near), None]);
+    h.step();
+    h.anchors_report(&quick_probe()).await;
+    h.finish_epoch();
+    h.step();
+    assert_eq!(h.info(&h.validators[1].clone()).failed_attestations, 1);
+    assert_eq!(h.info(&h.validators[0].clone()).failed_attestations, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_anchors_slash_nobody() {
+    let mut h = Harness::new([None, None]);
+    let fail_epochs = h.chain.config.attestation_fail_epochs as u64;
+    h.step();
+    for _ in 0..fail_epochs + 2 {
+        h.finish_epoch();
+        h.step();
+    }
+    for v in h.validators.clone() {
+        let info = h.info(&v);
+        assert!(info.is_eligible(), "{:?}", info.status);
+        assert_eq!(info.failed_attestations, 0);
+    }
+}

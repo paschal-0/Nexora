@@ -9,12 +9,15 @@
 //! consensus key proves it consents to being registered by signing a
 //! proof of possession.
 //!
-//! Every request takes effect at the next epoch boundary
-//! (`ValidatorSet::apply_epoch_transition`).
+//! Set-membership requests take effect at the next epoch boundary
+//! (`ValidatorSet::apply_epoch_transition`). Two calls serve region
+//! attestation (`crate::attestation`) instead: `SetEndpoint` (by the
+//! operator) and `Attest`, which carries an anchor's signed report.
 //!
 //! A call that fails leaves state untouched and charges nothing, like any
 //! other failed transaction in this version.
 
+use crate::attestation::AnchorReport;
 use crate::crypto::{Address, Hash, PrivateKey, PublicKey, Signature, VrfPublicKey};
 use crate::encoding::{domain, Decoder, Encoder};
 use crate::execution::TransactionReceipt;
@@ -55,6 +58,31 @@ pub enum StakingCall {
     /// Return to the validator set at the next epoch boundary, once the jail
     /// sentence has been served.
     Unjail { validator: ValidatorId },
+    /// Set where the validator answers region-attestation challenges
+    /// (UDP `host:port`); takes effect at once.
+    SetEndpoint {
+        validator: ValidatorId,
+        endpoint: String,
+    },
+    /// Publish a region anchor's signed report for the current epoch. Any
+    /// account may relay it; the anchor's signature is what counts.
+    Attest(AnchorReport),
+}
+
+/// Longest attestation endpoint accepted.
+pub const MAX_ENDPOINT_LEN: usize = 128;
+
+/// Is `endpoint` a plausible `host:port`?
+pub fn check_endpoint(endpoint: &str) -> Result<(), String> {
+    let bad = || format!("Endpoint {endpoint:?} is not host:port");
+    if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_LEN || endpoint.trim() != endpoint {
+        return Err(bad());
+    }
+    let (host, port) = endpoint.rsplit_once(':').ok_or_else(bad)?;
+    if host.is_empty() || port.parse::<u16>().map_or(true, |p| p == 0) {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 /// What the consensus key signs to consent to registration by `operator`.
@@ -116,6 +144,16 @@ impl StakingCall {
             StakingCall::Unjail { validator } => {
                 e.u8(3).fixed(&validator.0 .0);
             }
+            StakingCall::SetEndpoint {
+                validator,
+                endpoint,
+            } => {
+                e.u8(4).fixed(&validator.0 .0).str(endpoint);
+            }
+            StakingCall::Attest(report) => {
+                e.u8(5);
+                report.encode_into(&mut e);
+            }
         }
         e.finish()
     }
@@ -142,6 +180,12 @@ impl StakingCall {
             3 => StakingCall::Unjail {
                 validator: validator(&mut d)?,
             },
+            4 => StakingCall::SetEndpoint {
+                validator: validator(&mut d)?,
+                endpoint: String::from_utf8(d.bytes()?.to_vec())
+                    .map_err(|_| "endpoint is not UTF-8".to_string())?,
+            },
+            5 => StakingCall::Attest(AnchorReport::decode_from(&mut d)?),
             tag => return Err(format!("unknown staking call {tag}")),
         };
         d.finish()?;
@@ -291,6 +335,22 @@ fn apply(
             operated_by(validators, validator, &tx.from)?;
             validators.request_unjail(*validator, ctx.epoch)
         }
+        StakingCall::SetEndpoint {
+            validator,
+            endpoint,
+        } => {
+            no_value()?;
+            operated_by(validators, validator, &tx.from)?;
+            check_endpoint(endpoint)?;
+            validators.get_mut(validator)?.attest_endpoint = Some(endpoint.clone());
+            Ok(())
+        }
+        StakingCall::Attest(report) => {
+            no_value()?;
+            validators
+                .attestation
+                .submit(report, ctx.chain_id, ctx.epoch)
+        }
     }
 }
 
@@ -379,6 +439,21 @@ mod tests {
             StakingCall::AddStake { validator: id },
             StakingCall::Unbond { validator: id },
             StakingCall::Unjail { validator: id },
+            StakingCall::SetEndpoint {
+                validator: id,
+                endpoint: "41.1.2.3:9944".into(),
+            },
+            StakingCall::Attest(AnchorReport::sign(
+                &key,
+                CHAIN,
+                4,
+                vec![crate::attestation::Observation {
+                    validator: id,
+                    median_rtt_us: 12_000,
+                    samples: 10,
+                    asn: 37_100,
+                }],
+            )),
         ] {
             assert_eq!(StakingCall::decode(&call.encode()).unwrap(), call);
         }
@@ -386,6 +461,55 @@ mod tests {
         let mut long = StakingCall::Unbond { validator: id }.encode();
         long.push(0);
         assert!(StakingCall::decode(&long).is_err());
+    }
+
+    #[test]
+    fn operator_sets_the_attestation_endpoint() {
+        let mut s = Setup::new();
+        assert!(s.register().success);
+        let id = s.id();
+        let set = |endpoint: &str| StakingCall::SetEndpoint {
+            validator: id,
+            endpoint: endpoint.into(),
+        };
+        for bad in ["", "no-port", "host:0", "host:99999", ":9944", " h:1"] {
+            assert!(!s.send(&set(bad), 0, 0).success, "{bad:?} accepted");
+        }
+        assert!(s.send(&set("v1.example.net:9944"), 0, 0).success);
+        assert_eq!(
+            s.validators.get(&id).unwrap().attest_endpoint.as_deref(),
+            Some("v1.example.net:9944")
+        );
+        // Only the operator.
+        let tx = TransactionBuilder::new(0, ClusterId::EUROPE)
+            .chain_id(CHAIN)
+            .to(staking_address())
+            .data(set("x:1").encode())
+            .sign(&s.validator);
+        assert!(!execute(&mut s.state, &mut s.validators, &tx, &ctx(0)).success);
+    }
+
+    #[test]
+    fn anyone_can_relay_an_anchors_report() {
+        let mut s = Setup::new();
+        let anchor = PrivateKey::from_bytes(&[40; 32]);
+        s.validators
+            .attestation
+            .add_anchor(crate::attestation::AnchorInfo {
+                public_key: anchor.public_key(),
+                cluster_id: ClusterId::ASIA,
+                name: "a".into(),
+            })
+            .unwrap();
+        // Relayed by the operator's account, signed by the anchor.
+        let report = AnchorReport::sign(&anchor, CHAIN, 2, vec![]);
+        assert!(s.send(&StakingCall::Attest(report.clone()), 0, 2).success);
+        assert_eq!(s.validators.attestation.report_count(), 1);
+        assert!(!s.send(&StakingCall::Attest(report), 0, 2).success, "twice");
+        let stale = AnchorReport::sign(&anchor, CHAIN, 1, vec![]);
+        assert!(!s.send(&StakingCall::Attest(stale), 0, 2).success);
+        let impostor = AnchorReport::sign(&s.operator, CHAIN, 2, vec![]);
+        assert!(!s.send(&StakingCall::Attest(impostor), 0, 2).success);
     }
 
     #[test]

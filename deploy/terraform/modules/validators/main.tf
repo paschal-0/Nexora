@@ -20,6 +20,7 @@ variable "disk_gb" { type = number }
 variable "ssh_public_key" { type = string }
 variable "operator_cidrs" { type = list(string) }
 variable "monitor_cidr" { type = string }
+variable "anchor_cidrs" { type = list(string) }
 
 data "aws_ami" "ubuntu" {
   most_recent = true
@@ -63,6 +64,13 @@ resource "aws_security_group" "validator" {
     cidr_blocks = ["0.0.0.0/0"]
   }
   ingress {
+    description = "Region attestation challenges (signed answers to registered anchors only)"
+    protocol    = "udp"
+    from_port   = 9944
+    to_port     = 9944
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+  ingress {
     description = "SSH"
     protocol    = "tcp"
     from_port   = 22
@@ -74,7 +82,7 @@ resource "aws_security_group" "validator" {
     protocol    = "tcp"
     from_port   = 8545
     to_port     = 8545
-    cidr_blocks = concat(var.operator_cidrs, [var.monitor_cidr])
+    cidr_blocks = concat(var.operator_cidrs, var.anchor_cidrs, [var.monitor_cidr])
   }
   ingress {
     description = "Prometheus scrapes: node exporter (host stats)"

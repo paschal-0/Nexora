@@ -1,5 +1,6 @@
 //! Genesis configuration for bootstrapping a Nexora chain.
 
+use crate::attestation::AnchorInfo;
 use crate::crypto::{Address, PrivateKey, PublicKey, VrfPublicKey};
 use crate::types::cluster::ClusterId;
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub struct GenesisValidator {
     pub operator: Address,
     pub cluster_id: ClusterId,
     pub stake: u128,
+    /// Where it answers region-attestation challenges (UDP `host:port`).
+    #[serde(default)]
+    pub attest_endpoint: Option<String>,
 }
 
 /// Full genesis document.
@@ -31,6 +35,10 @@ pub struct GenesisConfig {
     pub timestamp: u64,
     pub accounts: Vec<GenesisAccount>,
     pub validators: Vec<GenesisValidator>,
+    /// Region anchors (see `crate::attestation`); none means no cluster is
+    /// attested.
+    #[serde(default)]
+    pub anchors: Vec<AnchorInfo>,
 }
 
 impl GenesisConfig {
@@ -40,11 +48,34 @@ impl GenesisConfig {
             timestamp,
             accounts: Vec::new(),
             validators: Vec::new(),
+            anchors: Vec::new(),
         }
     }
 
     pub fn with_account(mut self, address: Address, balance: u128) -> Self {
         self.accounts.push(GenesisAccount { address, balance });
+        self
+    }
+
+    pub fn with_anchor(
+        mut self,
+        public_key: PublicKey,
+        cluster_id: ClusterId,
+        name: impl Into<String>,
+    ) -> Self {
+        self.anchors.push(AnchorInfo {
+            public_key,
+            cluster_id,
+            name: name.into(),
+        });
+        self
+    }
+
+    /// Set the attestation endpoint of the most recently added validator.
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        if let Some(v) = self.validators.last_mut() {
+            v.attest_endpoint = Some(endpoint.into());
+        }
         self
     }
 
@@ -68,6 +99,7 @@ impl GenesisConfig {
             operator,
             cluster_id,
             stake,
+            attest_endpoint: None,
         })
     }
 

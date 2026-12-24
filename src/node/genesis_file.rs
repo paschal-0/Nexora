@@ -10,8 +10,12 @@
 //!   "validators": [
 //!     {
 //!       "public_key": "0x…", "vrf_public_key": "0x…", "operator": "0x…",
-//!       "cluster": "africa", "stake": "1000000000000"
+//!       "cluster": "africa", "stake": "1000000000000",
+//!       "attest_endpoint": "41.0.0.7:9944"
 //!     }
+//!   ],
+//!   "anchors": [
+//!     { "public_key": "0x…", "cluster": "africa", "name": "lagos-1" }
 //!   ]
 //! }
 //! ```
@@ -20,6 +24,9 @@
 //! slot-VRF key (both held by the node). `operator` is the account that
 //! owns the stake and receives rewards; it defaults to the consensus key's
 //! address, but production validators should name a separate cold account.
+//! `attest_endpoint` is where the node answers region-attestation challenges;
+//! `anchors` lists the region anchors (optional: without any, no cluster is
+//! attested).
 //!
 //! Balances and stakes are strings in base units (1 NXR = 10^9), because
 //! u128 values do not survive JSON number parsing in most clients.
@@ -50,6 +57,15 @@ pub struct GenesisValidatorEntry {
     pub operator: Option<String>,
     pub cluster: String,
     pub stake: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attest_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GenesisAnchorEntry {
+    pub public_key: String,
+    pub cluster: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +74,8 @@ pub struct GenesisFile {
     pub genesis_time_ms: u64,
     pub accounts: Vec<GenesisAccountEntry>,
     pub validators: Vec<GenesisValidatorEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<GenesisAnchorEntry>,
 }
 
 impl GenesisFile {
@@ -99,6 +117,16 @@ impl GenesisFile {
                     operator: Some(v.operator.to_hex()),
                     cluster: v.cluster_id.name().to_lowercase(),
                     stake: v.stake.to_string(),
+                    attest_endpoint: v.attest_endpoint.clone(),
+                })
+                .collect(),
+            anchors: genesis
+                .anchors
+                .iter()
+                .map(|a| GenesisAnchorEntry {
+                    public_key: hex0x(a.public_key.to_bytes()),
+                    cluster: a.cluster_id.name().to_lowercase(),
+                    name: a.name.clone(),
                 })
                 .collect(),
         }
@@ -153,7 +181,19 @@ impl GenesisFile {
                 operator,
                 cluster_id: cluster,
                 stake,
+                attest_endpoint: entry.attest_endpoint.clone(),
             });
+        }
+
+        let mut seen_anchors = HashSet::new();
+        for (i, entry) in self.anchors.iter().enumerate() {
+            let context = |e: String| format!("genesis: anchors[{i}]: {e}");
+            let public_key = parse_public_key(&entry.public_key).map_err(context)?;
+            if !seen_anchors.insert(public_key.to_bytes()) {
+                return Err(context("duplicate public key".to_string()));
+            }
+            let cluster = entry.cluster.parse().map_err(context)?;
+            genesis = genesis.with_anchor(public_key, cluster, entry.name.clone());
         }
 
         Ok((self.config, genesis))
@@ -221,6 +261,38 @@ mod tests {
             genesis.validators[0].operator,
             Address::from_public_key(&validator.public_key())
         );
+    }
+
+    #[test]
+    fn test_anchors_and_endpoints_roundtrip() {
+        let validator = PrivateKey::from_bytes(&[3; 32]);
+        let anchor = PrivateKey::from_bytes(&[6; 32]);
+        let config = ChainConfig::dev();
+        let genesis = GenesisConfig::new(config.chain_id.clone(), 1_000)
+            .with_validator_key(&validator, ClusterId::AFRICA, ValidatorInfo::MIN_STAKE)
+            .with_endpoint("41.0.0.7:9944")
+            .with_anchor(anchor.public_key(), ClusterId::AFRICA, "lagos-1");
+        let file = GenesisFile::from_parts(config, &genesis);
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains(r#""attest_endpoint":"41.0.0.7:9944""#));
+        assert!(json.contains(r#""name":"lagos-1""#));
+        let (_, back) = serde_json::from_str::<GenesisFile>(&json)
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(back.anchors, genesis.anchors);
+        assert_eq!(
+            back.validators[0].attest_endpoint.as_deref(),
+            Some("41.0.0.7:9944")
+        );
+
+        // Files without anchors still load, and leave the field out.
+        let plain = serde_json::to_string(&sample()).unwrap();
+        assert!(!plain.contains("anchors"));
+
+        let mut dup = file.clone();
+        dup.anchors.push(dup.anchors[0].clone());
+        assert!(dup.into_parts().unwrap_err().contains("anchors[1]"));
     }
 
     #[test]

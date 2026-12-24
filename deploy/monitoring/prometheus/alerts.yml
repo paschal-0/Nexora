@@ -67,3 +67,19 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "{{ $labels.node }} clock is off by {{ $value }}s"
+
+      - alert: RegionAttestationFailing
+        # Slashed after attestation_fail_epochs failures in a row (default 3).
+        expr: max by (cluster) (nexora_validators{state="failing_attestation"}) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} {{ $labels.cluster }} validator(s) failing region attestation"
+
+      - alert: AnchorsSilent
+        # Anchors report every epoch; none for two epochs means no verdicts.
+        expr: max(nexora_attestation_reports) == 0 and on() max(nexora_height) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "no region anchor reports this epoch"

@@ -78,6 +78,9 @@ pub enum SlashReason {
     InvalidActivityProof,
     /// Deliberately excluded valid transactions. (Not yet detected.)
     TransactionCensoring,
+    /// Failed region attestation for too many epochs in a row: not in the
+    /// cluster it claims.
+    FalseRegionClaim,
 }
 
 impl SlashReason {
@@ -88,6 +91,7 @@ impl SlashReason {
             SlashReason::Downtime => 10,
             SlashReason::InvalidActivityProof => 200,
             SlashReason::TransactionCensoring => 100,
+            SlashReason::FalseRegionClaim => 300,
         }
     }
 
@@ -103,6 +107,7 @@ impl SlashReason {
             SlashReason::Downtime => 24 * 60 * 60 * 1000,       // 1 day
             SlashReason::InvalidActivityProof => 3 * 24 * 60 * 60 * 1000, // 3 days
             SlashReason::TransactionCensoring => 2 * 24 * 60 * 60 * 1000, // 2 days
+            SlashReason::FalseRegionClaim => 7 * 24 * 60 * 60 * 1000, // 7 days
         }
     }
 
@@ -112,6 +117,7 @@ impl SlashReason {
             SlashReason::Downtime => "downtime",
             SlashReason::InvalidActivityProof => "invalid_activity_proof",
             SlashReason::TransactionCensoring => "transaction_censoring",
+            SlashReason::FalseRegionClaim => "false_region_claim",
         }
     }
 }
@@ -166,6 +172,19 @@ pub struct ValidatorInfo {
 
     /// Unix ms of registration (informational).
     pub registered_at: u64,
+
+    /// Where it answers region-attestation challenges (UDP `host:port`).
+    pub attest_endpoint: Option<String>,
+
+    /// Region attestation epochs failed in a row.
+    pub failed_attestations: u32,
+
+    /// The network (ASN) anchors last saw it in; 0 if unknown.
+    pub asn: u32,
+
+    /// Sitting out this epoch because too many of its cluster's validators
+    /// share its ASN.
+    pub asn_capped: bool,
 }
 
 impl ValidatorInfo {
@@ -196,6 +215,10 @@ impl ValidatorInfo {
             consecutive_missed: 0,
             reputation: 5_000, // starts at 50%
             registered_at,
+            attest_endpoint: None,
+            failed_attestations: 0,
+            asn: 0,
+            asn_capped: false,
         }
     }
 
@@ -224,6 +247,7 @@ impl ValidatorInfo {
             self.status,
             ValidatorStatus::Bonded | ValidatorStatus::Active
         ) && self.stake >= Self::MIN_STAKE
+            && !self.asn_capped
     }
 
     pub fn is_jailed(&self) -> bool {

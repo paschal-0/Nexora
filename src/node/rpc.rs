@@ -7,6 +7,7 @@
 //! | `nexora_getBlockByHash`    | `["0x…"]`               | [`BlockJson`]/null |
 //! | `nexora_getAccount`        | `["0x address"]`        | [`AccountJson`]    |
 //! | `nexora_getValidators`     | none                    | `[ValidatorJson]`  |
+//! | `nexora_getAnchors`        | none                    | `[AnchorJson]`     |
 //! | `nexora_sendTransaction`   | `[TransactionJson]`     | tx hash `"0x…"`    |
 //!
 //! Hashes, addresses, keys and signatures are `0x` hex. Amounts are decimal
@@ -53,6 +54,19 @@ pub struct HeadJson {
     pub timestamp: u64,
     pub finalized_height: u64,
     pub mempool_size: usize,
+    #[serde(default)]
+    pub slot_duration_ms: u64,
+    #[serde(default)]
+    pub slots_per_epoch: u64,
+}
+
+/// A region anchor (see `crate::attestation`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchorJson {
+    pub id: String,
+    pub public_key: String,
+    pub cluster: String,
+    pub name: String,
 }
 
 /// A signed transaction. Used both for submission and in block responses
@@ -239,6 +253,18 @@ pub struct ValidatorJson {
     pub blocks_produced: u64,
     pub slots_missed: u64,
     pub consecutive_missed: u64,
+    /// UDP `host:port` it answers region-attestation challenges on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attest_endpoint: Option<String>,
+    /// Region attestation epochs failed in a row.
+    #[serde(default)]
+    pub failed_attestations: u32,
+    /// Network (ASN) anchors last placed it in; 0 if unknown.
+    #[serde(default)]
+    pub asn: u32,
+    /// Sitting out for sharing its ASN with too many cluster peers.
+    #[serde(default)]
+    pub asn_capped: bool,
 }
 
 impl From<&ValidatorInfo> for ValidatorJson {
@@ -279,6 +305,10 @@ impl From<&ValidatorInfo> for ValidatorJson {
             blocks_produced: v.blocks_produced,
             slots_missed: v.slots_missed,
             consecutive_missed: v.consecutive_missed,
+            attest_endpoint: v.attest_endpoint.clone(),
+            failed_attestations: v.failed_attestations,
+            asn: v.asn,
+            asn_capped: v.asn_capped,
         }
     }
 }
@@ -335,6 +365,8 @@ where
                 timestamp: tip.header.timestamp,
                 finalized_height: chain.finalized_height(),
                 mempool_size: chain.mempool.len(),
+                slot_duration_ms: chain.config.slot_duration_ms,
+                slots_per_epoch: chain.config.slots_per_epoch,
             })
         })
         .expect("unique method name");
@@ -382,6 +414,25 @@ where
                     .all()
                     .into_iter()
                     .map(ValidatorJson::from)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getAnchors", |_, chain, _| {
+            let chain = lock(chain);
+            Ok::<_, ErrorObjectOwned>(
+                chain
+                    .validators
+                    .attestation
+                    .anchors()
+                    .map(|a| AnchorJson {
+                        id: a.id().to_hex(),
+                        public_key: hex0x(a.public_key.to_bytes()),
+                        cluster: a.cluster_id.name().to_lowercase(),
+                        name: a.name.clone(),
+                    })
                     .collect::<Vec<_>>(),
             )
         })

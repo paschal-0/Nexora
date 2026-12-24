@@ -8,6 +8,7 @@
 //! nexora keygen --out key.hex
 //! nexora validator register --key operator.key --validator-key validator.key --cluster europe --stake 1000
 //! nexora validator list
+//! nexora anchor --key anchor.key                # region anchor service
 //! nexora testnet --validators 4                 # local multi-node network
 //! nexora testnet --hosts hosts.txt --out devnet # one node per machine
 //! ```
@@ -19,18 +20,20 @@ use jsonrpsee::rpc_params;
 use libp2p::Multiaddr;
 use nexora::chain::Blockchain;
 use nexora::crypto::{Address, PrivateKey};
+use nexora::node::anchor::{run_anchor, AnchorConfig};
+use nexora::node::attest::{run_responder, AsnMap, ProbeConfig, ResponderConfig};
+use nexora::node::client::RpcClient;
 use nexora::node::format::{
     format_nxr, hex0x, load_private_key, parse_address, parse_nxr, parse_private_key,
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
-use nexora::node::rpc::{AccountJson, HeadJson, TransactionJson, ValidatorJson};
+use nexora::node::rpc::{HeadJson, ValidatorJson};
 use nexora::node::{
     dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
 };
 use nexora::staking::{staking_address, StakingCall};
 use nexora::storage::{RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
-use nexora::types::transaction::TransactionBuilder;
 use nexora::types::validator::ValidatorId;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -92,6 +95,11 @@ struct RunArgs {
     /// Serve Prometheus metrics at http://<addr>/metrics, e.g. 0.0.0.0:9615.
     #[arg(long)]
     metrics_addr: Option<SocketAddr>,
+
+    /// Answer region anchors' attestation challenges on this UDP address,
+    /// e.g. 0.0.0.0:9944 (validators in attested clusters need it).
+    #[arg(long)]
+    attest_listen: Option<SocketAddr>,
 }
 
 #[derive(Subcommand)]
@@ -126,6 +134,31 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
+    /// Run a region anchor: each epoch, measure the validators claiming this
+    /// anchor's cluster and publish a signed report.
+    Anchor {
+        /// Anchor key (registered in genesis; its account pays for reports):
+        /// a 32-byte hex seed, or a path to a file containing one.
+        #[arg(long)]
+        key: String,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+        /// Challenges per validator per epoch.
+        #[arg(long, default_value_t = 10)]
+        samples: u32,
+        /// Pause between challenges, in ms.
+        #[arg(long, default_value_t = 100)]
+        spacing_ms: u64,
+        /// How long to wait for each answer, in ms.
+        #[arg(long, default_value_t = 1000)]
+        timeout_ms: u64,
+        /// `prefix/len asn` file mapping validator addresses to networks,
+        /// for the ASN diversity cap.
+        #[arg(long)]
+        asn_map: Option<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        gas_price: u64,
+    },
     /// Manage validators: staking calls signed by the operator account.
     #[command(subcommand)]
     Validator(ValidatorCommand),
@@ -157,6 +190,10 @@ enum Command {
         /// First node's metrics port; node i serves on this + i (local layout).
         #[arg(long, default_value_t = 9615)]
         metrics_port: u16,
+        /// Region anchors per cluster (local layout; for the hosts layout,
+        /// mark hosts `anchor` in the hosts file).
+        #[arg(long, default_value_t = 0, conflicts_with = "hosts")]
+        anchors: usize,
     },
     /// Run the deterministic consensus simulator over many random seeds.
     Simulate {
@@ -231,6 +268,17 @@ enum ValidatorCommand {
         #[arg(long)]
         validator: String,
     },
+    /// Set where the validator answers region-attestation challenges.
+    SetEndpoint {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        #[arg(long)]
+        validator: String,
+        /// UDP host:port the node serves --attest-listen on, as anchors
+        /// reach it.
+        #[arg(long)]
+        endpoint: String,
+    },
     /// List the chain's validators.
     List {
         #[arg(long, default_value = DEFAULT_RPC)]
@@ -263,6 +311,28 @@ fn main() -> ExitCode {
                 rpc,
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
             Some(Command::Validator(command)) => validator(command).await,
+            Some(Command::Anchor {
+                key,
+                rpc,
+                samples,
+                spacing_ms,
+                timeout_ms,
+                asn_map,
+                gas_price,
+            }) => {
+                anchor(
+                    &key,
+                    rpc,
+                    ProbeConfig {
+                        samples,
+                        spacing: std::time::Duration::from_millis(spacing_ms),
+                        timeout: std::time::Duration::from_millis(timeout_ms),
+                    },
+                    asn_map.as_deref(),
+                    gas_price,
+                )
+                .await
+            }
             Some(Command::Testnet {
                 validators,
                 hosts,
@@ -272,6 +342,7 @@ fn main() -> ExitCode {
                 p2p_port,
                 rpc_port,
                 metrics_port,
+                anchors,
             }) => {
                 let layout = match hosts {
                     Some(path) => {
@@ -285,6 +356,7 @@ fn main() -> ExitCode {
                         p2p_base_port: p2p_port,
                         rpc_base_port: rpc_port,
                         metrics_base_port: metrics_port,
+                        anchors_per_cluster: anchors,
                     }),
                 };
                 layout.and_then(|layout| testnet(&out, layout, chain_id.as_deref(), slot_ms))
@@ -385,6 +457,31 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
     let driver_config =
         DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
     let chain: SharedChain<_> = Arc::new(Mutex::new(chain));
+    if let Some(addr) = args.attest_listen {
+        let Some(key) = key.clone() else {
+            return Err("--attest-listen needs a validator key".to_string());
+        };
+        let socket = tokio::net::UdpSocket::bind(addr)
+            .await
+            .map_err(|e| format!("cannot listen for attestation on {addr}: {e}"))?;
+        let config = ResponderConfig {
+            chain_id: chain
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .chain_id
+                .clone(),
+            key,
+            max_per_second: 200,
+            delay: std::time::Duration::ZERO,
+        };
+        let anchors = chain.clone();
+        tokio::spawn(run_responder(socket, config, move |k| {
+            let chain = anchors.lock().unwrap_or_else(|e| e.into_inner());
+            chain.validators.attestation.anchor(k).is_some()
+        }));
+        log::info!("answering attestation challenges on udp://{addr}");
+    }
     let driver = Driver::new(chain.clone(), key, driver_config);
 
     let (gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -562,6 +659,22 @@ async fn validator(command: ValidatorCommand) -> Result<(), String> {
             let validator = ValidatorId(parse_address(&validator)?);
             (operator, StakingCall::Unjail { validator }, 0)
         }
+        ValidatorCommand::SetEndpoint {
+            operator,
+            validator,
+            endpoint,
+        } => {
+            nexora::staking::check_endpoint(&endpoint)?;
+            let validator = ValidatorId(parse_address(&validator)?);
+            (
+                operator,
+                StakingCall::SetEndpoint {
+                    validator,
+                    endpoint,
+                },
+                0,
+            )
+        }
     };
     let key = read_key(&operator.key)?;
     let hash = submit(
@@ -615,31 +728,44 @@ async fn submit(
     gas_price: u64,
     url: &str,
 ) -> Result<String, String> {
-    let from = Address::from_public_key(&key.public_key());
-    let client = client(url)?;
-    let rpc_err = |e: jsonrpsee::core::ClientError| format!("RPC {url}: {e}");
-    let head: HeadJson = client
-        .request("nexora_head", rpc_params![])
+    RpcClient::new(url)?
+        .submit(key, to, value, data, cluster, gas_price)
         .await
-        .map_err(rpc_err)?;
-    let account: AccountJson = client
-        .request("nexora_getAccount", rpc_params![from.to_hex()])
-        .await
-        .map_err(rpc_err)?;
-    let tx = TransactionBuilder::new(account.nonce, cluster)
-        .chain_id(head.chain_id)
-        .to(to)
-        .value(value)
-        .data(data)
-        .gas_price(gas_price)
-        .sign(key);
-    client
-        .request(
-            "nexora_sendTransaction",
-            rpc_params![TransactionJson::from(&tx)],
-        )
-        .await
-        .map_err(rpc_err)
+}
+
+async fn anchor(
+    key: &str,
+    rpc: String,
+    probe: ProbeConfig,
+    asn_map: Option<&Path>,
+    gas_price: u64,
+) -> Result<(), String> {
+    let asn_map = match asn_map {
+        Some(path) => {
+            let text =
+                std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(AsnMap::parse(&text)?)
+        }
+        None => None,
+    };
+    let key = read_key(key)?;
+    log::info!(
+        "anchor {} following {rpc}",
+        Address::from_public_key(&key.public_key())
+    );
+    run_anchor(
+        AnchorConfig {
+            key,
+            rpc,
+            probe,
+            asn_map,
+            gas_price,
+        },
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await
 }
 
 fn simulate(
@@ -742,6 +868,14 @@ fn testnet(
             node.p2p_addr,
         );
     }
+    for anchor in &net.anchors {
+        println!(
+            "{:<10} {} anchor for {}",
+            anchor.name,
+            anchor.address,
+            anchor.cluster.name(),
+        );
+    }
     println!();
     println!("genesis    : {}", net.genesis.display());
     println!("faucet key : {}", net.faucet_key.display());
@@ -749,7 +883,8 @@ fn testnet(
 
     if net.remote {
         println!();
-        println!("Each host's directory holds its keys and a nexora.env for the systemd unit.");
+        println!("Each host's directory holds its keys and a nexora.env (validators) or");
+        println!("anchor.env (anchors) for the systemd units.");
         println!("Install them with deploy/fleet.sh (see deploy/README.md):");
         println!("  deploy/fleet.sh {} setup", out.display());
         return Ok(());
@@ -765,8 +900,18 @@ fn testnet(
     };
     // POSIX shells treat `\` as an escape; Windows accepts `/` too.
     let sh_quote = |arg: &str| format!("'{}'", arg.replace('\\', "/").replace('\'', "'\\''"));
-    for (i, node) in net.nodes.iter().enumerate() {
-        let args = net.node_args(i);
+    let scripts: Vec<(String, Vec<String>)> = net
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| (node.name.clone(), net.node_args(i)))
+        .chain(net.anchors.iter().enumerate().map(|(i, anchor)| {
+            let mut args = vec!["anchor".to_string()];
+            args.extend(net.anchor_args(i));
+            (anchor.name.clone(), args)
+        }))
+        .collect();
+    for (name, args) in &scripts {
         let exe = exe.display().to_string();
         let line = |q: &dyn Fn(&str) -> String| {
             std::iter::once(exe.as_str())
@@ -775,12 +920,14 @@ fn testnet(
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let cmd = out.join(format!("run-{}.cmd", node.name));
+        let cmd = out.join(format!("run-{name}.cmd"));
         std::fs::write(&cmd, format!("@echo off\r\n{}\r\n", line(&quote)))
             .map_err(|e| e.to_string())?;
-        let sh = out.join(format!("run-{}.sh", node.name));
+        let sh = out.join(format!("run-{name}.sh"));
         std::fs::write(&sh, format!("#!/bin/sh\nexec {}\n", line(&sh_quote)))
             .map_err(|e| e.to_string())?;
+    }
+    for node in &net.nodes {
         println!(
             "{}: rpc http://{}, metrics http://{}/metrics",
             node.name, node.rpc_addr, node.metrics_addr

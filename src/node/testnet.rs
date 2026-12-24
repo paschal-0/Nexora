@@ -33,11 +33,18 @@ pub const TESTNET_FAUCET_NXR: u64 = 1_000_000;
 pub const P2P_PORT: u16 = 30333;
 pub const RPC_PORT: u16 = 8545;
 pub const METRICS_PORT: u16 = 9615;
+/// UDP port validators answer attestation challenges on (hosts layout).
+pub const ATTEST_PORT: u16 = 9944;
+/// Locally, node `i` answers attestation challenges on its p2p port + this.
+const LOCAL_ATTEST_OFFSET: u16 = 1_000;
+/// NXR pre-funded to each anchor's account, for the reports it publishes.
+pub const ANCHOR_FUNDS_NXR: u64 = 1_000;
 
 /// Where `deploy/fleet.sh` installs things on each host.
 pub const REMOTE_GENESIS: &str = "/etc/nexora/genesis.json";
 pub const REMOTE_VALIDATOR_KEY: &str = "/etc/nexora/validator.key";
 pub const REMOTE_DATA_DIR: &str = "/var/lib/nexora";
+pub const REMOTE_ANCHOR_KEY: &str = "/etc/nexora/anchor.key";
 
 /// One machine in a hosts file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,10 +53,13 @@ pub struct Host {
     /// IPv4 address or DNS name other nodes reach this one at.
     pub address: String,
     pub cluster: ClusterId,
+    /// A region anchor rather than a validator.
+    pub anchor: bool,
 }
 
-/// Parse a hosts file: `name address cluster` per line, whitespace
-/// separated; blank lines and `#` comments are ignored.
+/// Parse a hosts file: `name address cluster [anchor]` per line, whitespace
+/// separated; blank lines and `#` comments are ignored. A trailing `anchor`
+/// makes the host a region anchor for its cluster instead of a validator.
 pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
     let mut hosts = Vec::new();
     let mut names = HashSet::new();
@@ -59,11 +69,15 @@ pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let [name, address, cluster] = fields[..] else {
-            return Err(format!(
-                "hosts line {}: expected `name address cluster`, got `{line}`",
-                i + 1
-            ));
+        let (name, address, cluster, anchor) = match fields[..] {
+            [name, address, cluster] => (name, address, cluster, false),
+            [name, address, cluster, "anchor"] => (name, address, cluster, true),
+            _ => {
+                return Err(format!(
+                    "hosts line {}: expected `name address cluster [anchor]`, got `{line}`",
+                    i + 1
+                ))
+            }
         };
         if !name
             .chars()
@@ -93,10 +107,11 @@ pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
             name: name.to_string(),
             address: address.to_string(),
             cluster,
+            anchor,
         });
     }
-    if hosts.is_empty() {
-        return Err("the hosts file lists no hosts".into());
+    if !hosts.iter().any(|h| !h.anchor) {
+        return Err("the hosts file lists no validators".into());
     }
     Ok(hosts)
 }
@@ -108,8 +123,11 @@ pub enum Layout {
         p2p_base_port: u16,
         rpc_base_port: u16,
         metrics_base_port: u16,
+        /// Region anchors per validator cluster (they measure loopback, so
+        /// every claim passes: a demo of the plumbing, not of geography).
+        anchors_per_cluster: usize,
     },
-    /// One node per host.
+    /// One node per host (anchors included).
     Hosts(Vec<Host>),
 }
 
@@ -127,6 +145,18 @@ pub struct TestnetNode {
     pub cluster: ClusterId,
     /// The machine it runs on (`127.0.0.1` locally).
     pub host: String,
+    /// UDP address it answers attestation challenges on.
+    pub attest_listen: String,
+}
+
+pub struct TestnetAnchor {
+    pub name: String,
+    pub dir: PathBuf,
+    pub cluster: ClusterId,
+    pub address: Address,
+    pub host: String,
+    /// The node RPC it follows.
+    pub rpc: String,
 }
 
 pub struct Testnet {
@@ -134,6 +164,7 @@ pub struct Testnet {
     pub genesis: PathBuf,
     pub faucet_key: PathBuf,
     pub nodes: Vec<TestnetNode>,
+    pub anchors: Vec<TestnetAnchor>,
     pub remote: bool,
 }
 
@@ -170,6 +201,8 @@ impl Testnet {
             node.rpc_addr.clone(),
             "--metrics-addr".into(),
             node.metrics_addr.clone(),
+            "--attest-listen".into(),
+            node.attest_listen.clone(),
         ];
         for (j, peer) in self.nodes.iter().enumerate() {
             if j != i {
@@ -180,19 +213,46 @@ impl Testnet {
         args
     }
 
-    /// Tab-separated `name host cluster peer_id address`, one node per line,
-    /// for scripts.
+    /// Arguments of `nexora anchor` for anchor `i`.
+    pub fn anchor_args(&self, i: usize) -> Vec<String> {
+        let anchor = &self.anchors[i];
+        let key = if self.remote {
+            REMOTE_ANCHOR_KEY.to_string()
+        } else {
+            anchor.dir.join("anchor.key").display().to_string()
+        };
+        vec![
+            "--key".into(),
+            key,
+            "--rpc".into(),
+            format!("http://{}", anchor.rpc),
+        ]
+    }
+
+    /// Tab-separated `name host cluster peer_id address role`, one host per
+    /// line, for scripts. Anchors have no peer id (`-`); their address is
+    /// the anchor key's.
     pub fn inventory(&self) -> String {
-        let mut out = String::from("# name\thost\tcluster\tpeer_id\tvalidator_address\n");
+        let mut out = String::from("# name\thost\tcluster\tpeer_id\taddress\trole\n");
         for node in &self.nodes {
             let _ = writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\tvalidator",
                 node.name,
                 node.host,
                 super::metrics::cluster_label(node.cluster),
                 node.peer_id,
                 node.address
+            );
+        }
+        for anchor in &self.anchors {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t-\t{}\tanchor",
+                anchor.name,
+                anchor.host,
+                super::metrics::cluster_label(anchor.cluster),
+                anchor.address
             );
         }
         out
@@ -254,7 +314,11 @@ pub fn generate(
             p2p_base_port,
             rpc_base_port,
             metrics_base_port,
+            anchors_per_cluster,
         } => {
+            if anchors_per_cluster > 16 {
+                return Err("at most 16 anchors per cluster".into());
+            }
             if !(1..=64).contains(&validators) {
                 return Err("a local testnet needs between 1 and 64 validators".into());
             }
@@ -269,11 +333,30 @@ pub fn generate(
                         name: format!("node{i}"),
                         address: "127.0.0.1".into(),
                         cluster: default_clusters[i % default_clusters.len()],
+                        anchor: false,
                     },
                     port(p2p_base_port, i)?,
                     port(rpc_base_port, i)?,
                     port(metrics_base_port, i)?,
                 ));
+            }
+            let mut clusters: Vec<ClusterId> = hosts.iter().map(|h| h.0.cluster).collect();
+            clusters.dedup();
+            for cluster in clusters {
+                for a in 0..anchors_per_cluster {
+                    let label = super::metrics::cluster_label(cluster);
+                    hosts.push((
+                        Host {
+                            name: format!("anchor-{label}-{a}"),
+                            address: "127.0.0.1".into(),
+                            cluster,
+                            anchor: true,
+                        },
+                        0,
+                        0,
+                        0,
+                    ));
+                }
             }
             let mut config = ChainConfig::dev();
             config.chain_id = "nexora-local-testnet".into();
@@ -323,9 +406,41 @@ pub fn generate(
         Account::nxr_to_base(TESTNET_FAUCET_NXR),
     );
 
+    // Anchors follow a validator's RPC, in their own cluster if possible.
+    let rpc_of = |cluster: ClusterId| {
+        hosts
+            .iter()
+            .filter(|(h, ..)| !h.anchor)
+            .find(|(h, ..)| h.cluster == cluster)
+            .or_else(|| hosts.iter().find(|(h, ..)| !h.anchor))
+            .map(|(h, _, rpc, _)| format!("{}:{rpc}", h.address))
+            .expect("at least one validator")
+    };
     let mut nodes = Vec::new();
-    for (host, p2p_port, rpc_port, metrics_port) in hosts {
+    let mut anchors = Vec::new();
+    for (host, p2p_port, rpc_port, metrics_port) in hosts.iter().cloned() {
         let dir = out.join(&host.name);
+        if host.anchor {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let key = PrivateKey::generate();
+            write_new(
+                &dir.join("anchor.key"),
+                &(hex::encode(key.to_bytes()) + "\n"),
+            )?;
+            let address = Address::from_public_key(&key.public_key());
+            genesis = genesis
+                .with_account(address, Account::nxr_to_base(ANCHOR_FUNDS_NXR))
+                .with_anchor(key.public_key(), host.cluster, host.name.clone());
+            anchors.push(TestnetAnchor {
+                name: host.name,
+                dir,
+                cluster: host.cluster,
+                address,
+                host: host.address,
+                rpc: rpc_of(host.cluster),
+            });
+            continue;
+        }
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let key = PrivateKey::generate();
         write_new(
@@ -347,12 +462,26 @@ pub fn generate(
             &dir.join("operator.key"),
             &(hex::encode(operator.to_bytes()) + "\n"),
         )?;
-        genesis = genesis.with_validator_operated_by(
-            &key,
-            Address::from_public_key(&operator.public_key()),
-            host.cluster,
-            ValidatorInfo::MIN_STAKE,
-        );
+        let (attest_listen, attest_endpoint) = if remote {
+            (
+                format!("0.0.0.0:{ATTEST_PORT}"),
+                format!("{}:{ATTEST_PORT}", host.address),
+            )
+        } else {
+            let port = p2p_port
+                .checked_add(LOCAL_ATTEST_OFFSET)
+                .ok_or_else(|| "attestation port overflows".to_string())?;
+            let addr = format!("{}:{port}", host.address);
+            (addr.clone(), addr)
+        };
+        genesis = genesis
+            .with_validator_operated_by(
+                &key,
+                Address::from_public_key(&operator.public_key()),
+                host.cluster,
+                ValidatorInfo::MIN_STAKE,
+            )
+            .with_endpoint(attest_endpoint);
         let (p2p_listen, rpc_addr, metrics_addr) = if remote {
             (
                 format!("/ip4/0.0.0.0/tcp/{p2p_port}"),
@@ -377,6 +506,7 @@ pub fn generate(
             address: Address::from_public_key(&key.public_key()),
             cluster: host.cluster,
             host: host.address,
+            attest_listen,
         });
     }
 
@@ -386,6 +516,7 @@ pub fn generate(
         genesis: genesis_path,
         faucet_key,
         nodes,
+        anchors,
         remote,
     };
     write_new(&out.join("inventory.tsv"), &net.inventory())?;
@@ -404,6 +535,14 @@ pub fn generate(
             );
             write_new(&node.dir.join("nexora.env"), &env)?;
         }
+        for (i, anchor) in net.anchors.iter().enumerate() {
+            let env = format!(
+                "# Arguments for the nexora-anchor systemd unit on {}.\nNEXORA_ANCHOR_ARGS={}\nRUST_LOG=info\n",
+                anchor.name,
+                net.anchor_args(i).join(" ")
+            );
+            write_new(&anchor.dir.join("anchor.env"), &env)?;
+        }
     }
     Ok(net)
 }
@@ -418,6 +557,7 @@ mod tests {
             p2p_base_port: 40000,
             rpc_base_port: 41000,
             metrics_base_port: 42000,
+            anchors_per_cluster: 0,
         }
     }
 
@@ -458,8 +598,46 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains(&net.nodes[2].peer_id)));
         assert!(dir.path().join("inventory.tsv").exists());
 
+        assert!(args.contains(&"--attest-listen".to_string()));
+        assert!(
+            args.contains(&"127.0.0.1:41002".to_string()),
+            "p2p port + 1000"
+        );
+        assert_eq!(
+            genesis.validators[2].attest_endpoint.as_deref(),
+            Some("127.0.0.1:41002")
+        );
+        assert!(genesis.anchors.is_empty());
+
         // Never overwrites keys.
         assert!(generate(dir.path(), local(4), None, None, 1_000).is_err());
+    }
+
+    #[test]
+    fn local_testnet_with_anchors() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::Local {
+            validators: 2,
+            p2p_base_port: 40000,
+            rpc_base_port: 41000,
+            metrics_base_port: 42000,
+            anchors_per_cluster: 2,
+        };
+        let net = generate(dir.path(), layout, None, None, 1_000).unwrap();
+        assert_eq!(net.nodes.len(), 2);
+        assert_eq!(net.anchors.len(), 4, "two clusters, two anchors each");
+        let (_, genesis) = GenesisFile::load(&net.genesis)
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(genesis.anchors.len(), 4);
+        // Anchors are funded, and follow their own cluster's validator.
+        let a = &net.anchors[0];
+        assert!(genesis.accounts.iter().any(|acc| acc.address == a.address));
+        assert_eq!(a.rpc, "127.0.0.1:41000");
+        let args = net.anchor_args(0);
+        assert!(args.contains(&"http://127.0.0.1:41000".to_string()));
+        assert!(a.dir.join("anchor.key").exists());
     }
 
     #[test]
@@ -469,10 +647,12 @@ mod tests {
              af-1  13.244.0.1  africa\n\
              eu-1  3.120.0.1   europe   # Frankfurt\n\
              as-1  sg.example.net asia\n\
-             am-1  3.80.0.1    americas\n",
+             am-1  3.80.0.1    americas\n\
+             lagos-anchor 41.1.1.1 africa anchor\n",
         )
         .unwrap();
-        assert_eq!(hosts.len(), 4);
+        assert_eq!(hosts.len(), 5);
+        assert!(hosts[4].anchor);
         assert_eq!(hosts[2].cluster, ClusterId::ASIA);
 
         let dir = tempfile::tempdir().unwrap();
@@ -499,6 +679,19 @@ mod tests {
             "/dns4/sg.example.net/tcp/30333/p2p/{}",
             net.nodes[2].peer_id
         )));
+        assert!(args.contains(&"0.0.0.0:9944".to_string()));
+        assert_eq!(
+            genesis.validators[0].attest_endpoint.as_deref(),
+            Some("13.244.0.1:9944")
+        );
+        assert_eq!(genesis.anchors.len(), 1);
+        assert_eq!(genesis.anchors[0].name, "lagos-anchor");
+        let anchor_env =
+            std::fs::read_to_string(dir.path().join("lagos-anchor/anchor.env")).unwrap();
+        assert!(anchor_env.contains(
+            "NEXORA_ANCHOR_ARGS=--key /etc/nexora/anchor.key --rpc http://13.244.0.1:8545"
+        ));
+        assert!(!dir.path().join("lagos-anchor/nexora.env").exists());
         let env = std::fs::read_to_string(dir.path().join("eu-1/nexora.env")).unwrap();
         assert!(env.contains("NEXORA_ARGS=--genesis /etc/nexora/genesis.json"));
         assert!(env.contains("--node-name eu-1"));
@@ -516,6 +709,11 @@ mod tests {
         assert!(parse_hosts("").is_err());
         assert!(parse_hosts("a 1.2.3.4").is_err());
         assert!(parse_hosts("a 1.2.3.4 atlantis").is_err());
+        assert!(parse_hosts("a 1.2.3.4 africa relay").is_err());
+        assert!(
+            parse_hosts("a 1.2.3.4 africa anchor").is_err(),
+            "no validators"
+        );
         assert!(parse_hosts("a 1.2.3.4 africa\na 1.2.3.5 europe").is_err());
         assert!(parse_hosts("a;rm 1.2.3.4 africa").is_err());
         assert!(parse_hosts("a 1.2.3.4;rm africa").is_err());

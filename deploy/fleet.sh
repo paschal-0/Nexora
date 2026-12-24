@@ -4,7 +4,9 @@
 #   deploy/fleet.sh <devnet-dir> <command> [args]
 #
 # <devnet-dir> is the output of `nexora testnet --hosts …`: it holds
-# inventory.tsv, genesis.json and one directory of keys per node.
+# inventory.tsv, genesis.json and one directory of keys per node. Hosts
+# marked `anchor` in the hosts file run the region anchor service
+# (nexora-anchor) instead of a validator.
 #
 # Commands:
 #   setup               prepare every host: user, directories, keys, genesis,
@@ -17,7 +19,7 @@
 #                       up and keep finalizing before the next is touched
 #   start|stop|restart [node…]
 #   status              height, finalized height and service state per node
-#   logs <node> [lines] the node's journal
+#   logs <node> [lines] the node's (or anchor's) journal
 #   ssh <node>          a shell on the node
 #   wipe --yes          stop every node and delete chain data (keys are kept)
 #   monitor-setup       install Docker on the monitor host and start
@@ -32,7 +34,7 @@
 
 set -euo pipefail
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 die() { echo "fleet: $*" >&2; exit 1; }
 log() { echo "==> $*" >&2; }
 
@@ -50,14 +52,16 @@ SSH_USER=${SSH_USER:-ubuntu}
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=15)
 [[ -n ${SSH_KEY:-} ]] && SSH_OPTS+=(-i "$SSH_KEY")
 
-# Inventory columns: name host cluster peer_id validator_address
+# Inventory columns: name host cluster peer_id address role
 NAMES=()
-declare -A HOST CLUSTER
-while IFS=$'\t' read -r name host cluster _rest; do
+declare -A HOST CLUSTER ROLE UNIT
+while IFS=$'\t' read -r name host cluster _peer _address role _rest; do
   [[ -z $name || $name == \#* ]] && continue
   NAMES+=("$name")
   HOST[$name]=$host
   CLUSTER[$name]=$cluster
+  ROLE[$name]=${role:-validator}
+  if [[ ${ROLE[$name]} == anchor ]]; then UNIT[$name]=nexora-anchor; else UNIT[$name]=nexora; fi
 done <"$INVENTORY"
 [[ ${#NAMES[@]} -gt 0 ]] || die "no nodes in $INVENTORY"
 
@@ -65,6 +69,7 @@ remote() { local host=$1; shift; ssh "${SSH_OPTS[@]}" "$SSH_USER@$host" "$@"; }
 copy() { scp -q "${SSH_OPTS[@]}" "$@"; }
 
 check_node() { [[ -n ${HOST[$1]:-} ]] || die "unknown node '$1' (known: ${NAMES[*]})"; }
+is_anchor() { [[ ${ROLE[$1]} == anchor ]]; }
 
 # Run "$@" once per node in parallel, the node name as the last argument.
 # Output is prefixed with the node name; fails if any node failed.
@@ -88,8 +93,32 @@ head_of() {
 
 # ── setup ───────────────────────────────────────────────────────────────────
 
+setup_anchor() {
+  local name=$1 host=${HOST[$1]} dir="$NET/$1"
+  for f in anchor.key anchor.env; do
+    [[ -f $dir/$f ]] || die "$dir/$f missing"
+  done
+  copy "$dir/anchor.key" "$dir/anchor.env" "$HERE/systemd/nexora-anchor.service" "$SSH_USER@$host:/tmp/"
+  remote "$host" 'bash -s' <<'EOF'
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+sudo apt-get update -qq
+sudo apt-get install -y -qq chrony >/dev/null
+id nexora >/dev/null 2>&1 || sudo useradd --system --home /var/lib/nexora --shell /usr/sbin/nologin nexora
+sudo install -d -o root -g nexora -m 0750 /etc/nexora
+sudo install -o root -g nexora -m 0640 /tmp/anchor.key /etc/nexora/anchor.key
+sudo install -o root -g nexora -m 0644 /tmp/anchor.env /etc/nexora/anchor.env
+sudo install -m 0644 /tmp/nexora-anchor.service /etc/systemd/system/nexora-anchor.service
+rm -f /tmp/anchor.key
+sudo systemctl daemon-reload
+sudo systemctl enable nexora-anchor >/dev/null 2>&1
+echo "ready"
+EOF
+}
+
 setup_node() {
   local name=$1 host=${HOST[$1]} dir="$NET/$1"
+  if is_anchor "$name"; then setup_anchor "$name"; return; fi
   for f in validator.key node.key nexora.env; do
     [[ -f $dir/$f ]] || die "$dir/$f missing"
   done
@@ -193,7 +222,7 @@ install_binary() {
 
 # Swap the staged binary in and restart.
 activate() {
-  remote "${HOST[$1]}" 'sudo mv /usr/local/bin/nexora.new /usr/local/bin/nexora && sudo systemctl restart nexora'
+  remote "${HOST[$1]}" "sudo mv /usr/local/bin/nexora.new /usr/local/bin/nexora && sudo systemctl restart ${UNIT[$1]}"
 }
 
 cmd_deploy() {
@@ -213,6 +242,11 @@ cmd_roll() {
   each install_binary "$bin"
   for name in "${NAMES[@]}"; do
     local before after deadline
+    if is_anchor "$name"; then
+      log "$name: restarting anchor"
+      activate "$name"
+      continue
+    fi
     before=$(head_of "$name" | cut -d' ' -f2 || true)
     before=${before:-0}
     log "$name: restarting (finalized $before)"
@@ -243,15 +277,19 @@ service_cmd() {
   [[ ${#targets[@]} -gt 0 ]] || targets=("${NAMES[@]}")
   for name in "${targets[@]}"; do check_node "$name"; done
   for name in "${targets[@]}"; do
-    remote "${HOST[$name]}" "sudo systemctl $action nexora" &
+    remote "${HOST[$name]}" "sudo systemctl $action ${UNIT[$name]}" &
   done
   wait
 }
 
 status_line() {
   local name=$1 state head
-  state=$(remote "${HOST[$name]}" 'systemctl is-active nexora' 2>/dev/null || true)
-  head=$(head_of "$name" 2>/dev/null || true)
+  state=$(remote "${HOST[$name]}" "systemctl is-active ${UNIT[$name]}" 2>/dev/null || true)
+  if is_anchor "$name"; then
+    head="(anchor)"
+  else
+    head=$(head_of "$name" 2>/dev/null || true)
+  fi
   printf '%-10s %-16s %-9s %-10s %s\n' "$name" "${HOST[$name]}" "${CLUSTER[$name]}" "${state:-unreachable}" "${head:--}"
 }
 
@@ -266,6 +304,10 @@ cmd_wipe() {
   [[ ${1:-} == --yes ]] || die "wipe deletes every node's chain data; run: fleet.sh $NET wipe --yes"
   log "stopping and wiping chain data on every node (keys are kept)"
   wipe_node() {
+    if is_anchor "$1"; then
+      remote "${HOST[$1]}" 'sudo systemctl stop nexora-anchor'
+      return
+    fi
     remote "${HOST[$1]}" 'sudo systemctl stop nexora; sudo find /var/lib/nexora -mindepth 1 ! -name node.key -delete'
   }
   each wipe_node
@@ -311,7 +353,7 @@ case $CMD in
   logs)
     [[ $# -ge 1 ]] || usage
     check_node "$1"
-    remote "${HOST[$1]}" "sudo journalctl -u nexora -n ${2:-200} --no-pager"
+    remote "${HOST[$1]}" "sudo journalctl -u ${UNIT[$1]} -n ${2:-200} --no-pager"
     ;;
   ssh)
     [[ $# -ge 1 ]] || usage

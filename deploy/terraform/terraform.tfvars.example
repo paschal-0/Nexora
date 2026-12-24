@@ -5,6 +5,9 @@ ssh_public_key = "ssh-ed25519 AAAA... you@laptop"
 # Your public address (curl https://checkip.amazonaws.com), as a /32.
 operator_cidrs = ["203.0.113.7/32"]
 
+# Region anchors (P6), hosted outside AWS in each region, as /32s.
+# anchor_cidrs = ["41.0.0.9/32"]
+
 # Start small to check the pipeline end to end (4 VMs, one per cluster),
 # then raise to 4 per cluster (16 VMs) for the real devnet.
 validators_per_cluster = 1

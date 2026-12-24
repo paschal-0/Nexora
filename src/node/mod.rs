@@ -2,8 +2,12 @@
 //! network and the JSON-RPC API.
 //!
 //! `consensus` runs the P2 state machine against the chain with no I/O;
-//! `network` connects it to peers over libp2p.
+//! `network` connects it to peers over libp2p. `attest` answers region
+//! anchors' challenges and `anchor` is the anchor service itself.
 
+pub mod anchor;
+pub mod attest;
+pub mod client;
 pub mod consensus;
 pub mod dev;
 pub mod format;

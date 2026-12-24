@@ -53,6 +53,12 @@ variable "ssh_public_key" {
   type        = string
 }
 
+variable "anchor_cidrs" {
+  description = "Region anchor hosts (run elsewhere, in other networks) allowed to reach validators' RPC, e.g. [\"41.0.0.9/32\"]."
+  type        = list(string)
+  default     = []
+}
+
 variable "operator_cidrs" {
   description = "Addresses allowed to SSH in and reach RPC, Grafana and Prometheus, e.g. [\"203.0.113.7/32\"]."
   type        = list(string)

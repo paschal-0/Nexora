@@ -1,0 +1,27 @@
+# Installed to /etc/systemd/system/nexora-anchor.service by deploy/fleet.sh
+# on hosts marked `anchor` in the hosts file. Arguments live in
+# /etc/nexora/anchor.env (written by `nexora testnet --hosts`).
+
+[Unit]
+Description=Nexora region anchor
+Wants=network-online.target chrony.service
+After=network-online.target chrony.service
+
+[Service]
+User=nexora
+Group=nexora
+EnvironmentFile=/etc/nexora/anchor.env
+ExecStart=/usr/local/bin/nexora anchor $NEXORA_ANCHOR_ARGS
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+
+# Hardening: the anchor keeps no state; it only reads its key.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/etc/nexora
+
+[Install]
+WantedBy=multi-user.target

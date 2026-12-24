@@ -14,6 +14,7 @@
 //!
 //! and review the JSON diff before committing.
 
+use nexora::attestation::{challenge_message, AnchorReport, Observation};
 use nexora::chain::{vrf_input, Blockchain};
 use nexora::config::ChainConfig;
 use nexora::consensus::finality::vote_sign_bytes;
@@ -24,6 +25,7 @@ use nexora::crypto::hash::merkle_root;
 use nexora::crypto::{Address, Hash, PrivateKey};
 use nexora::execution::{ExecutionEngine, TransactionReceipt};
 use nexora::genesis::GenesisConfig;
+use nexora::node::attest::Challenge;
 use nexora::staking::{pop_message, staking_address, StakingCall};
 use nexora::state::WorldState;
 use nexora::types::account::Account;
@@ -261,6 +263,61 @@ fn compute_vectors() -> BTreeMap<String, String> {
         hex::encode(
             StakingCall::Unbond {
                 validator: ValidatorId::from_address(addr(10)),
+            }
+            .encode(),
+        ),
+    );
+
+    // --- region attestation ---------------------------------------------
+    put(
+        "attest.challenge_message",
+        hex::encode(challenge_message(
+            CHAIN_ID,
+            &key(30).public_key(),
+            7,
+            &[9; 32],
+        )),
+    );
+    let report = AnchorReport::sign(
+        &key(30),
+        CHAIN_ID,
+        7,
+        vec![Observation {
+            validator: ValidatorId::from_address(addr(10)),
+            median_rtt_us: 18_250,
+            samples: 10,
+            asn: 37_100,
+        }],
+    );
+    put(
+        "attest.report_signing_bytes",
+        hex::encode(report.signing_bytes(CHAIN_ID)),
+    );
+    put(
+        "attest.report_signature",
+        hex::encode(report.signature.to_bytes()),
+    );
+    put(
+        "staking.attest_call",
+        hex::encode(StakingCall::Attest(report).encode()),
+    );
+    put(
+        "staking.set_endpoint_call",
+        hex::encode(
+            StakingCall::SetEndpoint {
+                validator: ValidatorId::from_address(addr(10)),
+                endpoint: "41.0.0.7:9944".into(),
+            }
+            .encode(),
+        ),
+    );
+    put(
+        "attest.wire_challenge",
+        hex::encode(
+            Challenge {
+                epoch: 7,
+                nonce: [9; 32],
+                anchor: key(30).public_key(),
             }
             .encode(),
         ),

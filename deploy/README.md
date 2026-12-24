@@ -56,6 +56,28 @@ operator key owns the stake, collects the rewards and alone can unbond or
 unjail (`nexora validator unbond|unjail --key operator.key ...`). `fleet.sh`
 never copies it; keep it offline.
 
+### Region anchors (P6)
+
+Region attestation needs anchors: measurement hosts **in** each region, in
+different facilities and networks from the validators (ROADMAP §4). Mark them
+in the hosts file with a fourth field:
+
+```
+lagos-anchor    41.x.x.x      africa   anchor
+jnb-anchor      102.x.x.x     africa   anchor
+```
+
+Each anchor gets `anchor.key` (registered in genesis, its account pre-funded
+to pay for reports) and `anchor.env`; `fleet.sh setup` installs the
+`nexora-anchor` unit, which follows the RPC of a validator in its own
+cluster. Validators answer challenges on UDP 9944 (`--attest-listen`), so open
+it in their security group. A cluster without anchors is not attested. With
+anchors, a validator that fewer than ⅔ of its cluster's anchors see within
+`region_max_rtt_ms` (45 ms) for `attestation_fail_epochs` (3) epochs in a row
+is slashed and jailed; the *RegionAttestationFailing* alert fires first. For
+the ASN diversity cap, give anchors an IP-to-ASN table with `--asn-map`
+(append it to `NEXORA_ANCHOR_ARGS`).
+
 ## 3. Hosts, binary, launch
 
 ```sh

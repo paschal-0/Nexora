@@ -49,6 +49,24 @@ pub struct ChainConfig {
     /// Sybil address has to lock this much at the same time.
     pub min_signer_balance: u128,
 
+    /// Region attestation (see `crate::attestation`): the RTT under which an
+    /// anchor places a validator in its region.
+    #[serde(default = "default_region_max_rtt_ms")]
+    pub region_max_rtt_ms: u32,
+
+    /// Verified replies an anchor needs before its RTT counts.
+    #[serde(default = "default_attestation_min_samples")]
+    pub attestation_min_samples: u32,
+
+    /// Consecutive failed attestation epochs that slash a region claim.
+    #[serde(default = "default_attestation_fail_epochs")]
+    pub attestation_fail_epochs: u32,
+
+    /// Largest share of a cluster's attested validators one network (ASN)
+    /// may hold, in basis points; 10,000 disables the cap.
+    #[serde(default = "default_asn_cap_bps")]
+    pub asn_cap_bps: u32,
+
     /// A validator that misses this many of its leader slots in a row is
     /// slashed for downtime and jailed.
     #[serde(default = "default_max_consecutive_missed")]
@@ -58,6 +76,22 @@ pub struct ChainConfig {
     /// accepted.
     #[serde(default = "default_max_evidence_age")]
     pub max_evidence_age_blocks: u64,
+}
+
+fn default_region_max_rtt_ms() -> u32 {
+    45
+}
+
+fn default_attestation_min_samples() -> u32 {
+    5
+}
+
+fn default_attestation_fail_epochs() -> u32 {
+    3
+}
+
+fn default_asn_cap_bps() -> u32 {
+    3_334
 }
 
 fn default_max_consecutive_missed() -> u64 {
@@ -88,6 +122,10 @@ impl Default for ChainConfig {
             max_txs_per_block: 1_000,
             max_block_size_bytes: 2 * 1024 * 1024, // 2 MB
             min_signer_balance: 10_000_000_000,    // 10 NXR
+            region_max_rtt_ms: default_region_max_rtt_ms(),
+            attestation_min_samples: default_attestation_min_samples(),
+            attestation_fail_epochs: default_attestation_fail_epochs(),
+            asn_cap_bps: default_asn_cap_bps(),
             max_consecutive_missed_slots: default_max_consecutive_missed(),
             max_evidence_age_blocks: default_max_evidence_age(),
         }
@@ -118,6 +156,16 @@ impl ChainConfig {
     /// Whole epochs covering `duration_ms` (at least one).
     pub fn epochs_for(&self, duration_ms: u64) -> u64 {
         duration_ms.div_ceil(self.epoch_duration_ms().max(1)).max(1)
+    }
+
+    /// The thresholds region claims are judged by.
+    pub fn attestation_rules(&self) -> crate::attestation::AttestationRules {
+        crate::attestation::AttestationRules {
+            max_rtt_us: self.region_max_rtt_ms.saturating_mul(1_000),
+            min_samples: self.attestation_min_samples,
+            fail_epochs: self.attestation_fail_epochs.max(1),
+            asn_cap_bps: self.asn_cap_bps,
+        }
     }
 
     /// The unbonding period in epochs.

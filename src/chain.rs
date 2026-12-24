@@ -16,6 +16,8 @@
 //! the first block of that epoch:
 //! - closes the previous epoch's activity into scores ([`ActivityScorer`]);
 //! - rolls the randomness beacon ([`RandomnessBeacon`]);
+//! - judges the closing epoch's region claims, slashing validators that kept
+//!   failing attestation ([`crate::attestation`]);
 //! - applies pending validator-set changes (registrations, exits, unjails)
 //!   and refunds completed unbondings ([`ValidatorSet::apply_epoch_transition`]).
 //!
@@ -87,6 +89,8 @@ struct SlotView {
     validators: ValidatorSet,
     /// Stake returned to operators by the epoch transition, if any.
     refunds: Vec<(Address, u128)>,
+    /// Stake burned by the epoch transition (false region claims).
+    burned: u128,
 }
 
 /// Result of executing a block on top of the tip.
@@ -157,15 +161,29 @@ impl<S: Storage> Blockchain<S> {
 
         let mut validators = ValidatorSet::new();
         for validator in genesis.validators {
-            let id = validators.register(ValidatorInfo::new(
+            let mut info = ValidatorInfo::new(
                 validator.public_key,
                 validator.vrf_public_key,
                 validator.operator,
                 validator.cluster_id,
                 validator.stake,
                 genesis.timestamp,
-            ))?;
+            );
+            if let Some(endpoint) = validator.attest_endpoint {
+                staking::check_endpoint(&endpoint)?;
+                info.attest_endpoint = Some(endpoint);
+            }
+            let id = validators.register(info)?;
             validators.bond(id)?;
+        }
+        for anchor in genesis.anchors {
+            if anchor.cluster_id.0 >= config.max_clusters {
+                return Err(format!(
+                    "Anchor {} is in a cluster that does not exist",
+                    anchor.name
+                ));
+            }
+            validators.attestation.add_anchor(anchor)?;
         }
 
         let active_clusters = Self::active_clusters_from(&validators);
@@ -853,10 +871,19 @@ impl<S: Storage> Blockchain<S> {
     fn slot_view(&self, slot: u64) -> SlotView {
         let epoch = slot / self.config.slots_per_epoch;
         let mut validators = self.validators.clone();
-        let refunds = if epoch > self.epoch() {
-            validators.apply_epoch_transition(epoch, self.config.unbonding_epochs())
+        let (refunds, burned) = if epoch > self.epoch() {
+            // Judge the region claims of the epoch the tip closes, then apply
+            // the queued set changes.
+            let release = self.release_epoch(epoch, SlashReason::FalseRegionClaim);
+            let burned = validators.close_attestation_epoch(
+                self.epoch(),
+                &self.config.attestation_rules(),
+                release,
+            );
+            let refunds = validators.apply_epoch_transition(epoch, self.config.unbonding_epochs());
+            (refunds, burned)
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
         let active_clusters = Self::active_clusters_from(&validators);
 
@@ -873,6 +900,7 @@ impl<S: Storage> Blockchain<S> {
             slot_seed,
             validators,
             refunds,
+            burned,
         }
     }
 
@@ -971,9 +999,9 @@ impl<S: Storage> Blockchain<S> {
         let mut state = self.state.clone();
         let mut scorer = view.scorer.clone();
         let mut validators = view.validators.clone();
-        let mut burned = 0u128;
+        let mut burned = view.burned;
 
-        // 1. The epoch transition's refunds.
+        // 1. The epoch transition's refunds (its burns are counted above).
         for (operator, amount) in &view.refunds {
             Self::credit(&mut state, *operator, *amount);
         }

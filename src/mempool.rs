@@ -113,18 +113,21 @@ impl Mempool {
     /// Get block candidates for a cluster in nonce-safe order.
     ///
     /// Selection repeatedly picks the highest-gas ready transaction while
-    /// preserving each sender's nonce sequence.
+    /// preserving each sender's nonce sequence. Staking calls (including
+    /// anchors' attestation reports) are system calls rather than regional
+    /// activity, so every cluster's producers include them.
     pub fn get_cluster_txs_ordered(
         &self,
         cluster_id: ClusterId,
         state: &WorldState,
         limit: usize,
     ) -> Vec<&SignedTransaction> {
+        let staking = crate::staking::staking_address();
         let mut by_sender: HashMap<Address, Vec<&SignedTransaction>> = HashMap::new();
         for tx in self
             .transactions
             .values()
-            .filter(|tx| tx.cluster_id == cluster_id)
+            .filter(|tx| tx.cluster_id == cluster_id || tx.to == Some(staking))
         {
             by_sender.entry(tx.from).or_default().push(tx);
         }

@@ -228,17 +228,34 @@ impl Metrics {
 
     /// Prometheus text exposition (format 0.0.4).
     pub fn render<S: Storage>(&self, chain: &SharedChain<S>, info: &NodeInfo) -> String {
-        let (height, finalized, tip_ms, slot, mempool, chain_id, validators, staked, evidence) = {
+        let (
+            height,
+            finalized,
+            tip_ms,
+            slot,
+            mempool,
+            chain_id,
+            validators,
+            staked,
+            evidence,
+            reports,
+        ) = {
             let chain = chain.lock().unwrap_or_else(|e| e.into_inner());
-            let mut validators: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+            let mut validators: BTreeMap<String, [u64; 5]> = BTreeMap::new();
             for v in chain.validators.all() {
                 let entry = validators.entry(cluster_label(v.cluster_id)).or_default();
-                entry.0 += 1;
+                entry[0] += 1;
                 if v.is_eligible() {
-                    entry.1 += 1;
+                    entry[1] += 1;
                 }
                 if v.is_jailed() {
-                    entry.2 += 1;
+                    entry[2] += 1;
+                }
+                if v.failed_attestations > 0 {
+                    entry[3] += 1;
+                }
+                if v.asn_capped {
+                    entry[4] += 1;
                 }
             }
             (
@@ -251,6 +268,7 @@ impl Metrics {
                 validators,
                 chain.validators.total_stake(),
                 chain.pending_evidence().len(),
+                chain.validators.attestation.report_count(),
             )
         };
         let m = self.with(|m| m.clone());
@@ -313,9 +331,11 @@ impl Metrics {
             "nexora_validators",
             "gauge",
             "Validators per cluster (state=eligible counts only those that can be selected; \
-             state=jailed those slashed and not yet unjailed).",
+             state=jailed those slashed and not yet unjailed; state=failing_attestation \
+             those whose last region attestation failed; state=asn_capped those \
+             sitting out for sharing a network with too many cluster peers).",
         );
-        for (cluster, (all, eligible, jailed)) in &validators {
+        for (cluster, [all, eligible, jailed, failing, capped]) in &validators {
             let _ = writeln!(
                 out,
                 "nexora_validators{{cluster=\"{cluster}\",state=\"all\"}} {all}"
@@ -328,7 +348,21 @@ impl Metrics {
                 out,
                 "nexora_validators{{cluster=\"{cluster}\",state=\"jailed\"}} {jailed}"
             );
+            let _ = writeln!(
+                out,
+                "nexora_validators{{cluster=\"{cluster}\",state=\"failing_attestation\"}} {failing}"
+            );
+            let _ = writeln!(
+                out,
+                "nexora_validators{{cluster=\"{cluster}\",state=\"asn_capped\"}} {capped}"
+            );
         }
+        gauge(
+            &mut out,
+            "nexora_attestation_reports",
+            "Region anchor reports collected so far this epoch.",
+            reports,
+        );
         gauge(
             &mut out,
             "nexora_staked_nxr",

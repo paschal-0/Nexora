@@ -82,6 +82,7 @@ See §5. The short answer: **change `slot_duration_ms` from 2000 to 3000 today.*
 | P3 | **Core done.** `node::consensus::Driver` runs the P2 machine against the chain and real clock; `node::network` connects validators over libp2p (TCP + Noise + Yamux) as a direct full mesh; block sync with commit certificates; `nexora testnet`. Four local processes finalize ~1 block/s and recover from a hard kill. **Still open:** Kademlia discovery, gossipsub for non-validators, peer scoring and rate limits, and the 24-hour run on separate VMs. |
 | P4 | **Tooling done; awaiting the cloud run.** Prometheus metrics in the node (slot wins and missed slots per cluster, finality lag, block interval, RTT matrix via libp2p ping, peers, mempool). `nexora testnet --hosts` generates a multi-host devnet. `deploy/`: Terraform for 4 regions, systemd unit, `fleet.sh` (setup, build, deploy, rolling upgrade), Prometheus + Loki + Grafana with the devnet dashboard and alert rules. See `deploy/README.md`. **Open:** provision it, run 7 days, retune the slot from measured RTT. |
 | P5 | **Done (in code; devnet run pending with P4).** sr25519 VRF (`schnorrkel`) proves every slot; separate hot consensus key and cold operator account. Staking calls as transactions (register with proof of possession, add stake, unbond, unjail); every set change applied at the epoch boundary, unbonding refunded after the period. Evidence in blocks (`evidence_root` in the header): double votes, double proposals, false activity proofs; burned and jailed at once, each offence punished once. Downtime: missing from `max_consecutive_missed_slots` consecutive commits. Rewards go to operators. **Exit, measured:** over 10,000 slots of a real chain the zero-activity cluster won 5.5% (`tests/pora.rs`); an equivocating validator on a live 4-node network is slashed automatically (`tests/node.rs`). |
+| P6 | **Done (in code; needs real anchors on the devnet).** Anchors per cluster fixed in genesis; validators answer signed UDP challenges with their consensus key (`--attest-listen`); `nexora anchor` probes every validator claiming its cluster each epoch and publishes a signed report in a transaction. At each epoch boundary a claim holds if ≥⅔ of the cluster's anchors saw it under `region_max_rtt_ms` (45 ms); `attestation_fail_epochs` (3) failures in a row slash 3% and jail for a false region claim. Silent anchors give no verdict, never a slash. ASN diversity cap (⅓ by default) from anchor-reported networks. Testnet generator, `fleet.sh`, systemd unit, Terraform and alerts handle anchors. **Exit, measured:** a validator answering 120 ms away (Virginia–Lagos) is slashed after 3 epochs while an in-region one is untouched (`tests/attestation.rs`). |
 
 Two places where the implementation deliberately goes beyond the paper, both
 found by the simulator and explained in `consensus/machine.rs`: votes are
@@ -271,6 +272,23 @@ See §4. Skip or shrink this if §2.1 resolves to consortium.
 
 **Exit:** a validator running in `us-east-1` cannot successfully claim the Africa
 cluster, and a false claim is slashable.
+
+**As built:** `crate::attestation` (on-chain rules), `node::attest` (UDP
+challenge and probe), `node::anchor` (the service). Decisions beyond §4:
+
+- Reports travel as staking calls (`Attest`), relayable by anyone; they must
+  land in the epoch they describe, so every producer includes staking calls
+  whatever their cluster tag.
+- A cluster without anchors is unattested. An epoch where fewer than ⅔ of a
+  cluster's anchors reported gives no verdict at all: a dead anchor fleet must
+  never slash the validators it was meant to check.
+- A validator with no endpoint, or that does not answer, fails: it cannot show
+  where it is.
+- Validators capped by the ASN rule sit out (not slashed); the highest-stake
+  ones in each network stay. The cap only sees ASNs the anchors resolve
+  (`--asn-map`); unknown networks are not capped.
+- Anchors are trusted to report honestly (they carry no proofs of the
+  answers). Staked, slashable anchors remain the next step (§4).
 
 ---
 
@@ -476,7 +494,7 @@ network to show is where projects die.
 
 ## 8. Start here, this week
 
-P0–P2 and P5 are done; the P3 core and the P4 tooling are built (see §3, Progress).
+P0–P2, P5 and P6 are done; the P3 core and the P4 tooling are built (see §3, Progress).
 The next step is **the first cross-region run**: it needs an AWS account and
 a budget, so it is an operator task rather than a coding one.
 
@@ -489,6 +507,7 @@ a budget, so it is an operator task rather than a coding one.
 
 In parallel, the code side of P3 that remains (Kademlia discovery, gossipsub
 for transactions and non-validator peers, peer scoring and rate limits), and
-P6, region attestation. P5 is in code: the cloud run should also exercise
+getting real anchors (outside AWS, one facility and network per anchor) for
+the devnet. P5 and P6 are in code: the cloud run should also exercise
 staking (`nexora validator register|unbond|list`) and watch the
 `state="jailed"` validators panel.

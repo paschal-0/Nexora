@@ -19,6 +19,7 @@
 //! - `node`       — Genesis files, block producer loop, JSON-RPC API
 //! - `config`     — Chain configuration
 
+pub mod attestation;
 pub mod chain;
 pub mod config;
 pub mod consensus;
