@@ -9,6 +9,7 @@
 //! | target              | input                                         |
 //! |---------------------|-----------------------------------------------|
 //! | [`wire_message`]    | a p2p request or response (JSON)              |
+//! | [`gossip_message`]  | a gossipsub message (bincode)                 |
 //! | [`block`]           | a block from a peer, through full validation  |
 //! | [`snapshot`]        | a snapshot download, decoded and verified     |
 //! | [`staking_call`]    | transaction data sent to the staking address  |
@@ -17,7 +18,7 @@
 
 use crate::chain::Blockchain;
 use crate::node::attest::{Answer, Challenge};
-use crate::node::network::{WireRequest, WireResponse};
+use crate::node::network::{decode_gossip, encode_gossip, WireRequest, WireResponse};
 use crate::node::rpc::TransactionJson;
 use crate::snapshot::Snapshot;
 use crate::staking::StakingCall;
@@ -34,6 +35,15 @@ pub fn wire_message(data: &[u8]) {
     if let Ok(response) = serde_json::from_slice::<WireResponse>(data) {
         let again = serde_json::to_vec(&response).expect("decoded responses re-encode");
         serde_json::from_slice::<WireResponse>(&again).expect("re-encoded responses decode");
+    }
+}
+
+/// A gossipsub message as the network would decode it. A decoded message
+/// re-encodes to the very same bytes: gossip addresses messages by hash,
+/// so two encodings of one message would be two messages.
+pub fn gossip_message(data: &[u8]) {
+    if let Ok(msg) = decode_gossip(data) {
+        assert_eq!(encode_gossip(&msg), data, "gossip encoding is canonical");
     }
 }
 

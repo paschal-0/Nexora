@@ -187,6 +187,13 @@ reachable by the anchors.
 - **Downtime.** Missing `max_consecutive_missed_slots` commits in a row jails
   you. Unjail after the sentence.
 
+**Peers:** the node finds peers on its own (Kademlia), starting from the
+`--peer` addresses, and keeps up to `--max-peers` (default 50) connections
+each way. Peers that flood requests or send invalid messages are banned for
+10 minutes (`nexora_p2p_peers_banned_total`). Peers you list with `--peer`
+are trusted links: never rate-limited or banned. To add flags, edit
+`NEXORA_ARGS` in `/etc/nexora/nexora.env` and restart the service.
+
 **Monitoring:** the node serves Prometheus metrics on `127.0.0.1:9615`. The
 devnet dashboard and alert rules in `deploy/monitoring/` work for a single
 node too.

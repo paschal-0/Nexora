@@ -119,6 +119,14 @@ struct RunArgs {
     #[arg(long)]
     reserved_only: bool,
 
+    /// Most p2p connections each way. Discovery dials until half of this.
+    #[arg(long, default_value_t = nexora::node::network::DEFAULT_MAX_PEERS)]
+    max_peers: usize,
+
+    /// Do not look for peers beyond --peer (no Kademlia).
+    #[arg(long)]
+    no_discovery: bool,
+
     /// Snapshot the chain every this many blocks and serve the snapshots
     /// over RPC, for fast sync (0 disables).
     #[arg(long, default_value_t = 1000)]
@@ -631,6 +639,7 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
     let mut driver_config =
         DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
     driver_config.relay = args.sentry;
+    let chain_id = chain.config.chain_id.clone();
     if args.reserved_only && args.peers.is_empty() {
         return Err("--reserved-only needs at least one --peer (this node's sentries)".to_string());
     }
@@ -686,11 +695,13 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         args.node_name.clone()
     };
     let network = NetworkConfig {
-        identity,
         listen: vec![args.p2p_listen.clone()],
         peers: args.peers.clone(),
         node_name: node_name.clone(),
         reserved_only: args.reserved_only,
+        discovery: !args.no_discovery,
+        max_peers: args.max_peers,
+        ..NetworkConfig::new(identity, &chain_id)
     };
     let (service, _) = NetworkService::start(network, driver)
         .await

@@ -41,6 +41,8 @@ libp2p = { version = "0.57", features = [
     "identify",
     "ping",
     "request-response",
+    "gossipsub",
+    "kad",
     "json",
     "macros",
     "ed25519",

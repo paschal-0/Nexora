@@ -83,6 +83,8 @@ struct Inner {
     /// Round-trip time to each peer, in seconds, keyed by peer name.
     peer_rtt: BTreeMap<String, f64>,
     request_failures: u64,
+    requests_limited: u64,
+    peers_banned: u64,
 }
 
 /// A finalized block, as the metrics see it.
@@ -152,6 +154,8 @@ impl Metrics {
                 peers: 0,
                 peer_rtt: BTreeMap::new(),
                 request_failures: 0,
+                requests_limited: 0,
+                peers_banned: 0,
             }),
         }
     }
@@ -219,6 +223,14 @@ impl Metrics {
 
     pub fn request_failed(&self) {
         self.with(|m| m.request_failures += 1);
+    }
+
+    pub fn request_limited(&self) {
+        self.with(|m| m.requests_limited += 1);
+    }
+
+    pub fn peer_banned(&self) {
+        self.with(|m| m.peers_banned += 1);
     }
 
     /// Blocks finalized per producer cluster since this process started.
@@ -427,7 +439,7 @@ impl Metrics {
         counter(
             &mut out,
             "nexora_rejected_messages_total",
-            "Consensus messages refused for a bad signature or unknown signer.",
+            "Consensus messages refused for a bad signature or a forged block.",
             m.rejected_messages,
         );
         gauge(&mut out, "nexora_peers", "Connected peers.", m.peers);
@@ -444,6 +456,18 @@ impl Metrics {
             "nexora_p2p_request_failures_total",
             "Peer requests that failed or timed out.",
             m.request_failures,
+        );
+        counter(
+            &mut out,
+            "nexora_p2p_requests_limited_total",
+            "Peer requests dropped by the per-peer rate limit.",
+            m.requests_limited,
+        );
+        counter(
+            &mut out,
+            "nexora_p2p_peers_banned_total",
+            "Peers banned for flooding or sending invalid messages.",
+            m.peers_banned,
         );
         out
     }

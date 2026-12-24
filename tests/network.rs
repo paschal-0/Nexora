@@ -78,12 +78,16 @@ async fn launch_with(
     config.relay = relay;
     let chain: SharedChain<RedbStorage> = Arc::new(Mutex::new(chain));
     let driver = Driver::new(chain.clone(), key, config);
+    let chain_id = chain.lock().unwrap().config.chain_id.clone();
     let network = NetworkConfig {
-        identity: load_or_create_identity(&dir.join("node.key")).unwrap(),
         listen: vec![listen],
         peers,
         node_name: name.to_string(),
         reserved_only,
+        ..NetworkConfig::new(
+            load_or_create_identity(&dir.join("node.key")).unwrap(),
+            &chain_id,
+        )
     };
     let (service, bound) = NetworkService::start(network, driver).await.unwrap();
     let addr = bound[0]
@@ -393,4 +397,211 @@ async fn reserved_only_validator_talks_only_to_its_sentry() {
     for node in [outsider, validator, sentry] {
         node.kill().await;
     }
+}
+
+fn metric(node: &Running, name: &str) -> u64 {
+    node.scrape()
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} ")))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The open network: a validator talks only to one full node (no relay
+/// flag anywhere), two more full nodes know only that one. Gossip carries
+/// consensus across the extra hop, so they decide blocks themselves rather
+/// than syncing them, and Kademlia introduces them to each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gossip_crosses_hops_and_discovery_finds_peers() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let root = tempfile::tempdir().unwrap();
+    let key = PrivateKey::from_bytes(&[77; 32]);
+    let genesis = GenesisConfig::new(ChainConfig::dev().chain_id, now_ms()).with_validator_key(
+        &key,
+        ClusterId::AFRICA,
+        ValidatorInfo::MIN_STAKE,
+    );
+
+    let hub = launch_with(
+        "hub",
+        root.path().join("hub"),
+        None,
+        &genesis,
+        any_port(),
+        vec![],
+        false,
+        false,
+    )
+    .await;
+    // The validator connects only to the hub and refuses everyone else.
+    let validator = launch_with(
+        "validator",
+        root.path().join("validator"),
+        Some(key),
+        &genesis,
+        any_port(),
+        vec![hub.addr.clone()],
+        false,
+        true,
+    )
+    .await;
+    let mut leaves = Vec::new();
+    for name in ["leaf-a", "leaf-b"] {
+        leaves.push(
+            launch_with(
+                name,
+                root.path().join(name),
+                None,
+                &genesis,
+                any_port(),
+                vec![hub.addr.clone()],
+                false,
+                false,
+            )
+            .await,
+        );
+    }
+
+    wait_for(
+        "the leaves to find each other",
+        Duration::from_secs(30),
+        || leaves.iter().all(|n| metric(n, "nexora_peers") >= 2),
+    )
+    .await;
+    let start = validator.height();
+    wait_for(
+        "the leaves to follow 10 more blocks",
+        Duration::from_secs(30),
+        || leaves.iter().all(|n| n.height() >= start + 10),
+    )
+    .await;
+
+    for leaf in &leaves {
+        // Same chain as the validator.
+        let h = leaf.height().min(validator.height());
+        assert_eq!(block_hash(&leaf.chain, h), block_hash(&validator.chain, h));
+        // Decided from gossiped proposals and votes, not fetched by sync.
+        let synced = metric(leaf, "nexora_synced_blocks_total");
+        assert!(
+            synced * 2 < leaf.height(),
+            "{synced} of {} blocks came by sync",
+            leaf.height()
+        );
+    }
+    // The validator stayed hidden behind the hub.
+    assert_eq!(metric(&validator, "nexora_peers"), 1);
+
+    for node in leaves.into_iter().chain([validator, hub]) {
+        node.kill().await;
+    }
+}
+
+/// A peer that publishes garbage on the consensus topic loses its
+/// connection and is banned, while the chain carries on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_gossiping_garbage_is_banned() {
+    use futures::StreamExt;
+    use libp2p::gossipsub;
+    use libp2p::swarm::SwarmEvent;
+
+    let _ = env_logger::builder().is_test(true).try_init();
+    let root = tempfile::tempdir().unwrap();
+    let key = PrivateKey::from_bytes(&[78; 32]);
+    let genesis = GenesisConfig::new(ChainConfig::dev().chain_id, now_ms()).with_validator_key(
+        &key,
+        ClusterId::AFRICA,
+        ValidatorInfo::MIN_STAKE,
+    );
+    let node = launch(
+        "target",
+        root.path().join("target"),
+        key,
+        &genesis,
+        any_port(),
+        vec![],
+    )
+    .await;
+
+    let topic = gossipsub::IdentTopic::new(format!(
+        "nexora/{}/consensus/1",
+        ChainConfig::dev().chain_id
+    ));
+    let mut attacker = libp2p::SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            libp2p::tcp::Config::default(),
+            libp2p::noise::Config::new,
+            libp2p::yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|_| {
+            let config = gossipsub::ConfigBuilder::default()
+                .validation_mode(gossipsub::ValidationMode::Anonymous)
+                .message_id_fn(|m: &gossipsub::Message| {
+                    gossipsub::MessageId::from(nexora::crypto::Hash::compute(&m.data).0.to_vec())
+                })
+                .build()
+                .unwrap();
+            gossipsub::Behaviour::<
+                gossipsub::IdentityTransform,
+                gossipsub::AllowAllSubscriptionFilter,
+            >::new(gossipsub::MessageAuthenticity::Anonymous, config)
+            .unwrap()
+        })
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+    attacker.behaviour_mut().subscribe(&topic).unwrap();
+    attacker.dial(node.addr.clone()).unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut sent = 0u32;
+    let mut subscribed = false;
+    let mut publish = tokio::time::interval(Duration::from_millis(200));
+    let disconnected = loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break false,
+            _ = publish.tick(), if subscribed => {
+                sent += 1;
+                let garbage = format!("not a consensus message #{sent}").into_bytes();
+                let _ = attacker.behaviour_mut().publish(topic.clone(), garbage);
+            }
+            event = attacker.select_next_some() => match event {
+                SwarmEvent::Behaviour(gossipsub::Event::Subscribed { .. }) => subscribed = true,
+                SwarmEvent::ConnectionClosed { .. } if sent > 0 => break true,
+                _ => {}
+            },
+        }
+    };
+    assert!(
+        disconnected,
+        "the attacker was never disconnected (sent {sent})"
+    );
+    assert_eq!(metric(&node, "nexora_p2p_peers_banned_total"), 1);
+    // Two invalid messages reach the ban threshold.
+    assert!(sent >= 2, "banned after {sent} messages");
+
+    // Banned: reconnecting fails.
+    attacker.dial(node.addr.clone()).unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match attacker.select_next_some().await {
+                SwarmEvent::OutgoingConnectionError { .. } => break true,
+                SwarmEvent::ConnectionClosed { .. } => break true,
+                SwarmEvent::Behaviour(gossipsub::Event::Subscribed { .. }) => break false,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(refused, "a banned peer got back in");
+
+    // The chain did not care.
+    let h = node.height();
+    wait_for("blocks after the attack", Duration::from_secs(10), || {
+        node.height() > h
+    })
+    .await;
+    node.kill().await;
 }

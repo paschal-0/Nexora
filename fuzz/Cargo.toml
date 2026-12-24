@@ -59,3 +59,10 @@ path = "fuzz_targets/transaction_json.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gossip_message"
+path = "fuzz_targets/gossip_message.rs"
+test = false
+doc = false
+bench = false

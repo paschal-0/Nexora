@@ -7,7 +7,7 @@ use nexora::chain::Blockchain;
 use nexora::crypto::{Address, PrivateKey};
 use nexora::fuzzing;
 use nexora::node::attest::{Answer, Challenge};
-use nexora::node::network::{WireRequest, WireResponse};
+use nexora::node::network::{encode_gossip, WireRequest, WireResponse};
 use nexora::node::rpc::TransactionJson;
 use nexora::node::{dev, NetMessage, SyncResponse};
 use nexora::staking::StakingCall;
@@ -128,6 +128,35 @@ fn wire_messages() {
         serde_json::to_vec(&WireResponse::Ack).unwrap(),
     ];
     run("wire", fuzzing::wire_message, &seeds, 3_000);
+}
+
+#[test]
+fn gossip_messages() {
+    let (chain, block) = dev_chain_with_block();
+    let tx = block.transactions[0].clone();
+    let key = dev::validator_key();
+    let chain_id = chain.config.chain_id.clone();
+    let vote = nexora::consensus::Vote::sign(
+        &key,
+        &chain_id,
+        nexora::consensus::VoteType::Prevote,
+        1,
+        0,
+        block.hash(),
+        0,
+    );
+    let proposal =
+        nexora::consensus::machine::Proposal::sign(&key, &chain_id, 1, 0, block.hash(), None, 0);
+    let seeds = vec![
+        encode_gossip(&NetMessage::Vote(vote.clone())),
+        encode_gossip(&NetMessage::Transaction(tx)),
+        encode_gossip(&NetMessage::Polka {
+            proposal,
+            block,
+            prevotes: vec![vote],
+        }),
+    ];
+    run("gossip", fuzzing::gossip_message, &seeds, 3_000);
 }
 
 #[test]

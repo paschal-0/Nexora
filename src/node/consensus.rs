@@ -112,6 +112,20 @@ pub enum Outbound<P> {
     Relay(P, NetMessage),
 }
 
+/// What a received message turned out to be, for gossip validation and
+/// peer scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Authentic and for the height in progress: worth forwarding.
+    Accept,
+    /// Harmless but not worth forwarding: a duplicate, another height, an
+    /// unknown signer (the validator set may have changed), a status.
+    Ignore,
+    /// Provably bad: a forged signature or a block that does not match its
+    /// proposal. Whoever sent it is misbehaving or forwarding garbage.
+    Reject,
+}
+
 // ── Configuration ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,40 +358,58 @@ where
 
     // ── Incoming ────────────────────────────────────────────────────────────
 
-    pub fn handle_message(&mut self, now: u64, from: P, msg: NetMessage) {
+    pub fn handle_message(&mut self, now: u64, from: P, msg: NetMessage) -> Verdict {
         match msg {
             NetMessage::Status { height } => {
                 self.peer_heights.insert(from, height);
                 self.maybe_sync(now);
+                Verdict::Ignore
             }
             NetMessage::Transaction(tx) => {
-                // Duplicates and invalid transactions are simply refused.
+                if !tx.verify_signature() {
+                    return Verdict::Reject;
+                }
+                // Duplicates and transactions we cannot take are refused.
                 let added = self.lock().add_transaction(tx.clone()).is_ok();
-                if added && self.config.relay {
+                if !added {
+                    return Verdict::Ignore;
+                }
+                if self.config.relay {
                     self.outbox
                         .push(Outbound::Relay(from, NetMessage::Transaction(tx)));
                 }
+                Verdict::Accept
             }
             NetMessage::Vote(vote) => {
-                if self.vote_is_authentic(&vote) {
-                    self.relay(from, vote.height, || NetMessage::Vote(vote.clone()));
-                    self.step(now, Event::Vote(vote));
-                } else {
-                    self.metrics.message_rejected();
+                if vote.height != self.lock().height() + 1 {
+                    // Votes for other heights can only be checked against
+                    // the validator set of that height.
+                    return Verdict::Ignore;
+                }
+                match self.check_vote(&vote) {
+                    Verdict::Accept => {
+                        self.relay(from, vote.height, || NetMessage::Vote(vote.clone()));
+                        self.step(now, Event::Vote(vote));
+                        Verdict::Accept
+                    }
+                    verdict => verdict,
                 }
             }
             NetMessage::Proposal { proposal, block } => {
                 let next = self.lock().height() + 1;
                 if proposal.height > next {
                     self.hold_early(from, NetMessage::Proposal { proposal, block });
-                    return;
+                    return Verdict::Ignore;
                 }
-                if proposal.height < next || block.hash() != proposal.block_hash {
-                    return;
+                if block.hash() != proposal.block_hash {
+                    return Verdict::Reject;
                 }
-                if !self.proposal_is_authentic(&proposal) {
-                    self.metrics.message_rejected();
-                    return;
+                if proposal.height < next {
+                    return Verdict::Ignore;
+                }
+                let verdict = self.check_proposal(&proposal);
+                if verdict != Verdict::Accept {
+                    return verdict;
                 }
                 self.relay(from, proposal.height, || NetMessage::Proposal {
                     proposal: proposal.clone(),
@@ -386,6 +418,7 @@ where
                 let valid = self.check_proposed_block(now, &proposal, &block);
                 self.remember_block(now, block);
                 self.step(now, Event::Proposal { proposal, valid });
+                Verdict::Accept
             }
             NetMessage::Polka {
                 proposal,
@@ -400,16 +433,30 @@ where
                         prevotes,
                     };
                     self.hold_early(from, msg);
-                    return;
+                    return Verdict::Ignore;
                 }
-                if proposal.height < next || block.hash() != proposal.block_hash {
-                    return;
+                if block.hash() != proposal.block_hash {
+                    return Verdict::Reject;
                 }
-                if !self.proposal_is_authentic(&proposal)
-                    || !prevotes.clone().iter().all(|v| self.vote_is_authentic(v))
-                {
-                    self.metrics.message_rejected();
-                    return;
+                if proposal.height < next {
+                    return Verdict::Ignore;
+                }
+                let mut verdict = self.check_proposal(&proposal);
+                for vote in &prevotes {
+                    if verdict != Verdict::Accept {
+                        break;
+                    }
+                    verdict = if vote.height == proposal.height {
+                        self.check_vote(vote)
+                    } else {
+                        Verdict::Reject
+                    };
+                }
+                if verdict != Verdict::Accept {
+                    if verdict == Verdict::Reject {
+                        self.metrics.message_rejected();
+                    }
+                    return verdict;
                 }
                 self.relay(from, proposal.height, || NetMessage::Polka {
                     proposal: proposal.clone(),
@@ -426,6 +473,7 @@ where
                         prevotes,
                     },
                 );
+                Verdict::Accept
             }
         }
     }
@@ -672,14 +720,28 @@ where
         ok
     }
 
-    fn vote_is_authentic(&mut self, vote: &Vote) -> bool {
+    /// Accept a correctly signed vote by a known validator, reject a forged
+    /// one, ignore one by a signer we do not know.
+    fn check_vote(&mut self, vote: &Vote) -> Verdict {
         let bytes = vote.sign_bytes(&self.config.consensus.chain_id);
-        self.verify_once(&vote.validator, bytes, &vote.signature)
+        self.check_signed(&vote.validator, bytes, &vote.signature)
     }
 
-    fn proposal_is_authentic(&mut self, proposal: &Proposal) -> bool {
+    fn check_proposal(&mut self, proposal: &Proposal) -> Verdict {
         let bytes = proposal.sign_bytes(&self.config.consensus.chain_id);
-        self.verify_once(&proposal.proposer, bytes, &proposal.signature)
+        self.check_signed(&proposal.proposer, bytes, &proposal.signature)
+    }
+
+    fn check_signed(&mut self, signer: &ValidatorId, bytes: Vec<u8>, sig: &Signature) -> Verdict {
+        if self.public_key(signer).is_none() {
+            return Verdict::Ignore;
+        }
+        if self.verify_once(signer, bytes, sig) {
+            Verdict::Accept
+        } else {
+            self.metrics.message_rejected();
+            Verdict::Reject
+        }
     }
 
     /// Is `block` a valid proposal in `proposal.round`? A fresh block must be
