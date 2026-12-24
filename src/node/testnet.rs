@@ -5,9 +5,15 @@
 //! - **Local** — every node on this machine, on consecutive ports, with a
 //!   1-second slot. For trying things out.
 //! - **Hosts** — one node per machine, read from a hosts file (one line per
-//!   node: `name address cluster`). This is the cross-region devnet (ROADMAP
-//!   §P4): every node listens on the same ports, uses the production 3-second
-//!   slot, and gets a `nexora.env` for the systemd unit in `deploy/`.
+//!   node: `name address cluster [role]`). This is the cross-region devnet
+//!   (ROADMAP §P4): every node listens on the same ports, uses the production
+//!   3-second slot, and gets a `nexora.env` for the systemd unit in `deploy/`.
+//!
+//! **Sentries.** A sentry (`sentry:<validator>` in a hosts file, or
+//! `--sentries` locally) is a keyless relaying node in front of one
+//! validator. A validator with sentries peers only with them
+//! (`--reserved-only`); sentries and unprotected validators mesh with each
+//! other.
 //!
 //! Either way the output holds a shared genesis and, per validator, a
 //! directory with its validator key, operator key (the cold account that owns
@@ -55,11 +61,14 @@ pub struct Host {
     pub cluster: ClusterId,
     /// A region anchor rather than a validator.
     pub anchor: bool,
+    /// A sentry in front of the named validator, rather than a validator.
+    pub sentry_for: Option<String>,
 }
 
-/// Parse a hosts file: `name address cluster [anchor]` per line, whitespace
-/// separated; blank lines and `#` comments are ignored. A trailing `anchor`
-/// makes the host a region anchor for its cluster instead of a validator.
+/// Parse a hosts file: `name address cluster [role]` per line, whitespace
+/// separated; blank lines and `#` comments are ignored. The role is
+/// `anchor` for a region anchor of the cluster, `sentry:<validator>` for a
+/// sentry in front of that validator; without one the host is a validator.
 pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
     let mut hosts = Vec::new();
     let mut names = HashSet::new();
@@ -69,12 +78,16 @@ pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
             continue;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let (name, address, cluster, anchor) = match fields[..] {
-            [name, address, cluster] => (name, address, cluster, false),
-            [name, address, cluster, "anchor"] => (name, address, cluster, true),
+        let (name, address, cluster, anchor, sentry_for) = match fields[..] {
+            [name, address, cluster] => (name, address, cluster, false, None),
+            [name, address, cluster, "anchor"] => (name, address, cluster, true, None),
+            [name, address, cluster, role] if role.starts_with("sentry:") => {
+                let validator = role["sentry:".len()..].to_string();
+                (name, address, cluster, false, Some(validator))
+            }
             _ => {
                 return Err(format!(
-                    "hosts line {}: expected `name address cluster [anchor]`, got `{line}`",
+                    "hosts line {}: expected `name address cluster [anchor|sentry:<validator>]`, got `{line}`",
                     i + 1
                 ))
             }
@@ -108,12 +121,32 @@ pub fn parse_hosts(text: &str) -> Result<Vec<Host>, String> {
             address: address.to_string(),
             cluster,
             anchor,
+            sentry_for,
         });
     }
-    if !hosts.iter().any(|h| !h.anchor) {
+    if !hosts.iter().any(Host::is_validator) {
         return Err("the hosts file lists no validators".into());
     }
+    for host in &hosts {
+        if let Some(validator) = &host.sentry_for {
+            if !hosts
+                .iter()
+                .any(|h| h.is_validator() && &h.name == validator)
+            {
+                return Err(format!(
+                    "{} is a sentry for `{validator}`, which is not a validator in the file",
+                    host.name
+                ));
+            }
+        }
+    }
     Ok(hosts)
+}
+
+impl Host {
+    pub fn is_validator(&self) -> bool {
+        !self.anchor && self.sentry_for.is_none()
+    }
 }
 
 pub enum Layout {
@@ -126,6 +159,8 @@ pub enum Layout {
         /// Region anchors per validator cluster (they measure loopback, so
         /// every claim passes: a demo of the plumbing, not of geography).
         anchors_per_cluster: usize,
+        /// Put one sentry in front of every validator.
+        sentries: bool,
     },
     /// One node per host (anchors included).
     Hosts(Vec<Host>),
@@ -145,8 +180,16 @@ pub struct TestnetNode {
     pub cluster: ClusterId,
     /// The machine it runs on (`127.0.0.1` locally).
     pub host: String,
-    /// UDP address it answers attestation challenges on.
+    /// UDP address it answers attestation challenges on (validators only).
     pub attest_listen: String,
+    /// For a sentry: the validator it stands in front of.
+    pub sentry_for: Option<String>,
+}
+
+impl TestnetNode {
+    pub fn is_sentry(&self) -> bool {
+        self.sentry_for.is_some()
+    }
 }
 
 pub struct TestnetAnchor {
@@ -186,13 +229,13 @@ impl Testnet {
                 node.dir.join("validator.key").display().to_string(),
             )
         };
-        let mut args = vec![
-            "--genesis".into(),
-            genesis,
-            "--data-dir".into(),
-            data_dir,
-            "--validator-key".into(),
-            key,
+        let mut args = vec!["--genesis".into(), genesis, "--data-dir".into(), data_dir];
+        if node.is_sentry() {
+            args.push("--sentry".into());
+        } else {
+            args.extend(["--validator-key".into(), key]);
+        }
+        args.extend([
             "--node-name".into(),
             node.name.clone(),
             "--p2p-listen".into(),
@@ -201,16 +244,38 @@ impl Testnet {
             node.rpc_addr.clone(),
             "--metrics-addr".into(),
             node.metrics_addr.clone(),
-            "--attest-listen".into(),
-            node.attest_listen.clone(),
-        ];
+        ]);
+        if !node.is_sentry() {
+            args.extend(["--attest-listen".into(), node.attest_listen.clone()]);
+        }
+        let shielded = self.has_sentries(&node.name);
+        if shielded {
+            args.push("--reserved-only".into());
+        }
         for (j, peer) in self.nodes.iter().enumerate() {
-            if j != i {
+            let connect = if j == i {
+                false
+            } else if shielded {
+                // A shielded validator talks to its own sentries only.
+                peer.sentry_for.as_ref() == Some(&node.name)
+            } else {
+                // Everyone else meshes, but reaches a shielded validator only
+                // as its sentry.
+                !self.has_sentries(&peer.name) || node.sentry_for.as_ref() == Some(&peer.name)
+            };
+            if connect {
                 args.push("--peer".into());
                 args.push(format!("{}/p2p/{}", peer.p2p_addr, peer.peer_id));
             }
         }
         args
+    }
+
+    /// Whether the validator `name` stands behind sentries.
+    pub fn has_sentries(&self, name: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.sentry_for.as_deref() == Some(name))
     }
 
     /// Arguments of `nexora anchor` for anchor `i`.
@@ -231,18 +296,27 @@ impl Testnet {
 
     /// Tab-separated `name host cluster peer_id address role`, one host per
     /// line, for scripts. Anchors have no peer id (`-`); their address is
-    /// the anchor key's.
+    /// the anchor key's. Sentries hold no key, so no address (`-`).
     pub fn inventory(&self) -> String {
         let mut out = String::from("# name\thost\tcluster\tpeer_id\taddress\trole\n");
         for node in &self.nodes {
             let _ = writeln!(
                 out,
-                "{}\t{}\t{}\t{}\t{}\tvalidator",
+                "{}\t{}\t{}\t{}\t{}\t{}",
                 node.name,
                 node.host,
                 super::metrics::cluster_label(node.cluster),
                 node.peer_id,
-                node.address
+                if node.is_sentry() {
+                    "-".to_string()
+                } else {
+                    node.address.to_string()
+                },
+                if node.is_sentry() {
+                    "sentry"
+                } else {
+                    "validator"
+                }
             );
         }
         for anchor in &self.anchors {
@@ -315,6 +389,7 @@ pub fn generate(
             rpc_base_port,
             metrics_base_port,
             anchors_per_cluster,
+            sentries,
         } => {
             if anchors_per_cluster > 16 {
                 return Err("at most 16 anchors per cluster".into());
@@ -334,14 +409,36 @@ pub fn generate(
                         address: "127.0.0.1".into(),
                         cluster: default_clusters[i % default_clusters.len()],
                         anchor: false,
+                        sentry_for: None,
                     },
                     port(p2p_base_port, i)?,
                     port(rpc_base_port, i)?,
                     port(metrics_base_port, i)?,
                 ));
             }
-            let mut clusters: Vec<ClusterId> = hosts.iter().map(|h| h.0.cluster).collect();
-            clusters.dedup();
+            if sentries {
+                for i in 0..validators {
+                    let j = validators + i;
+                    hosts.push((
+                        Host {
+                            name: format!("sentry{i}"),
+                            address: "127.0.0.1".into(),
+                            cluster: default_clusters[i % default_clusters.len()],
+                            anchor: false,
+                            sentry_for: Some(format!("node{i}")),
+                        },
+                        port(p2p_base_port, j)?,
+                        port(rpc_base_port, j)?,
+                        port(metrics_base_port, j)?,
+                    ));
+                }
+            }
+            let mut clusters: Vec<ClusterId> = Vec::new();
+            for (host, ..) in &hosts {
+                if host.is_validator() && !clusters.contains(&host.cluster) {
+                    clusters.push(host.cluster);
+                }
+            }
             for cluster in clusters {
                 for a in 0..anchors_per_cluster {
                     let label = super::metrics::cluster_label(cluster);
@@ -351,6 +448,7 @@ pub fn generate(
                             address: "127.0.0.1".into(),
                             cluster,
                             anchor: true,
+                            sentry_for: None,
                         },
                         0,
                         0,
@@ -406,15 +504,23 @@ pub fn generate(
         Account::nxr_to_base(TESTNET_FAUCET_NXR),
     );
 
-    // Anchors follow a validator's RPC, in their own cluster if possible.
-    let rpc_of = |cluster: ClusterId| {
+    // Anchors follow a node's RPC, in their own cluster if possible, and a
+    // sentry's or unshielded validator's rather than a shielded validator's.
+    let shielded = |name: &str| {
         hosts
             .iter()
-            .filter(|(h, ..)| !h.anchor)
+            .any(|(h, ..)| h.sentry_for.as_deref() == Some(name))
+    };
+    let rpc_of = |cluster: ClusterId| {
+        let open: Vec<_> = hosts
+            .iter()
+            .filter(|(h, ..)| !h.anchor && !shielded(&h.name))
+            .collect();
+        open.iter()
             .find(|(h, ..)| h.cluster == cluster)
-            .or_else(|| hosts.iter().find(|(h, ..)| !h.anchor))
+            .or_else(|| open.first())
             .map(|(h, _, rpc, _)| format!("{}:{rpc}", h.address))
-            .expect("at least one validator")
+            .expect("at least one validator or sentry")
     };
     let mut nodes = Vec::new();
     let mut anchors = Vec::new();
@@ -438,6 +544,45 @@ pub fn generate(
                 address,
                 host: host.address,
                 rpc: rpc_of(host.cluster),
+            });
+            continue;
+        }
+        let (p2p_listen, rpc_addr, metrics_addr) = if remote {
+            (
+                format!("/ip4/0.0.0.0/tcp/{p2p_port}"),
+                format!("0.0.0.0:{rpc_port}"),
+                format!("0.0.0.0:{metrics_port}"),
+            )
+        } else {
+            (
+                p2p_multiaddr(&host.address, p2p_port),
+                format!("{}:{rpc_port}", host.address),
+                format!("{}:{metrics_port}", host.address),
+            )
+        };
+        if host.sentry_for.is_some() {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let node_key = dir.join("node.key");
+            if node_key.exists() {
+                return Err(format!(
+                    "{} already exists; refusing to overwrite",
+                    node_key.display()
+                ));
+            }
+            let identity = load_or_create_identity(&node_key)?;
+            nodes.push(TestnetNode {
+                name: host.name,
+                dir,
+                p2p_listen,
+                p2p_addr: p2p_multiaddr(&host.address, p2p_port),
+                rpc_addr,
+                metrics_addr,
+                peer_id: identity.public().to_peer_id().to_string(),
+                address: Address::ZERO,
+                cluster: host.cluster,
+                host: host.address,
+                attest_listen: String::new(),
+                sentry_for: host.sentry_for,
             });
             continue;
         }
@@ -482,19 +627,6 @@ pub fn generate(
                 ValidatorInfo::MIN_STAKE,
             )
             .with_endpoint(attest_endpoint);
-        let (p2p_listen, rpc_addr, metrics_addr) = if remote {
-            (
-                format!("/ip4/0.0.0.0/tcp/{p2p_port}"),
-                format!("0.0.0.0:{rpc_port}"),
-                format!("0.0.0.0:{metrics_port}"),
-            )
-        } else {
-            (
-                p2p_multiaddr(&host.address, p2p_port),
-                format!("{}:{rpc_port}", host.address),
-                format!("{}:{metrics_port}", host.address),
-            )
-        };
         nodes.push(TestnetNode {
             name: host.name,
             dir,
@@ -507,6 +639,7 @@ pub fn generate(
             cluster: host.cluster,
             host: host.address,
             attest_listen,
+            sentry_for: None,
         });
     }
 
@@ -558,6 +691,7 @@ mod tests {
             rpc_base_port: 41000,
             metrics_base_port: 42000,
             anchors_per_cluster: 0,
+            sentries: false,
         }
     }
 
@@ -614,6 +748,62 @@ mod tests {
     }
 
     #[test]
+    fn local_testnet_with_sentries() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::Local {
+            validators: 2,
+            p2p_base_port: 40000,
+            rpc_base_port: 41000,
+            metrics_base_port: 42000,
+            anchors_per_cluster: 1,
+            sentries: true,
+        };
+        let net = generate(dir.path(), layout, None, None, 1_000).unwrap();
+        assert_eq!(net.nodes.len(), 4);
+        let (_, genesis) = GenesisFile::load(&net.genesis)
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        assert_eq!(genesis.validators.len(), 2, "sentries are not validators");
+        let peers = |args: &[String]| -> Vec<String> {
+            args.windows(2)
+                .filter(|w| w[0] == "--peer")
+                .map(|w| w[1].clone())
+                .collect()
+        };
+        let addr = |i: usize| format!("{}/p2p/{}", net.nodes[i].p2p_addr, net.nodes[i].peer_id);
+
+        // node0 talks only to sentry0 (node 2).
+        let v = net.node_args(0);
+        assert!(v.contains(&"--reserved-only".to_string()));
+        assert!(v.contains(&"--validator-key".to_string()));
+        assert_eq!(peers(&v), vec![addr(2)]);
+
+        // sentry0 relays, holds no key, and reaches node0 and the other sentry.
+        let s = net.node_args(2);
+        assert!(s.contains(&"--sentry".to_string()));
+        assert!(!s.contains(&"--validator-key".to_string()));
+        assert!(!s.contains(&"--attest-listen".to_string()));
+        assert_eq!(peers(&s), vec![addr(0), addr(3)]);
+        assert!(!net.nodes[2].dir.join("validator.key").exists());
+        assert!(net.inventory().contains("sentry0\t127.0.0.1\tafrica"));
+
+        // Anchors follow a sentry's RPC, not a shielded validator's.
+        assert!(net
+            .anchors
+            .iter()
+            .all(|a| a.rpc == net.nodes[2].rpc_addr || a.rpc == net.nodes[3].rpc_addr));
+    }
+
+    #[test]
+    fn hosts_file_sentries_must_name_a_validator() {
+        let ok = parse_hosts("v 1.1.1.1 africa\ns 2.2.2.2 africa sentry:v\n").unwrap();
+        assert_eq!(ok[1].sentry_for.as_deref(), Some("v"));
+        assert!(parse_hosts("v 1.1.1.1 africa\ns 2.2.2.2 africa sentry:x\n").is_err());
+        assert!(parse_hosts("s 2.2.2.2 africa sentry:s\n").is_err());
+    }
+
+    #[test]
     fn local_testnet_with_anchors() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::Local {
@@ -622,6 +812,7 @@ mod tests {
             rpc_base_port: 41000,
             metrics_base_port: 42000,
             anchors_per_cluster: 2,
+            sentries: false,
         };
         let net = generate(dir.path(), layout, None, None, 1_000).unwrap();
         assert_eq!(net.nodes.len(), 2);

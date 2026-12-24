@@ -59,15 +59,31 @@ async fn launch(
     listen: Multiaddr,
     peers: Vec<Multiaddr>,
 ) -> Running {
+    launch_with(name, dir, Some(key), genesis, listen, peers, false, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_with(
+    name: &str,
+    dir: PathBuf,
+    key: Option<PrivateKey>,
+    genesis: &GenesisConfig,
+    listen: Multiaddr,
+    peers: Vec<Multiaddr>,
+    relay: bool,
+    reserved_only: bool,
+) -> Running {
     let chain = open_chain(&dir, genesis);
-    let config = DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
+    let mut config = DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
+    config.relay = relay;
     let chain: SharedChain<RedbStorage> = Arc::new(Mutex::new(chain));
-    let driver = Driver::new(chain.clone(), Some(key), config);
+    let driver = Driver::new(chain.clone(), key, config);
     let network = NetworkConfig {
         identity: load_or_create_identity(&dir.join("node.key")).unwrap(),
         listen: vec![listen],
         peers,
         node_name: name.to_string(),
+        reserved_only,
     };
     let (service, bound) = NetworkService::start(network, driver).await.unwrap();
     let addr = bound[0]
@@ -312,5 +328,69 @@ async fn nodes_started_together_form_a_full_mesh() {
     .await;
     for n in nodes {
         n.kill().await;
+    }
+}
+
+/// A validator behind a sentry over real libp2p: the sentry follows it, an
+/// outsider dialling the validator directly is refused and learns nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserved_only_validator_talks_only_to_its_sentry() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let root = tempfile::tempdir().unwrap();
+    let key = PrivateKey::from_bytes(&[60; 32]);
+    let genesis = GenesisConfig::new(ChainConfig::dev().chain_id, now_ms()).with_validator_key(
+        &key,
+        ClusterId::AFRICA,
+        ValidatorInfo::MIN_STAKE,
+    );
+    let dir = |name: &str| root.path().join(name);
+
+    let sentry = launch_with(
+        "sentry",
+        dir("sentry"),
+        None,
+        &genesis,
+        any_port(),
+        vec![],
+        true,
+        false,
+    )
+    .await;
+    let validator = launch_with(
+        "validator",
+        dir("validator"),
+        Some(key),
+        &genesis,
+        any_port(),
+        vec![sentry.addr.clone()],
+        false,
+        true,
+    )
+    .await;
+    let outsider = launch_with(
+        "outsider",
+        dir("outsider"),
+        None,
+        &genesis,
+        any_port(),
+        vec![validator.addr.clone()],
+        false,
+        false,
+    )
+    .await;
+
+    wait_for(
+        "the sentry to follow the validator",
+        Duration::from_secs(20),
+        || sentry.height() >= 4,
+    )
+    .await;
+    // Several redial rounds have passed: the outsider never got in.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(outsider.height(), 0);
+    assert!(validator.scrape().contains("nexora_peers 1"));
+
+    for node in [outsider, validator, sentry] {
+        node.kill().await;
     }
 }

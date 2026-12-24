@@ -53,6 +53,8 @@ rocksdb-storage = ["dep:rocksdb"]
 
 [dev-dependencies]
 assert_matches = "1"
+# WebSocket subscriptions in tests/node.rs.
+jsonrpsee = { version = "0.26", features = ["ws-client"] }
 tempfile = "3"
 
 # Optimise dependencies (crypto, hashing, storage) even in dev builds: tests

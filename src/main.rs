@@ -4,12 +4,15 @@
 //! nexora --dev                      # one-validator dev chain, RPC on :8545
 //! nexora --genesis genesis.json --validator-key key.hex
 //! nexora status                     # query a running node
+//! nexora snapshots --rpc http://peer:8545       # snapshots a node serves
+//! nexora --genesis genesis.json --snapshot-from http://peer:8545 --trusted-block 1200:0x…
 //! nexora transfer --key <hex> --to 0x… --amount 1.5
 //! nexora keygen --out key.hex
 //! nexora validator register --key operator.key --validator-key validator.key --cluster europe --stake 1000
 //! nexora validator list
 //! nexora anchor --key anchor.key                # region anchor service
 //! nexora testnet --validators 4                 # local multi-node network
+//! nexora testnet --validators 4 --sentries      # each validator behind a sentry
 //! nexora testnet --hosts hosts.txt --out devnet # one node per machine
 //! ```
 
@@ -28,6 +31,7 @@ use nexora::node::format::{
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
 use nexora::node::rpc::{HeadJson, ValidatorJson};
+use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
 };
@@ -100,6 +104,31 @@ struct RunArgs {
     /// e.g. 0.0.0.0:9944 (validators in attested clusters need it).
     #[arg(long)]
     attest_listen: Option<SocketAddr>,
+
+    /// Run as a sentry: relay proposals, votes and transactions between the
+    /// validator behind this node and the rest of the network.
+    #[arg(long)]
+    sentry: bool,
+
+    /// Talk only to the --peer nodes and refuse every other connection. For
+    /// a validator behind sentries (list its sentries with --peer).
+    #[arg(long)]
+    reserved_only: bool,
+
+    /// Snapshot the chain every this many blocks and serve the snapshots
+    /// over RPC, for fast sync (0 disables).
+    #[arg(long, default_value_t = 1000)]
+    snapshot_interval: u64,
+
+    /// First run only: restore from a snapshot served by this node's RPC
+    /// instead of replaying the chain from genesis. Needs --trusted-block.
+    #[arg(long, requires = "trusted_block")]
+    snapshot_from: Option<String>,
+
+    /// The snapshot block, as height:0xhash, taken from a source you trust
+    /// (see `nexora snapshots`). The snapshot is verified against it.
+    #[arg(long, requires = "snapshot_from")]
+    trusted_block: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +141,11 @@ enum Command {
     },
     /// Show a running node's chain head.
     Status {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
+    /// List the snapshots a node serves for fast sync.
+    Snapshots {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
@@ -194,6 +228,10 @@ enum Command {
         /// mark hosts `anchor` in the hosts file).
         #[arg(long, default_value_t = 0, conflicts_with = "hosts")]
         anchors: usize,
+        /// Put a sentry in front of every validator (local layout; for the
+        /// hosts layout, add `sentry:<validator>` hosts to the hosts file).
+        #[arg(long, conflicts_with = "hosts")]
+        sentries: bool,
     },
     /// Run the deterministic consensus simulator over many random seeds.
     Simulate {
@@ -302,6 +340,7 @@ fn main() -> ExitCode {
             None => run_node(cli.run).await,
             Some(Command::Keygen { out }) => keygen(out.as_deref()),
             Some(Command::Status { rpc }) => status(&rpc).await,
+            Some(Command::Snapshots { rpc }) => list_snapshots(&rpc).await,
             Some(Command::Transfer {
                 key,
                 to,
@@ -343,6 +382,7 @@ fn main() -> ExitCode {
                 rpc_port,
                 metrics_port,
                 anchors,
+                sentries,
             }) => {
                 let layout = match hosts {
                     Some(path) => {
@@ -357,6 +397,7 @@ fn main() -> ExitCode {
                         rpc_base_port: rpc_port,
                         metrics_base_port: metrics_port,
                         anchors_per_cluster: anchors,
+                        sentries,
                     }),
                 };
                 layout.and_then(|layout| testnet(&out, layout, chain_id.as_deref(), slot_ms))
@@ -415,14 +456,34 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
             (None, true) => dev::genesis(now_ms()),
             (None, false) => return Err("first run needs --genesis <file> (or --dev)".to_string()),
         };
+        let (config, genesis_config) = genesis.clone().into_parts()?;
+        let chain = match (&args.snapshot_from, &args.trusted_block) {
+            (Some(url), Some(checkpoint)) => {
+                let (height, trusted) = snapshots::parse_checkpoint(checkpoint)?;
+                log::info!("fetching the snapshot at height {height} from {url}");
+                let client = RpcClient::new(url)?;
+                let snapshot = snapshots::fetch(&client, &config.chain_id, height, trusted).await?;
+                let chain =
+                    Blockchain::restore(config, genesis_config, storage, snapshot, trusted)?;
+                log::info!(
+                    "restored chain '{}' at height {} from a snapshot",
+                    chain.config.chain_id,
+                    chain.height()
+                );
+                chain
+            }
+            _ => {
+                let chain = Blockchain::bootstrap(config, genesis_config, storage)?;
+                log::info!(
+                    "initialized chain '{}' in {}",
+                    chain.config.chain_id,
+                    data_dir.display()
+                );
+                chain
+            }
+        };
+        // Only once the chain exists, so a failed restore can be retried.
         genesis.save(&genesis_copy)?;
-        let (config, genesis) = genesis.into_parts()?;
-        let chain = Blockchain::bootstrap(config, genesis, storage)?;
-        log::info!(
-            "initialized chain '{}' in {}",
-            chain.config.chain_id,
-            data_dir.display()
-        );
         chain
     };
 
@@ -454,8 +515,15 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         println!();
     }
 
-    let driver_config =
+    let mut driver_config =
         DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
+    driver_config.relay = args.sentry;
+    if args.reserved_only && args.peers.is_empty() {
+        return Err("--reserved-only needs at least one --peer (this node's sentries)".to_string());
+    }
+    if args.sentry && key.is_some() && !args.dev {
+        log::warn!("--sentry with a validator key: sentries normally hold no key");
+    }
     let chain: SharedChain<_> = Arc::new(Mutex::new(chain));
     if let Some(addr) = args.attest_listen {
         let Some(key) = key.clone() else {
@@ -485,7 +553,15 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
     let driver = Driver::new(chain.clone(), key, driver_config);
 
     let (gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (rpc_handle, rpc_addr) = rpc::start(args.rpc_addr, chain, Some(gossip_tx))
+    let snapshot_cache = SnapshotCache::new();
+    if args.snapshot_interval > 0 {
+        tokio::spawn(snapshots::run_snapshotter(
+            chain.clone(),
+            snapshot_cache.clone(),
+            args.snapshot_interval,
+        ));
+    }
+    let (rpc_handle, rpc_addr) = rpc::start(args.rpc_addr, chain, Some(gossip_tx), snapshot_cache)
         .await
         .map_err(|e| format!("cannot start RPC on {}: {e}", args.rpc_addr))?;
     log::info!("JSON-RPC listening on http://{rpc_addr}");
@@ -501,6 +577,7 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         listen: vec![args.p2p_listen.clone()],
         peers: args.peers.clone(),
         node_name: node_name.clone(),
+        reserved_only: args.reserved_only,
     };
     let (service, _) = NetworkService::start(network, driver)
         .await
@@ -577,6 +654,24 @@ async fn status(url: &str) -> Result<(), String> {
     println!("slot      : {} (epoch {})", head.slot, head.epoch);
     println!("tip       : {}", head.hash);
     println!("mempool   : {} txs", head.mempool_size);
+    Ok(())
+}
+
+async fn list_snapshots(url: &str) -> Result<(), String> {
+    let offered = RpcClient::new(url)?.snapshots().await?;
+    if offered.is_empty() {
+        println!("no snapshots served (yet); nodes take one every --snapshot-interval blocks");
+        return Ok(());
+    }
+    println!("{:>10}  {:>12}  block hash", "height", "size");
+    for s in offered {
+        println!("{:>10}  {:>12}  {}", s.height, s.size, s.block_hash);
+    }
+    println!();
+    println!("Check the hash with a source you trust before restoring:");
+    println!(
+        "  nexora --genesis genesis.json --snapshot-from {url} --trusted-block <height>:<hash>"
+    );
     Ok(())
 }
 
@@ -860,10 +955,14 @@ fn testnet(
 ) -> Result<(), String> {
     let net = testnet::generate(out, layout, chain_id, slot_ms, now_ms())?;
     for node in &net.nodes {
+        let who = match &node.sentry_for {
+            Some(validator) => format!("{:<42}", format!("sentry for {validator}")),
+            None => node.address.to_string(),
+        };
         println!(
             "{:<10} {} in {:<8} p2p {}",
             node.name,
-            node.address,
+            who,
             node.cluster.name(),
             node.p2p_addr,
         );
@@ -883,7 +982,7 @@ fn testnet(
 
     if net.remote {
         println!();
-        println!("Each host's directory holds its keys and a nexora.env (validators) or");
+        println!("Each host's directory holds its keys and a nexora.env (validators, sentries) or");
         println!("anchor.env (anchors) for the systemd units.");
         println!("Install them with deploy/fleet.sh (see deploy/README.md):");
         println!("  deploy/fleet.sh {} setup", out.display());

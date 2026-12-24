@@ -12,7 +12,7 @@
 //! them; nobody self-reports.
 
 use crate::config::ChainConfig;
-use crate::crypto::Address;
+use crate::crypto::{Address, Hash};
 use crate::state::WorldState;
 use crate::types::activity::ClusterScore;
 use crate::types::cluster::ClusterId;
@@ -58,6 +58,25 @@ impl ActivityScorer {
 
     /// Total selection weight handed out by [`Self::selection_weights`].
     pub const WEIGHT_SCALE: u64 = 1_000_000_000;
+
+    /// Hash of the scorer's state, as committed to by
+    /// `BlockHeader::consensus_root`. The config is left out: every node has
+    /// it from the genesis file.
+    pub fn commitment(&self) -> Hash {
+        let state = (
+            &self.history,
+            self.history_window,
+            self.current_epoch,
+            &self.accumulator,
+            &self.scores,
+        );
+        Hash::compute(&bincode::serialize(&state).expect("scorer serializes"))
+    }
+
+    /// Replace the config (after restoring a scorer received from a peer).
+    pub fn set_config(&mut self, config: ChainConfig) {
+        self.config = config;
+    }
 
     /// Create a scorer at genesis. Every active cluster starts with a zero
     /// score, so the first epoch's slots are split equally.

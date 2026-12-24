@@ -48,6 +48,8 @@ pub const MAX_SYNC_BLOCKS: u32 = 64;
 
 /// Proposals for the height after next that we hold until we get there.
 const MAX_EARLY_MESSAGES: usize = 256;
+/// Bound on relayed-message keys kept per height.
+const MAX_RELAYED_PER_HEIGHT: usize = 65_536;
 
 // ── Wire types ──────────────────────────────────────────────────────────────
 
@@ -106,6 +108,8 @@ pub enum Outbound<P> {
     Broadcast(NetMessage),
     Send(P, NetMessage),
     Sync(P, SyncRequest),
+    /// Forward a peer's message to every other peer (relaying nodes only).
+    Relay(P, NetMessage),
 }
 
 // ── Configuration ───────────────────────────────────────────────────────────
@@ -119,6 +123,11 @@ pub struct DriverConfig {
     /// Sync from a peer that is exactly one height ahead only once we have
     /// been stuck this long (one height ahead is normal: it committed first).
     pub sync_patience_ms: u64,
+    /// Forward other nodes' proposals, votes and transactions to our other
+    /// peers, once each. Off in the validator full mesh, where every message
+    /// arrives in one hop; on for sentries, which stand between their
+    /// validator and the rest of the network.
+    pub relay: bool,
 }
 
 impl DriverConfig {
@@ -138,6 +147,7 @@ impl DriverConfig {
             commit_wait_ms: slot,
             gossip_interval_ms: (slot / 2).clamp(100, 1_000),
             sync_patience_ms: slot * 4,
+            relay: false,
         }
     }
 }
@@ -203,6 +213,9 @@ pub struct Driver<S: Storage, P> {
 
     outbox: Vec<Outbound<P>>,
     metrics: Arc<Metrics>,
+    /// Messages relayed at `relayed_height` (see `DriverConfig::relay`).
+    relayed: HashSet<Vec<u8>>,
+    relayed_height: u64,
 }
 
 impl<S, P> Driver<S, P>
@@ -242,6 +255,8 @@ where
             sync_in_flight: None,
             outbox: Vec::new(),
             metrics: Arc::new(Metrics::new()),
+            relayed: HashSet::new(),
+            relayed_height: 0,
         }
     }
 
@@ -337,10 +352,15 @@ where
             }
             NetMessage::Transaction(tx) => {
                 // Duplicates and invalid transactions are simply refused.
-                let _ = self.lock().add_transaction(tx);
+                let added = self.lock().add_transaction(tx.clone()).is_ok();
+                if added && self.config.relay {
+                    self.outbox
+                        .push(Outbound::Relay(from, NetMessage::Transaction(tx)));
+                }
             }
             NetMessage::Vote(vote) => {
                 if self.vote_is_authentic(&vote) {
+                    self.relay(from, vote.height, || NetMessage::Vote(vote.clone()));
                     self.step(now, Event::Vote(vote));
                 } else {
                     self.metrics.message_rejected();
@@ -359,6 +379,10 @@ where
                     self.metrics.message_rejected();
                     return;
                 }
+                self.relay(from, proposal.height, || NetMessage::Proposal {
+                    proposal: proposal.clone(),
+                    block: block.clone(),
+                });
                 let valid = self.check_proposed_block(now, &proposal, &block);
                 self.remember_block(now, block);
                 self.step(now, Event::Proposal { proposal, valid });
@@ -387,6 +411,11 @@ where
                     self.metrics.message_rejected();
                     return;
                 }
+                self.relay(from, proposal.height, || NetMessage::Polka {
+                    proposal: proposal.clone(),
+                    block: block.clone(),
+                    prevotes: prevotes.clone(),
+                });
                 let valid = self.check_proposed_block(now, &proposal, &block);
                 self.remember_block(now, block);
                 self.step(
@@ -712,6 +741,38 @@ where
             return;
         }
         self.blocks.insert(hash, block);
+    }
+
+    /// Forward an authentic message for the height in progress to our other
+    /// peers, the first time we see it.
+    fn relay(&mut self, from: P, height: u64, msg: impl FnOnce() -> NetMessage) {
+        if !self.config.relay || height != self.lock().height() + 1 {
+            return;
+        }
+        if self.relayed_height != height || self.relayed.len() >= MAX_RELAYED_PER_HEIGHT {
+            self.relayed.clear();
+            self.relayed_height = height;
+        }
+        let msg = msg();
+        let key = match &msg {
+            NetMessage::Vote(vote) => [b"v".as_slice(), &vote.signature.to_bytes()].concat(),
+            NetMessage::Proposal { proposal, .. } => {
+                [b"p".as_slice(), &proposal.signature.to_bytes()].concat()
+            }
+            // A polka with more prevotes is worth forwarding again.
+            NetMessage::Polka {
+                proposal, prevotes, ..
+            } => [
+                b"l".as_slice(),
+                &proposal.signature.to_bytes(),
+                &(prevotes.len() as u64).to_le_bytes(),
+            ]
+            .concat(),
+            NetMessage::Status { .. } | NetMessage::Transaction(_) => return,
+        };
+        if self.relayed.insert(key) {
+            self.outbox.push(Outbound::Relay(from, msg));
+        }
     }
 
     fn hold_early(&mut self, from: P, msg: NetMessage) {

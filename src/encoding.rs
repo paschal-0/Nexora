@@ -16,7 +16,7 @@ use crate::crypto::Hash;
 /// Domain tags. Bump the `/vN` suffix whenever a layout changes.
 pub mod domain {
     pub const TRANSACTION: &str = "nexora/tx/v1";
-    pub const BLOCK_HEADER: &str = "nexora/block-header/v2";
+    pub const BLOCK_HEADER: &str = "nexora/block-header/v3";
     pub const VOTE: &str = "nexora/vote/v1";
     pub const COMMIT: &str = "nexora/commit/v1";
     pub const ACCOUNT: &str = "nexora/account/v1";
@@ -39,6 +39,10 @@ pub mod domain {
     pub const STAKING_ADDRESS: &str = "nexora/staking-address/v1";
     pub const ANCHOR_REPORT: &str = "nexora/anchor-report/v1";
     pub const ATTEST_CHALLENGE: &str = "nexora/attest-challenge/v1";
+    pub const SMT_LEAF: &str = "nexora/smt-leaf/v1";
+    pub const SMT_BRANCH: &str = "nexora/smt-branch/v1";
+    pub const STATE_KEY: &str = "nexora/state-key/v1";
+    pub const CONSENSUS_ROOT: &str = "nexora/consensus-root/v1";
 }
 
 /// Builds a canonical, domain-separated byte string.

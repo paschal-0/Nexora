@@ -2,8 +2,11 @@
 # per cluster, plus a monitoring host in Europe.
 #
 # Ports:
-#   30333  p2p        open to everyone (Noise-authenticated, like any chain)
-#   9944   attestation UDP, open to everyone (answers only registered anchors)
+#   30333  p2p        open to everyone (Noise-authenticated, like any chain);
+#                     with `sentries`, only sentries are open and validators
+#                     accept p2p from their own sentries alone
+#   9944   attestation UDP, open to everyone (answers only registered anchors);
+#                     with `sentries`, the anchors only
 #   8545   JSON-RPC   operators, region anchors and the monitor
 #   9615   metrics    the monitor
 #   9100   host stats the monitor (node exporter)
@@ -44,6 +47,7 @@ module "africa" {
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
   anchor_cidrs   = var.anchor_cidrs
+  sentries       = var.sentries
 }
 
 module "europe" {
@@ -60,6 +64,7 @@ module "europe" {
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
   anchor_cidrs   = var.anchor_cidrs
+  sentries       = var.sentries
 }
 
 module "asia" {
@@ -76,6 +81,7 @@ module "asia" {
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
   anchor_cidrs   = var.anchor_cidrs
+  sentries       = var.sentries
 }
 
 module "americas" {
@@ -92,6 +98,7 @@ module "americas" {
   operator_cidrs = var.operator_cidrs
   monitor_cidr   = "${module.monitor.public_ip}/32"
   anchor_cidrs   = var.anchor_cidrs
+  sentries       = var.sentries
 }
 
 locals {
@@ -101,6 +108,12 @@ locals {
     module.asia.validators,
     module.americas.validators,
   )
+  sentries = concat(
+    module.africa.sentries,
+    module.europe.sentries,
+    module.asia.sentries,
+    module.americas.sentries,
+  )
 }
 
 # Validators push logs to Loki on the monitor. Added here, after both sides
@@ -108,10 +121,10 @@ locals {
 resource "aws_security_group_rule" "loki_from_validators" {
   provider          = aws.europe
   type              = "ingress"
-  description       = "Loki log push from validators"
+  description       = "Loki log push from validators and sentries"
   security_group_id = module.monitor.security_group_id
   protocol          = "tcp"
   from_port         = 3100
   to_port           = 3100
-  cidr_blocks       = [for v in local.validators : "${v.public_ip}/32"]
+  cidr_blocks       = [for v in concat(local.validators, local.sentries) : "${v.public_ip}/32"]
 }

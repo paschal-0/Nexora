@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 /// The registry of validators, plus the evidence already punished.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ValidatorSet {
-    validators: HashMap<ValidatorId, ValidatorInfo>,
+    validators: BTreeMap<ValidatorId, ValidatorInfo>,
     /// Evidence already acted on, by key, with the height it concerns: the
     /// same offence is never punished twice.
     punished: BTreeMap<Hash, u64>,
@@ -30,6 +30,12 @@ pub struct ValidatorSet {
 impl ValidatorSet {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Hash of the whole set, as committed to by `BlockHeader::consensus_root`.
+    /// Every map in it is ordered, so the encoding is canonical.
+    pub fn commitment(&self) -> Hash {
+        Hash::compute(&bincode::serialize(self).expect("validator set serializes"))
     }
 
     pub fn from_validators(validators: Vec<ValidatorInfo>) -> Self {

@@ -78,6 +78,26 @@ is slashed and jailed; the *RegionAttestationFailing* alert fires first. For
 the ASN diversity cap, give anchors an IP-to-ASN table with `--asn-map`
 (append it to `NEXORA_ANCHOR_ARGS`).
 
+### Sentries (P7)
+
+To take the validators off the public internet, set `sentries = true` in
+`terraform.tfvars`. Terraform then starts one sentry per validator and lets a
+validator take p2p connections only from its own sentry's address, and
+attestation UDP only from `anchor_cidrs`. The hosts file it outputs marks each
+sentry with its validator:
+
+```
+af-1-sentry     13.245.x.x    africa   sentry:af-1
+```
+
+`nexora testnet` gives sentries a network identity but no key. A validator
+with sentries runs with `--reserved-only` and its sentries as its only peers,
+so it refuses every other connection. Sentries run with `--sentry` and relay
+proposals, votes and transactions between their validator and everyone else.
+Sentries and unshielded validators form a mesh; anchors follow a sentry's RPC.
+There is no peer exchange, so a validator's address is known only to its
+sentries. Try it locally with `nexora testnet --validators 4 --sentries`.
+
 ## 3. Hosts, binary, launch
 
 ```sh
@@ -139,6 +159,26 @@ finalizing again before touching the next. If a node does not recover
 within `ROLL_TIMEOUT` seconds (default 180), it stops there and leaves the
 rest of the fleet on the old binary.
 
+## Adding a node from a snapshot (P7)
+
+Every node keeps a snapshot of its chain every `--snapshot-interval` blocks
+(default 1000; 0 turns it off) and serves it over RPC. A new node can start
+from a snapshot instead of replaying every block:
+
+```sh
+nexora snapshots --rpc http://<sentry-ip>:8545            # height and block hash
+# Check that hash with a source you trust, e.g. another node:
+#   curl -s <other-node>:8545 -d '{"jsonrpc":"2.0","id":1,"method":"nexora_getBlockByHeight","params":[<height>]}'
+nexora --genesis devnet/genesis.json --data-dir /var/lib/nexora \
+  --snapshot-from http://<sentry-ip>:8545 --trusted-block <height>:<hash> --peer …
+```
+
+The node checks the download against the trusted hash. The block header
+commits to the accounts (`state_root`) and to the validator set, scores,
+beacon and burn total (`consensus_root`). A peer that lies is caught before
+anything is stored. The node then syncs the remaining blocks as usual. It does
+not hold the blocks before the snapshot, so it cannot serve them to peers.
+
 ## Retuning the slot time
 
 The slot duration is a genesis parameter; every timeout derives from it.
@@ -171,8 +211,9 @@ cd deploy/terraform && terraform destroy
 
 | Port | Service | Open to |
 |---|---|---|
-| 30333 | p2p (Noise-encrypted, authenticated) | everyone |
-| 8545 | JSON-RPC | operators, monitor |
+| 30333 | p2p (Noise-encrypted, authenticated) | everyone; with `sentries`, sentries only (validators: their own sentry) |
+| 9944 | attestation (UDP) | everyone; with `sentries`, anchors only |
+| 8545 | JSON-RPC and WebSocket subscriptions, snapshots | operators, anchors, monitor |
 | 9615 | node metrics | monitor |
 | 9100 | node exporter | monitor |
 | 22 | SSH | operators |

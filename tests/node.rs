@@ -11,7 +11,9 @@ use nexora::consensus::{Vote, VoteType};
 use nexora::crypto::Hash;
 use nexora::crypto::{Address, PrivateKey};
 use nexora::genesis::GenesisConfig;
+use nexora::node::client::RpcClient;
 use nexora::node::rpc::{AccountJson, BlockJson, HeadJson, TransactionJson, ValidatorJson};
+use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain,
 };
@@ -52,6 +54,8 @@ struct LocalNet<S: Storage> {
     nodes: Vec<Driver<S, usize>>,
     down: HashSet<usize>,
     now: u64,
+    /// Which pairs are connected; `None` is a full mesh.
+    links: Option<HashSet<(usize, usize)>>,
 }
 
 impl<S: Storage + Send + 'static> LocalNet<S> {
@@ -60,21 +64,40 @@ impl<S: Storage + Send + 'static> LocalNet<S> {
     }
 
     fn starting_at(nodes: Vec<Driver<S, usize>>, now: u64) -> Self {
+        Self::build(nodes, now, None)
+    }
+
+    /// Only the given (undirected) pairs are connected.
+    fn with_links(nodes: Vec<Driver<S, usize>>, links: &[(usize, usize)]) -> Self {
+        let links = links.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
+        Self::build(nodes, GENESIS_MS + 1, Some(links))
+    }
+
+    fn build(
+        nodes: Vec<Driver<S, usize>>,
+        now: u64,
+        links: Option<HashSet<(usize, usize)>>,
+    ) -> Self {
         let mut net = LocalNet {
             nodes,
             down: HashSet::new(),
             now,
+            links,
         };
         for i in 0..net.nodes.len() {
             net.nodes[i].start(net.now);
             for j in 0..net.nodes.len() {
-                if i != j {
+                if i != j && net.linked(i, j) {
                     net.nodes[i].peer_connected(j);
                 }
             }
         }
         net.deliver();
         net
+    }
+
+    fn linked(&self, a: usize, b: usize) -> bool {
+        self.links.as_ref().is_none_or(|l| l.contains(&(a, b)))
     }
 
     fn chain(&self, i: usize) -> SharedChain<S> {
@@ -103,18 +126,29 @@ impl<S: Storage + Send + 'static> LocalNet<S> {
             match out {
                 Outbound::Broadcast(msg) => {
                     for to in 0..self.nodes.len() {
-                        if to != from && !self.down.contains(&to) {
+                        if to != from && !self.down.contains(&to) && self.linked(from, to) {
                             self.nodes[to].handle_message(self.now, from, msg.clone());
                         }
                     }
                 }
                 Outbound::Send(to, msg) => {
-                    if !self.down.contains(&to) {
+                    if !self.down.contains(&to) && self.linked(from, to) {
                         self.nodes[to].handle_message(self.now, from, msg);
                     }
                 }
+                Outbound::Relay(origin, msg) => {
+                    for to in 0..self.nodes.len() {
+                        if to != from
+                            && to != origin
+                            && !self.down.contains(&to)
+                            && self.linked(from, to)
+                        {
+                            self.nodes[to].handle_message(self.now, from, msg.clone());
+                        }
+                    }
+                }
                 Outbound::Sync(to, request) => {
-                    if !self.down.contains(&to) {
+                    if !self.down.contains(&to) && self.linked(from, to) {
                         let response = self.nodes[to].handle_sync_request(&request);
                         self.nodes[from].handle_sync_response(self.now, response);
                     }
@@ -454,9 +488,14 @@ fn genesis_file_bootstraps_same_chain_as_dev_genesis() {
 async fn rpc_end_to_end_transfer() {
     let dir = tempfile::tempdir().unwrap();
     let chain = shared(dev_chain(&dir.path().join("chain.redb")));
-    let (handle, addr) = rpc::start("127.0.0.1:0".parse().unwrap(), chain.clone(), None)
-        .await
-        .unwrap();
+    let (handle, addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        chain.clone(),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
     let client = HttpClientBuilder::default()
         .build(format!("http://{addr}"))
         .unwrap();
@@ -554,4 +593,212 @@ async fn rpc_end_to_end_transfer() {
 
     handle.stop().unwrap();
     handle.stopped().await;
+}
+
+/// A fresh node fetches a snapshot over HTTP from a validator, verifies it
+/// against the trusted block hash, restores and then follows the network.
+#[tokio::test]
+async fn fresh_node_syncs_from_a_snapshot_and_follows() {
+    let (keys, genesis, config) = validators(4);
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let storage = RedbStorage::open(dir.path().join(format!("v{i}.redb"))).unwrap();
+            let chain = Blockchain::bootstrap(config.clone(), genesis.clone(), storage).unwrap();
+            driver(shared(chain), Some(key))
+        })
+        .collect();
+    let mut net = LocalNet::new(nodes);
+    net.run_for(8_000);
+    let server = net.chain(0);
+    let (height, trusted, snapshot) = {
+        let chain = server.lock().unwrap();
+        (chain.height(), chain.tip().hash(), chain.snapshot())
+    };
+    assert!(height >= 5, "{height}");
+
+    let cache = SnapshotCache::new();
+    cache.insert(nexora::snapshot::EncodedSnapshot::new(&snapshot));
+    let (handle, addr) = rpc::start("127.0.0.1:0".parse().unwrap(), server, None, cache)
+        .await
+        .unwrap();
+    let client = RpcClient::new(&format!("http://{addr}")).unwrap();
+
+    // The wrong checkpoint is refused, whether hash or height.
+    let err = snapshots::fetch(&client, &config.chain_id, height, Hash::compute(b"x"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("trusted"), "{err}");
+    let err = snapshots::fetch(&client, &config.chain_id, height + 1, trusted)
+        .await
+        .unwrap_err();
+    assert!(err.contains("no snapshot"), "{err}");
+
+    let fetched = snapshots::fetch(&client, &config.chain_id, height, trusted)
+        .await
+        .unwrap();
+    handle.stop().unwrap();
+    let restored = Blockchain::restore(
+        config,
+        genesis,
+        RedbStorage::open(dir.path().join("observer.redb")).unwrap(),
+        fetched,
+        trusted,
+    )
+    .unwrap();
+    assert_eq!(restored.height(), height);
+
+    // Join the network as an observer.
+    let observer = net.nodes.len();
+    net.nodes.push(driver(shared(restored), None));
+    net.nodes[observer].start(net.now);
+    for peer in 0..observer {
+        net.nodes[observer].peer_connected(peer);
+        net.nodes[peer].peer_connected(observer);
+    }
+    net.run_for(5_000);
+
+    let observed = net.height(observer);
+    assert!(observed >= height + 3, "{observed} vs {height}");
+    let at = |i: usize| {
+        let chain = net.chain(i);
+        let chain = chain.lock().unwrap();
+        let block = chain.block_by_height(observed).unwrap().unwrap();
+        (block.hash(), chain.state.state_root())
+    };
+    assert_eq!(at(observer).0, at(0).0);
+    // Blocks before the snapshot were never fetched.
+    let chain = net.chain(observer);
+    assert!(chain.lock().unwrap().block_by_height(1).unwrap().is_none());
+}
+
+/// New blocks and heads arrive over WebSocket as the chain grows.
+#[tokio::test]
+async fn websocket_subscriptions_stream_new_blocks() {
+    use jsonrpsee::core::client::SubscriptionClientT;
+    use jsonrpsee::ws_client::WsClientBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = shared(dev_chain(&dir.path().join("chain.redb")));
+    let (handle, addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        chain.clone(),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
+    let client = WsClientBuilder::default()
+        .build(format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let mut blocks = client
+        .subscribe::<BlockJson, _>(
+            "nexora_subscribeNewBlocks",
+            rpc_params![],
+            "nexora_unsubscribeNewBlocks",
+        )
+        .await
+        .unwrap();
+    let mut heads = client
+        .subscribe::<HeadJson, _>(
+            "nexora_subscribeNewHeads",
+            rpc_params![],
+            "nexora_unsubscribeNewHeads",
+        )
+        .await
+        .unwrap();
+
+    // Drive the dev validator on a virtual clock, three blocks at a time,
+    // while the subscriptions listen.
+    let mut net = LocalNet::new(vec![driver(chain.clone(), Some(dev::validator_key()))]);
+    let slot = ChainConfig::dev().slot_duration_ms;
+    net.run_for(3 * slot + slot / 2);
+    let height = chain.lock().unwrap().height();
+    assert!(height >= 3, "{height}");
+
+    let wait = std::time::Duration::from_secs(5);
+    for expected in 1..=height {
+        let block = tokio::time::timeout(wait, blocks.next())
+            .await
+            .expect("block notification")
+            .unwrap()
+            .unwrap();
+        assert_eq!(block.height, expected);
+    }
+    let head = tokio::time::timeout(wait, heads.next())
+        .await
+        .expect("head notification")
+        .unwrap()
+        .unwrap();
+    assert!(head.height >= 1);
+    handle.stop().unwrap();
+}
+
+/// Four validators, each reachable only through its own sentry; the
+/// sentries are fully meshed and relay. Consensus still finalizes, and a
+/// transfer submitted at one sentry is included.
+#[test]
+fn validators_behind_sentries_finalize_through_relays() {
+    let (keys, genesis, config) = validators(4);
+    let mut nodes = Vec::new();
+    for key in keys {
+        let chain = shared(Blockchain::new(config.clone(), genesis.clone()).unwrap());
+        nodes.push(driver(chain, Some(key)));
+    }
+    for _ in 0..4 {
+        let chain = shared(Blockchain::new(config.clone(), genesis.clone()).unwrap());
+        let mut c = DriverConfig::for_chain(&config.chain_id, config.slot_duration_ms);
+        c.relay = true;
+        nodes.push(Driver::new(chain, None, c));
+    }
+    // Validator i <-> sentry 4 + i; sentries meshed; no validator-validator links.
+    let mut links: Vec<(usize, usize)> = (0..4).map(|i| (i, 4 + i)).collect();
+    for a in 4..8 {
+        for b in a + 1..8 {
+            links.push((a, b));
+        }
+    }
+    let mut net = LocalNet::with_links(nodes, &links);
+
+    let faucet = dev::faucet_key();
+    let recipient = Address::from_public_key(&PrivateKey::from_bytes(&[77; 32]).public_key());
+    let tx = TransactionBuilder::new(0, ClusterId::AFRICA)
+        .chain_id(config.chain_id.clone())
+        .to(recipient)
+        .value(Account::nxr_to_base(5))
+        .sign(&faucet);
+    net.nodes[5].submit_transaction(tx).unwrap();
+
+    net.run_for(10_000);
+    for i in 0..8 {
+        assert!(net.height(i) >= 5, "node {i} at {}", net.height(i));
+    }
+    net.assert_agreement();
+    let chain = net.chain(0);
+    assert_eq!(
+        chain.lock().unwrap().state.balance_of(&recipient),
+        Account::nxr_to_base(5)
+    );
+
+    // Without relaying, the same topology cannot reach a quorum.
+    let (keys, genesis, config) = validators(4);
+    let mut nodes = Vec::new();
+    for key in keys {
+        nodes.push(driver(
+            shared(Blockchain::new(config.clone(), genesis.clone()).unwrap()),
+            Some(key),
+        ));
+    }
+    for _ in 0..4 {
+        nodes.push(driver(
+            shared(Blockchain::new(config.clone(), genesis.clone()).unwrap()),
+            None,
+        ));
+    }
+    let mut net = LocalNet::with_links(nodes, &links);
+    net.run_for(5_000);
+    assert_eq!(net.height(0), 0);
 }

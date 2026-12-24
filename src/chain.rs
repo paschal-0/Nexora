@@ -50,6 +50,7 @@ use crate::encoding::{domain, Encoder};
 use crate::execution::{ExecutionEngine, TransactionReceipt};
 use crate::genesis::GenesisConfig;
 use crate::mempool::Mempool;
+use crate::snapshot::{self, Snapshot};
 use crate::staking::{self, staking_address, StakingContext};
 use crate::state::WorldState;
 use crate::storage::{ChainMetadata, InMemoryStorage, Storage};
@@ -103,6 +104,14 @@ struct BlockExecution {
 }
 
 /// Everything `apply_block` needs, computed once during validation.
+struct GenesisParts {
+    state: WorldState,
+    validators: ValidatorSet,
+    scorer: ActivityScorer,
+    block: Block,
+    beacon: RandomnessBeacon,
+}
+
 struct ValidatedBlock {
     execution: BlockExecution,
     beacon: RandomnessBeacon,
@@ -150,7 +159,149 @@ impl<S: Storage> Blockchain<S> {
         if storage.is_initialized() {
             return Err("Storage is already initialized".to_string());
         }
+        let GenesisParts {
+            state,
+            validators,
+            scorer,
+            block: genesis_block,
+            beacon,
+        } = Self::genesis_parts(&config, genesis)?;
 
+        let metadata = ChainMetadata {
+            chain_id: config.chain_id.clone(),
+            tip_height: 0,
+            tip_hash: genesis_block.hash(),
+            state_root: state.state_root(),
+            beacon: beacon.clone(),
+            total_burned: 0,
+            finalized_height: 0,
+            tip_commit: None,
+            tip_voters: validators.clone(),
+        };
+        storage
+            .commit_chain_snapshot(
+                genesis_block.clone(),
+                Vec::new(),
+                state.clone(),
+                validators.clone(),
+                scorer.clone(),
+                metadata,
+            )
+            .map_err(|err| err.to_string())?;
+
+        Ok(Blockchain {
+            mempool: Mempool::new(config.max_txs_per_block * 10),
+            config,
+            state,
+            tip_voters: validators.clone(),
+            validators,
+            storage,
+            genesis_timestamp: genesis_block.header.timestamp,
+            tip_block: genesis_block,
+            scorer,
+            beacon,
+            total_burned: 0,
+            finalized_height: 0,
+            tip_commit: None,
+            evidence_pool: Vec::new(),
+        })
+    }
+
+    /// Start a chain from a snapshot instead of replaying it from genesis.
+    /// `trusted` is the hash of the snapshot's block, from a source the
+    /// operator trusts (see [`crate::snapshot`]). The new store holds the
+    /// genesis block and the snapshot block; the blocks between are not
+    /// fetched, so this node cannot serve them to peers.
+    pub fn restore(
+        config: ChainConfig,
+        genesis: GenesisConfig,
+        mut storage: S,
+        snapshot: Snapshot,
+        trusted: Hash,
+    ) -> Result<Self, String> {
+        if config.chain_id != genesis.chain_id {
+            return Err("Config chain_id does not match genesis chain_id".to_string());
+        }
+        if storage.is_initialized() {
+            return Err("Storage is already initialized".to_string());
+        }
+        snapshot.verify(&config.chain_id, trusted)?;
+        let genesis_block = Self::genesis_parts(&config, genesis)?.block;
+        if snapshot.block.header.timestamp <= genesis_block.header.timestamp {
+            return Err("Snapshot block is not after genesis".to_string());
+        }
+
+        let Snapshot {
+            block,
+            state,
+            validators,
+            mut scorer,
+            beacon,
+            total_burned,
+            voters,
+        } = snapshot;
+        scorer.set_config(config.clone());
+        // The checkpoint is trusted, so it counts as final.
+        let height = block.header.height;
+        let metadata = ChainMetadata {
+            chain_id: config.chain_id.clone(),
+            tip_height: height,
+            tip_hash: block.hash(),
+            state_root: state.state_root(),
+            beacon: beacon.clone(),
+            total_burned,
+            finalized_height: height,
+            tip_commit: None,
+            tip_voters: voters.clone(),
+        };
+        storage
+            .put_block(genesis_block.clone())
+            .map_err(|err| err.to_string())?;
+        storage
+            .commit_chain_snapshot(
+                block.clone(),
+                Vec::new(),
+                state.clone(),
+                validators.clone(),
+                scorer.clone(),
+                metadata,
+            )
+            .map_err(|err| err.to_string())?;
+
+        Ok(Blockchain {
+            mempool: Mempool::new(config.max_txs_per_block * 10),
+            config,
+            state,
+            validators,
+            storage,
+            tip_block: block,
+            genesis_timestamp: genesis_block.header.timestamp,
+            scorer,
+            beacon,
+            total_burned,
+            finalized_height: height,
+            tip_commit: None,
+            tip_voters: voters,
+            evidence_pool: Vec::new(),
+        })
+    }
+
+    /// The chain as of the tip. O(1) in the number of accounts; encoding the
+    /// result is what costs.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            block: self.tip_block.clone(),
+            state: self.state.clone(),
+            validators: self.validators.clone(),
+            scorer: self.scorer.clone(),
+            beacon: self.beacon.clone(),
+            total_burned: self.total_burned,
+            voters: self.tip_voters.clone(),
+        }
+    }
+
+    /// The genesis state, validator set, scorer, block and beacon.
+    fn genesis_parts(config: &ChainConfig, genesis: GenesisConfig) -> Result<GenesisParts, String> {
         let state = WorldState::with_genesis_accounts(
             genesis
                 .accounts
@@ -192,44 +343,12 @@ impl<S: Storage> Blockchain<S> {
         let mut genesis_block = Block::genesis(&genesis.chain_id, genesis.timestamp, proof);
         genesis_block.header.state_root = state.state_root();
         let beacon = RandomnessBeacon::new(&genesis_block.hash());
-
-        let metadata = ChainMetadata {
-            chain_id: config.chain_id.clone(),
-            tip_height: 0,
-            tip_hash: genesis_block.hash(),
-            state_root: state.state_root(),
-            beacon: beacon.clone(),
-            total_burned: 0,
-            finalized_height: 0,
-            tip_commit: None,
-            tip_voters: validators.clone(),
-        };
-        storage
-            .commit_chain_snapshot(
-                genesis_block.clone(),
-                Vec::new(),
-                state.clone(),
-                validators.clone(),
-                scorer.clone(),
-                metadata,
-            )
-            .map_err(|err| err.to_string())?;
-
-        Ok(Blockchain {
-            mempool: Mempool::new(config.max_txs_per_block * 10),
-            config,
+        Ok(GenesisParts {
             state,
-            tip_voters: validators.clone(),
             validators,
-            storage,
-            tip_block: genesis_block,
-            genesis_timestamp: genesis.timestamp,
             scorer,
+            block: genesis_block,
             beacon,
-            total_burned: 0,
-            finalized_height: 0,
-            tip_commit: None,
-            evidence_pool: Vec::new(),
         })
     }
 
@@ -611,6 +730,9 @@ impl<S: Storage> Blockchain<S> {
                 .map(|tx| tx.hash())
                 .collect::<Vec<Hash>>(),
         );
+        let mut beacon = view.beacon.clone();
+        beacon.absorb(&vrf_out);
+        let consensus_root = self.consensus_root_after(&execution, &beacon);
 
         let mut header = BlockHeader {
             version: self.config.version,
@@ -624,6 +746,7 @@ impl<S: Storage> Blockchain<S> {
             receipts_root: ExecutionEngine::receipts_root(&execution.receipts),
             last_commit_hash: commit_hash(self.tip_commit.as_ref()),
             evidence_root: evidence_root(&evidence),
+            consensus_root,
             activity_proof: ActivityProof::new(
                 view.epoch,
                 view.scorer.scores().to_vec(),
@@ -843,7 +966,22 @@ impl<S: Storage> Blockchain<S> {
 
         let mut beacon = view.beacon;
         beacon.absorb(&header.vrf_proof.output);
+        if header.consensus_root != self.consensus_root_after(&execution, &beacon) {
+            return Err("Block consensus_root is invalid".to_string());
+        }
         Ok(ValidatedBlock { execution, beacon })
+    }
+
+    /// The `consensus_root` of a block on the tip that executes to
+    /// `execution` and leaves the beacon at `beacon`.
+    fn consensus_root_after(&self, execution: &BlockExecution, beacon: &RandomnessBeacon) -> Hash {
+        snapshot::consensus_root(
+            &execution.validators,
+            &execution.scorer,
+            beacon,
+            self.total_burned + execution.burned,
+            &self.validators,
+        )
     }
 
     /// The first block after genesis carries no commit; every later block must
@@ -1143,6 +1281,7 @@ mod tests {
     /// Validator keys plus a funded sender, on a dev chain.
     struct Net {
         chain: Blockchain,
+        genesis: GenesisConfig,
         validators: Vec<PrivateKey>,
         sender: PrivateKey,
         /// Validators that never precommit.
@@ -1161,7 +1300,8 @@ mod tests {
                 genesis = genesis.with_validator_key(validator, cluster, ValidatorInfo::MIN_STAKE);
             }
             Net {
-                chain: Blockchain::new(config, genesis).unwrap(),
+                chain: Blockchain::new(config, genesis.clone()).unwrap(),
+                genesis,
                 validators,
                 sender,
                 offline: Vec::new(),
@@ -1614,6 +1754,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_restore_from_snapshot_and_follow_the_chain() {
+        let mut net = Net::new(&[ClusterId::AFRICA, ClusterId::EUROPE]);
+        let recipient = addr_of(&key(9));
+        let per_epoch = net.chain.config.slots_per_epoch;
+        for (nonce, slot) in (1..=per_epoch + 3).enumerate() {
+            net.transfer(nonce as u64, ClusterId::AFRICA, recipient, 1);
+            net.transfer(nonce as u64 + 1_000, ClusterId::EUROPE, recipient, 1);
+            net.advance(slot);
+        }
+        let snapshot = net.chain.snapshot();
+        let trusted = net.chain.tip().hash();
+        let decoded = Snapshot::decode(&snapshot.encode()).unwrap();
+
+        let mut restored = Blockchain::restore(
+            net.chain.config.clone(),
+            net.genesis.clone(),
+            InMemoryStorage::new(),
+            decoded,
+            trusted,
+        )
+        .unwrap();
+        assert_eq!(restored.height(), net.chain.height());
+        assert_eq!(restored.state.state_root(), net.chain.state.state_root());
+        assert_eq!(restored.slot_seed(1_000), net.chain.slot_seed(1_000));
+
+        // The restored node follows: the next block's commit for the
+        // snapshot block verifies against the restored voters.
+        for slot in per_epoch + 4..per_epoch * 2 + 2 {
+            let block = net.advance(slot);
+            restored.apply_block(block).unwrap();
+        }
+        assert_eq!(restored.state.state_root(), net.chain.state.state_root());
+        assert_eq!(restored.total_burned(), net.chain.total_burned());
+
+        // And it survives a restart.
+        let reopened =
+            Blockchain::open(restored.config.clone(), restored.storage().clone()).unwrap();
+        assert_eq!(reopened.tip().hash(), net.chain.tip().hash());
+    }
+
+    #[test]
+    fn test_restore_rejects_untrusted_or_tampered_snapshots() {
+        let mut net = Net::single();
+        net.transfer(0, ClusterId::AFRICA, addr_of(&key(9)), 1);
+        net.advance(1);
+        net.advance(2);
+        let trusted = net.chain.tip().hash();
+        let restore = |snapshot: Snapshot, trusted: Hash| {
+            Blockchain::restore(
+                net.chain.config.clone(),
+                net.genesis.clone(),
+                InMemoryStorage::new(),
+                snapshot,
+                trusted,
+            )
+            .map(|_| ())
+        };
+
+        let err = restore(net.chain.snapshot(), Hash::compute(b"other")).unwrap_err();
+        assert!(err.contains("trusted hash"), "{err}");
+
+        let mut forged = net.chain.snapshot();
+        forged
+            .state
+            .set_account(addr_of(&key(66)), Account::new(1_000_000));
+        assert!(restore(forged, trusted).unwrap_err().contains("state_root"));
+
+        let mut forged = net.chain.snapshot();
+        forged.total_burned += 1;
+        assert!(restore(forged, trusted).unwrap_err().contains("consensus"));
+
+        let mut forged = net.chain.snapshot();
+        forged.voters = ValidatorSet::new();
+        assert!(restore(forged, trusted).unwrap_err().contains("consensus"));
+
+        assert!(Snapshot::decode(b"NXS1garbage").is_err());
+        assert!(Snapshot::decode(b"nope").is_err());
+        restore(net.chain.snapshot(), trusted).unwrap();
+    }
+
     /// Node B holds a transaction whose nonce is consumed by a different
     /// transaction in a block from node A. B must drop it on import.
     #[test]
@@ -1769,7 +1990,8 @@ mod tests {
                 ValidatorInfo::MIN_STAKE,
             );
         let mut net = Net {
-            chain: Blockchain::new(config, genesis).unwrap(),
+            chain: Blockchain::new(config, genesis.clone()).unwrap(),
+            genesis,
             validators: vec![validator.clone()],
             sender: key(1),
             offline: Vec::new(),

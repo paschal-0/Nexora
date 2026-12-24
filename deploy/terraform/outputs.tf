@@ -1,8 +1,13 @@
 output "hosts_file" {
-  description = "Input for `nexora testnet --hosts`: name, address, cluster."
-  value = join("", [
-    for v in local.validators : "${v.name} ${v.public_ip} ${v.cluster}\n"
-  ])
+  description = "Input for `nexora testnet --hosts`: name, address, cluster [role]."
+  value = join("", concat(
+    [for v in local.validators : "${v.name} ${v.public_ip} ${v.cluster}\n"],
+    [for s in local.sentries : "${s.name} ${s.public_ip} ${s.cluster} sentry:${s.validator}\n"],
+  ))
+}
+
+output "sentries" {
+  value = local.sentries
 }
 
 output "monitor_ip" {

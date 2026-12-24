@@ -417,6 +417,7 @@ fn compute_vectors() -> BTreeMap<String, String> {
         receipts_root: ExecutionEngine::receipts_root(&receipts),
         last_commit_hash: commit_hash(Some(&commit)),
         evidence_root: evidence_root(&evidence),
+        consensus_root: h("consensus"),
         activity_proof: proof,
         producer: ValidatorId::from_address(addr(10)),
         producer_cluster: ClusterId::AFRICA,
@@ -473,6 +474,10 @@ fn compute_vectors() -> BTreeMap<String, String> {
     put("chain.block1_producer", producer.0.to_hex());
     put("chain.block1_hash", block.hash().to_hex());
     put("chain.block1_state_root", block.header.state_root.to_hex());
+    put(
+        "chain.block1_consensus_root",
+        block.header.consensus_root.to_hex(),
+    );
     chain.apply_block(block).unwrap();
     put(
         "chain.block1_total_burned",

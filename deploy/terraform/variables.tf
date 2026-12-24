@@ -26,6 +26,12 @@ variable "validators_per_cluster" {
   default     = 4
 }
 
+variable "sentries" {
+  description = "Run one sentry per validator (ROADMAP P7): validators then take p2p connections from their own sentries only."
+  type        = bool
+  default     = false
+}
+
 variable "validator_instance_type" {
   description = "4 vCPU / 8 GB (ROADMAP §6). c5 is offered in every default region, af-south-1 included."
   type        = string

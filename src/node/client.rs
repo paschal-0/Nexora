@@ -2,6 +2,7 @@
 //! the anchor service.
 
 use super::rpc::{AccountJson, AnchorJson, HeadJson, TransactionJson, ValidatorJson};
+use super::snapshots::SnapshotInfoJson;
 use crate::crypto::{Address, PrivateKey};
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::TransactionBuilder;
@@ -17,6 +18,8 @@ pub struct RpcClient {
 impl RpcClient {
     pub fn new(url: &str) -> Result<Self, String> {
         let inner = HttpClientBuilder::default()
+            .max_response_size(16 << 20)
+            .request_timeout(std::time::Duration::from_secs(120))
             .build(url)
             .map_err(|e| format!("bad RPC url {url}: {e}"))?;
         Ok(RpcClient {
@@ -55,6 +58,22 @@ impl RpcClient {
             .request("nexora_getAnchors", rpc_params![])
             .await
             .map_err(|e| self.err(e))
+    }
+
+    pub async fn snapshots(&self) -> Result<Vec<SnapshotInfoJson>, String> {
+        self.inner
+            .request("nexora_getSnapshots", rpc_params![])
+            .await
+            .map_err(|e| self.err(e))
+    }
+
+    pub async fn snapshot_chunk(&self, height: u64, index: u64) -> Result<Vec<u8>, String> {
+        let hex: String = self
+            .inner
+            .request("nexora_getSnapshotChunk", rpc_params![height, index])
+            .await
+            .map_err(|e| self.err(e))?;
+        super::format::parse_hex_bytes(&hex)
     }
 
     /// Sign and submit a transaction from `key` at its next nonce; returns

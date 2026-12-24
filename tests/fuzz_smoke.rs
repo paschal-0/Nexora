@@ -1,0 +1,214 @@
+//! Every fuzz target (`nexora::fuzzing`) over valid inputs, random bytes and
+//! thousands of mutations of the valid inputs. Deterministic and quick, so
+//! it runs on every CI build; the open-ended runs are `fuzz/` with
+//! cargo-fuzz.
+
+use nexora::chain::Blockchain;
+use nexora::crypto::{Address, PrivateKey};
+use nexora::fuzzing;
+use nexora::node::attest::{Answer, Challenge};
+use nexora::node::network::{WireRequest, WireResponse};
+use nexora::node::rpc::TransactionJson;
+use nexora::node::{dev, NetMessage, SyncResponse};
+use nexora::staking::StakingCall;
+use nexora::types::account::Account;
+use nexora::types::cluster::ClusterId;
+use nexora::types::transaction::TransactionBuilder;
+use nexora::types::validator::ValidatorId;
+
+/// Must match `nexora::fuzzing`'s chain, so the block seed is valid there.
+const GENESIS_MS: u64 = 1_700_000_000_000;
+
+/// A small deterministic generator (no dependency on `rand`'s versions).
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 11
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+
+    /// One to four random edits of `seed`.
+    fn mutate(&mut self, seed: &[u8]) -> Vec<u8> {
+        let mut data = seed.to_vec();
+        for _ in 0..1 + self.below(4) {
+            match self.below(6) {
+                0 if !data.is_empty() => {
+                    let i = self.below(data.len());
+                    data[i] ^= 1 << self.below(8);
+                }
+                1 if !data.is_empty() => {
+                    let i = self.below(data.len());
+                    data[i] = self.next() as u8;
+                }
+                2 => data.truncate(self.below(data.len() + 1)),
+                3 => {
+                    let at = self.below(data.len() + 1);
+                    let len = 1 + self.below(16);
+                    let extra = self.bytes(len);
+                    data.splice(at..at, extra);
+                }
+                4 if !data.is_empty() => {
+                    // Interesting values for length prefixes and integers.
+                    let i = self.below(data.len());
+                    data[i] = [0x00, 0x01, 0x7f, 0x80, 0xff][self.below(5)];
+                }
+                _ if data.len() > 1 => {
+                    let a = self.below(data.len());
+                    let b = a + self.below(data.len() - a);
+                    let chunk = data[a..b].to_vec();
+                    data.extend_from_slice(&chunk);
+                }
+                _ => {}
+            }
+        }
+        data
+    }
+}
+
+fn run(name: &str, target: fn(&[u8]), seeds: &[Vec<u8>], iterations: usize) {
+    let mut rng = Lcg(name.bytes().fold(7, |h, b| h * 31 + u64::from(b)));
+    target(&[]);
+    for seed in seeds {
+        target(seed);
+    }
+    for _ in 0..iterations {
+        let input = if seeds.is_empty() || rng.below(4) == 0 {
+            let len = rng.below(600);
+            rng.bytes(len)
+        } else {
+            let seed = &seeds[rng.below(seeds.len())];
+            rng.mutate(seed)
+        };
+        target(&input);
+    }
+}
+
+fn dev_chain_with_block() -> (Blockchain, nexora::types::block::Block) {
+    let (config, genesis) = dev::genesis(GENESIS_MS).into_parts().unwrap();
+    let mut chain = Blockchain::new(config, genesis).unwrap();
+    let tx = TransactionBuilder::new(0, ClusterId::AFRICA)
+        .chain_id(chain.config.chain_id.clone())
+        .to(Address::from_public_key(
+            &PrivateKey::from_bytes(&[9; 32]).public_key(),
+        ))
+        .value(Account::nxr_to_base(1))
+        .sign(&dev::faucet_key());
+    chain.add_transaction(tx).unwrap();
+    let block = chain
+        .produce_next_block(&dev::validator_key(), chain.slot_start(1))
+        .unwrap();
+    (chain, block)
+}
+
+#[test]
+fn wire_messages() {
+    let (_, block) = dev_chain_with_block();
+    let seeds = vec![
+        serde_json::to_vec(&WireRequest::Gossip(Box::new(NetMessage::Status {
+            height: 5,
+        })))
+        .unwrap(),
+        serde_json::to_vec(&WireResponse::Sync(SyncResponse {
+            blocks: vec![block],
+            commit: None,
+        }))
+        .unwrap(),
+        serde_json::to_vec(&WireResponse::Ack).unwrap(),
+    ];
+    run("wire", fuzzing::wire_message, &seeds, 3_000);
+}
+
+#[test]
+fn blocks() {
+    let (_, block) = dev_chain_with_block();
+    let mut seeds = vec![serde_json::to_vec(&block).unwrap()];
+    // Structurally valid variants reach deeper checks than byte noise.
+    let mut wrong_height = block.clone();
+    wrong_height.header.height = u64::MAX;
+    let mut no_txs = block.clone();
+    no_txs.transactions.clear();
+    let mut far_slot = block.clone();
+    far_slot.header.slot = u64::MAX;
+    far_slot.header.timestamp = u64::MAX;
+    for variant in [wrong_height, no_txs, far_slot] {
+        seeds.push(serde_json::to_vec(&variant).unwrap());
+    }
+    run("block", fuzzing::block, &seeds, 2_000);
+}
+
+#[test]
+fn snapshots() {
+    let (mut chain, block) = dev_chain_with_block();
+    chain.apply_block(block).unwrap();
+    let seeds = vec![chain.snapshot().encode()];
+    run("snapshot", fuzzing::snapshot, &seeds, 3_000);
+}
+
+#[test]
+fn staking_calls() {
+    let id = ValidatorId(Address([3; 20]));
+    let key = PrivateKey::from_bytes(&[4; 32]);
+    let seeds = vec![
+        StakingCall::AddStake { validator: id }.encode(),
+        StakingCall::Unjail { validator: id }.encode(),
+        StakingCall::SetEndpoint {
+            validator: id,
+            endpoint: "10.0.0.1:9944".into(),
+        }
+        .encode(),
+        StakingCall::Register {
+            consensus_key: key.public_key(),
+            vrf_key: key.vrf_key().public_key(),
+            cluster: ClusterId::EUROPE,
+            proof_of_possession: key.sign(b"pop"),
+        }
+        .encode(),
+    ];
+    run("staking", fuzzing::staking_call, &seeds, 5_000);
+}
+
+#[test]
+fn attest_packets() {
+    let key = PrivateKey::from_bytes(&[5; 32]);
+    let seeds = vec![
+        Challenge {
+            epoch: 7,
+            nonce: [1; 32],
+            anchor: key.public_key(),
+        }
+        .encode()
+        .to_vec(),
+        Answer {
+            nonce: [2; 32],
+            validator: key.public_key(),
+            signature: key.sign(b"answer"),
+        }
+        .encode()
+        .to_vec(),
+    ];
+    run("attest", fuzzing::attest_packet, &seeds, 5_000);
+}
+
+#[test]
+fn transaction_json() {
+    let tx = TransactionBuilder::new(3, ClusterId::ASIA)
+        .chain_id("nexora-dev")
+        .to(Address([8; 20]))
+        .value(42)
+        .data(vec![1, 2, 3])
+        .sign(&PrivateKey::from_bytes(&[6; 32]));
+    let seeds = vec![serde_json::to_vec(&TransactionJson::from(&tx)).unwrap()];
+    run("tx", fuzzing::transaction_json, &seeds, 5_000);
+}

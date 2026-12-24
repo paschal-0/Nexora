@@ -6,7 +6,8 @@
 # <devnet-dir> is the output of `nexora testnet --hosts …`: it holds
 # inventory.tsv, genesis.json and one directory of keys per node. Hosts
 # marked `anchor` in the hosts file run the region anchor service
-# (nexora-anchor) instead of a validator.
+# (nexora-anchor) instead of a validator; hosts marked `sentry:<validator>`
+# run a keyless relaying node in front of that validator.
 #
 # Commands:
 #   setup               prepare every host: user, directories, keys, genesis,
@@ -119,10 +120,13 @@ EOF
 setup_node() {
   local name=$1 host=${HOST[$1]} dir="$NET/$1"
   if is_anchor "$name"; then setup_anchor "$name"; return; fi
-  for f in validator.key node.key nexora.env; do
+  local files=(node.key nexora.env)
+  # Sentries hold no validator key.
+  [[ ${ROLE[$name]} == sentry ]] || files+=(validator.key)
+  for f in "${files[@]}"; do
     [[ -f $dir/$f ]] || die "$dir/$f missing"
   done
-  copy "$NET/genesis.json" "$dir/validator.key" "$dir/node.key" "$dir/nexora.env" \
+  copy "$NET/genesis.json" "${files[@]/#/$dir/}" \
     "$HERE/systemd/nexora.service" "$SSH_USER@$host:/tmp/"
   local alloy=""
   if [[ -n ${MONITOR:-} ]]; then
@@ -145,7 +149,9 @@ id nexora >/dev/null 2>&1 || sudo useradd --system --home /var/lib/nexora --shel
 sudo install -d -o root -g nexora -m 0750 /etc/nexora
 sudo install -d -o nexora -g nexora -m 0700 /var/lib/nexora
 sudo install -o root -g nexora -m 0644 /tmp/genesis.json /etc/nexora/genesis.json
-sudo install -o root -g nexora -m 0640 /tmp/validator.key /etc/nexora/validator.key
+if [ -f /tmp/validator.key ]; then
+  sudo install -o root -g nexora -m 0640 /tmp/validator.key /etc/nexora/validator.key
+fi
 sudo install -o root -g nexora -m 0644 /tmp/nexora.env /etc/nexora/nexora.env
 # The network identity lives in the data directory. Always take the devnet
 # directory's: every peer's nexora.env names this node by that key's peer id.

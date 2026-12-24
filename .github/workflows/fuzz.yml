@@ -1,0 +1,55 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # nightly
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target (a GitHub job stops at 6 hours)
+        default: "1800"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - wire_message
+          - block
+          - snapshot
+          - staking_call
+          - attest_packet
+          - transaction_json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Restore corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Run
+        run: >
+          cargo fuzz run ${{ matrix.target }} --
+          -max_total_time=${{ inputs.seconds || '900' }}
+          -rss_limit_mb=4096
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}

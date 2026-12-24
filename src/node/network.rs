@@ -18,8 +18,16 @@
 //! labelled with each peer's node name (sent in identify), feed the RTT
 //! matrix on the devnet dashboard.
 //!
-//! Not yet here (later in P3): peer discovery (Kademlia), gossipsub for
-//! non-validator peers, peer scoring and rate limits.
+//! **Sentries.** A validator can hide behind sentry nodes: it connects only
+//! to its own sentries (`reserved_only`, which also refuses every other
+//! inbound connection) and the sentries face the network, relaying
+//! proposals, votes and transactions between it and everyone else (see
+//! `DriverConfig::relay`). There is no peer exchange: a node's address is
+//! known only to whoever was configured with it, so sentries never reveal
+//! their validator.
+//!
+//! Not yet here: peer discovery (Kademlia), gossipsub for non-validator
+//! peers, peer scoring and rate limits.
 
 use super::consensus::{Driver, NetMessage, Outbound, SyncRequest, SyncResponse};
 use super::metrics::Metrics;
@@ -80,6 +88,9 @@ pub struct NetworkConfig {
     /// Human-readable name other nodes see in identify and label our RTT
     /// with, e.g. `af-1`. Empty to use the peer id.
     pub node_name: String,
+    /// Talk only to `peers`: connections from anyone else are closed at
+    /// once. For a validator behind sentries.
+    pub reserved_only: bool,
 }
 
 fn agent_version(node_name: &str) -> String {
@@ -171,6 +182,7 @@ pub struct NetworkService<S: Storage> {
     /// Peers' node names, learned from identify.
     names: HashMap<PeerId, String>,
     metrics: Arc<Metrics>,
+    reserved_only: bool,
 }
 
 impl<S: Storage + Send + 'static> NetworkService<S> {
@@ -208,6 +220,7 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
             connected: HashSet::new(),
             reached: HashMap::new(),
             syncs: HashSet::new(),
+            reserved_only: config.reserved_only,
         };
         service.dial_missing();
         Ok((service, bound))
@@ -229,6 +242,13 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
 
     pub fn metrics(&self) -> Arc<Metrics> {
         self.metrics.clone()
+    }
+
+    /// Whether `peer` is one of the configured peers.
+    fn is_reserved(&self, peer: &PeerId) -> bool {
+        self.peers
+            .iter()
+            .any(|addr| peer_of(addr).or_else(|| self.reached.get(addr).copied()) == Some(*peer))
     }
 
     /// How a peer is labelled in metrics and logs.
@@ -305,6 +325,11 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                     self.reached
                         .insert(endpoint.get_remote_address().clone(), peer_id);
                 }
+                if self.reserved_only && !self.is_reserved(&peer_id) {
+                    log::info!("refusing connection from unlisted peer {peer_id}");
+                    let _ = self.swarm.disconnect_peer_id(peer_id);
+                    return;
+                }
                 if self.connected.insert(peer_id) {
                     log::info!("peer connected: {peer_id}");
                     self.metrics.set_peers(self.connected.len());
@@ -342,6 +367,11 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                     Ok(rtt) => self.metrics.peer_rtt(&self.peer_name(&peer), rtt),
                     Err(err) => log::debug!("ping {}: {err}", self.peer_name(&peer)),
                 }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Consensus(
+                request_response::Event::Message { peer, .. },
+            )) if self.reserved_only && !self.connected.contains(&peer) => {
+                // An unlisted peer's request, before its connection closed.
             }
             SwarmEvent::Behaviour(BehaviourEvent::Consensus(event)) => match event {
                 request_response::Event::Message { peer, message, .. } => match message {
@@ -404,6 +434,16 @@ impl<S: Storage + Send + 'static> NetworkService<S> {
                             .behaviour_mut()
                             .consensus
                             .send_request(&peer, WireRequest::Gossip(Box::new(msg.clone())));
+                    }
+                }
+                Outbound::Relay(from, msg) => {
+                    for peer in self.connected.iter().copied().collect::<Vec<_>>() {
+                        if peer != from {
+                            self.swarm
+                                .behaviour_mut()
+                                .consensus
+                                .send_request(&peer, WireRequest::Gossip(Box::new(msg.clone())));
+                        }
                     }
                 }
                 Outbound::Send(peer, msg) => {

@@ -1,0 +1,61 @@
+[package]
+name = "nexora-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+nexora = { path = ".." }
+
+# Keep this crate out of any workspace above it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "wire_message"
+path = "fuzz_targets/wire_message.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "staking_call"
+path = "fuzz_targets/staking_call.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attest_packet"
+path = "fuzz_targets/attest_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transaction_json"
+path = "fuzz_targets/transaction_json.rs"
+test = false
+doc = false
+bench = false

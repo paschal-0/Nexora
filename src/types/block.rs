@@ -82,6 +82,14 @@ pub struct BlockHeader {
     /// Merkle root of `Block::evidence` (`Hash::ZERO` when there is none).
     pub evidence_root: Hash,
 
+    /// Commitment to the consensus state after this block: the validator
+    /// set, activity scorer, randomness beacon, total burned and the set that
+    /// votes on this block (see `crate::snapshot::consensus_root`). With
+    /// `state_root` it lets a node verify a snapshot against one trusted
+    /// header. `Hash::ZERO` for genesis, whose state comes from the genesis
+    /// file.
+    pub consensus_root: Hash,
+
     /// PoRA activity proof (cluster scores + VRF seed).
     pub activity_proof: ActivityProof,
 
@@ -119,6 +127,7 @@ impl BlockHeader {
             .hash(&self.receipts_root)
             .hash(&self.last_commit_hash)
             .hash(&self.evidence_root)
+            .hash(&self.consensus_root)
             .u64(self.activity_proof.epoch)
             .hash(&self.activity_proof.score_merkle_root)
             .hash(&self.activity_proof.vrf_seed)
@@ -166,6 +175,7 @@ impl Block {
             receipts_root: Hash::ZERO,
             last_commit_hash: Hash::ZERO,
             evidence_root: Hash::ZERO,
+            consensus_root: Hash::ZERO,
             activity_proof,
             producer: ValidatorId::from_address(crate::crypto::Address::ZERO),
             producer_cluster: ClusterId::AFRICA,

@@ -83,6 +83,7 @@ See §5. The short answer: **change `slot_duration_ms` from 2000 to 3000 today.*
 | P4 | **Tooling done; awaiting the cloud run.** Prometheus metrics in the node (slot wins and missed slots per cluster, finality lag, block interval, RTT matrix via libp2p ping, peers, mempool). `nexora testnet --hosts` generates a multi-host devnet. `deploy/`: Terraform for 4 regions, systemd unit, `fleet.sh` (setup, build, deploy, rolling upgrade), Prometheus + Loki + Grafana with the devnet dashboard and alert rules. See `deploy/README.md`. **Open:** provision it, run 7 days, retune the slot from measured RTT. |
 | P5 | **Done (in code; devnet run pending with P4).** sr25519 VRF (`schnorrkel`) proves every slot; separate hot consensus key and cold operator account. Staking calls as transactions (register with proof of possession, add stake, unbond, unjail); every set change applied at the epoch boundary, unbonding refunded after the period. Evidence in blocks (`evidence_root` in the header): double votes, double proposals, false activity proofs; burned and jailed at once, each offence punished once. Downtime: missing from `max_consecutive_missed_slots` consecutive commits. Rewards go to operators. **Exit, measured:** over 10,000 slots of a real chain the zero-activity cluster won 5.5% (`tests/pora.rs`); an equivocating validator on a live 4-node network is slashed automatically (`tests/node.rs`). |
 | P6 | **Done (in code; needs real anchors on the devnet).** Anchors per cluster fixed in genesis; validators answer signed UDP challenges with their consensus key (`--attest-listen`); `nexora anchor` probes every validator claiming its cluster each epoch and publishes a signed report in a transaction. At each epoch boundary a claim holds if ≥⅔ of the cluster's anchors saw it under `region_max_rtt_ms` (45 ms); `attestation_fail_epochs` (3) failures in a row slash 3% and jail for a false region claim. Silent anchors give no verdict, never a slash. ASN diversity cap (⅓ by default) from anchor-reported networks. Testnet generator, `fleet.sh`, systemd unit, Terraform and alerts handle anchors. **Exit, measured:** a validator answering 120 ms away (Virginia–Lagos) is slashed after 3 epochs while an in-region one is untouched (`tests/attestation.rs`). |
+| P7 | **Mostly done (in code); the timed exits need the devnet.** State root is an incremental, persistent binary sparse Merkle tree (`crate::smt`) with inclusion and absence proofs. Storage writes only the accounts a block changed, and keeps no past states. Headers commit to the consensus state (`consensus_root`). Nodes serve verifiable snapshots over RPC, and `--snapshot-from … --trusted-block h:hash` boots a fresh node from one. WebSocket subscriptions for new heads and blocks. Sentry mode: `--sentry` relays and `--reserved-only` shields a validator; testnet generator, `fleet.sh` and Terraform (`sentries = true`) support it. Six fuzz targets over every external decoder, a smoke run in CI and a nightly cargo-fuzz workflow; `cargo audit` was already in CI. **Measured:** a fresh node restored from a peer's snapshot and followed a live 2-validator + 2-sentry testnet within seconds. A shielded validator refuses an outsider over real libp2p (`tests/network.rs`). Validators behind relaying sentries finalize, but without relaying they cannot (`tests/node.rs`). **Open:** the 30-minute sync measured on a chain of realistic size, the 24-hour fuzz run, block pruning, a remote signer, and the rest of the RPC surface (transaction and receipt lookup, pending-transaction feed). |
 
 Two places where the implementation deliberately goes beyond the paper, both
 found by the simulator and explained in `consensus/machine.rs`: votes are
@@ -309,6 +310,39 @@ challenge and probe), `node::anchor` (the service). Decisions beyond §4:
 
 **Exit:** fresh node syncs from snapshot in under 30 minutes; validators are
 unreachable from the public internet; fuzzers run 24 hours clean.
+
+**As built:**
+
+- **State tree.** `crate::smt` is a compact binary SMT. A subtree holding
+  one leaf is hashed as that leaf, so the root depends only on the contents.
+  Nodes are shared `Arc`s copied on write: cloning a state is O(1) and an
+  update rehashes one path. `WorldState::diff` visits only the paths that
+  differ, and redb writes exactly that diff to its `accounts` table. Decoding
+  a snapshot builds the tree in one pass (about two hashes per account).
+  Debug build: 100k accounts decode and rebuild in ~4 s; 1,000 updates plus
+  root plus diff take ~0.1 s (`state::tests::scale`, ignored by default).
+- **Snapshots.** `BlockHeader::consensus_root` (header v3) hashes the
+  validator set, the scorer (minus its local config), the beacon, the total
+  burned, and the set that votes on the block. So block `h`'s header alone
+  vouches for everything a node needs to continue from `h`, and the next
+  block's commit verifies against the restored voters. The trust root is
+  weak subjectivity: the operator supplies the hash of the snapshot block. A
+  restored node stores genesis and block `h`, nothing between. Nodes keep
+  their last two snapshots in memory and take a new one every
+  `--snapshot-interval` committed blocks; encoding runs off the chain lock.
+- **Pruning.** There is no historical state to prune: only current accounts
+  are stored. Block history is still kept in full.
+- **Sentries.** Relaying is opt-in (`DriverConfig::relay`). In the
+  validator full mesh it would multiply every vote by the number of peers.
+  Sentries forward each authentic proposal, vote, proof of lock and new
+  transaction for the height in progress once. Validators' attestation port
+  stays reachable by the anchors: they must measure the validator itself, not
+  its sentry.
+- **Fuzzing.** `nexora::fuzzing` has one entry point per external decoder:
+  p2p messages, blocks (through full validation), snapshots, staking calls,
+  attestation packets and RPC transactions. `fuzz/` holds the cargo-fuzz
+  targets; `tests/fuzz_smoke.rs` runs seeds plus thousands of mutations on
+  every build.
 
 ---
 

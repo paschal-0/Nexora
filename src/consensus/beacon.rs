@@ -37,6 +37,12 @@ pub struct RandomnessBeacon {
 }
 
 impl RandomnessBeacon {
+    /// Hash of the beacon's state, as committed to by
+    /// `BlockHeader::consensus_root`.
+    pub fn commitment(&self) -> Hash {
+        Hash::compute(&bincode::serialize(self).expect("beacon serializes"))
+    }
+
     pub fn new(genesis_hash: &Hash) -> Self {
         let mut e = Encoder::new(domain::BEACON_GENESIS);
         e.hash(genesis_hash);

@@ -26,9 +26,13 @@ pub mod consensus;
 pub mod crypto;
 pub mod encoding;
 pub mod execution;
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod genesis;
 pub mod mempool;
 pub mod node;
+pub mod smt;
+pub mod snapshot;
 pub mod staking;
 pub mod state;
 pub mod storage;

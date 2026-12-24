@@ -11,3 +11,7 @@ operator_cidrs = ["203.0.113.7/32"]
 # Start small to check the pipeline end to end (4 VMs, one per cluster),
 # then raise to 4 per cluster (16 VMs) for the real devnet.
 validators_per_cluster = 1
+
+# Sentry architecture (P7): one sentry per validator; validators then take
+# p2p connections from their own sentries only.
+# sentries = true

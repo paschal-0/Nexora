@@ -9,6 +9,18 @@
 //! | `nexora_getValidators`     | none                    | `[ValidatorJson]`  |
 //! | `nexora_getAnchors`        | none                    | `[AnchorJson]`     |
 //! | `nexora_sendTransaction`   | `[TransactionJson]`     | tx hash `"0x…"`    |
+//! | `nexora_getSnapshots`      | none                    | `[SnapshotInfoJson]` |
+//! | `nexora_getSnapshotChunk`  | `[height, index]`       | chunk `"0x…"`      |
+//!
+//! Subscriptions, over WebSocket on the same port:
+//!
+//! | subscribe                    | notification       | unsubscribe                    | payload |
+//! |------------------------------|--------------------|--------------------------------|---------|
+//! | `nexora_subscribeNewHeads`   | `nexora_newHead`   | `nexora_unsubscribeNewHeads`   | [`HeadJson`], when the tip or finalized height moves |
+//! | `nexora_subscribeNewBlocks`  | `nexora_newBlock`  | `nexora_unsubscribeNewBlocks`  | [`BlockJson`], every block in order |
+//!
+//! A subscriber that falls more than [`EVENT_BUFFER`] events behind is
+//! dropped and should resubscribe.
 //!
 //! Hashes, addresses, keys and signatures are `0x` hex. Amounts are decimal
 //! strings in base units (1 NXR = 10^9).
@@ -18,6 +30,7 @@ use super::format::{
     parse_signature,
 };
 use super::network::TxGossip;
+use super::snapshots::SnapshotCache;
 use super::SharedChain;
 use crate::chain::Blockchain;
 use crate::execution::TransactionReceipt;
@@ -26,12 +39,21 @@ use crate::types::block::Block;
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
 use crate::types::validator::{PendingChange, ValidatorInfo, ValidatorStatus};
-use jsonrpsee::server::{Server, ServerHandle};
+use jsonrpsee::core::SubscriptionResult;
+use jsonrpsee::server::{PendingSubscriptionSink, Server, ServerHandle};
 use jsonrpsee::types::ErrorObjectOwned;
 use jsonrpsee::RpcModule;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+/// Events buffered per subscription before a slow subscriber is dropped.
+pub const EVENT_BUFFER: usize = 256;
+
+/// How often the chain is checked for new blocks to publish.
+const EVENT_POLL: Duration = Duration::from_millis(100);
 
 const INVALID_PARAMS: i32 = -32602;
 const CHAIN_ERROR: i32 = -32000;
@@ -171,6 +193,8 @@ pub struct BlockJson {
     pub timestamp: u64,
     pub parent_hash: String,
     pub state_root: String,
+    #[serde(default)]
+    pub consensus_root: String,
     pub tx_root: String,
     pub receipts_root: String,
     pub producer: String,
@@ -194,6 +218,7 @@ impl BlockJson {
             timestamp: h.timestamp,
             parent_hash: h.parent_hash.to_hex_0x(),
             state_root: h.state_root.to_hex_0x(),
+            consensus_root: h.consensus_root.to_hex_0x(),
             tx_root: h.tx_root.to_hex_0x(),
             receipts_root: h.receipts_root.to_hex_0x(),
             producer: h.producer.0.to_hex(),
@@ -343,31 +368,180 @@ fn block_json<S: Storage>(
     Ok(Some(BlockJson::new(&block, &receipts)))
 }
 
+fn head_json<S: Storage>(chain: &Blockchain<S>) -> HeadJson {
+    let tip = chain.tip();
+    HeadJson {
+        chain_id: chain.config.chain_id.clone(),
+        height: tip.header.height,
+        hash: tip.hash().to_hex_0x(),
+        slot: tip.header.slot,
+        epoch: tip.header.slot / chain.config.slots_per_epoch,
+        timestamp: tip.header.timestamp,
+        finalized_height: chain.finalized_height(),
+        mempool_size: chain.mempool.len(),
+        slot_duration_ms: chain.config.slot_duration_ms,
+        slots_per_epoch: chain.config.slots_per_epoch,
+    }
+}
+
+/// The feeds subscriptions draw from.
+#[derive(Clone)]
+pub struct ChainEvents {
+    heads: broadcast::Sender<Arc<HeadJson>>,
+    blocks: broadcast::Sender<Arc<BlockJson>>,
+}
+
+impl Default for ChainEvents {
+    fn default() -> Self {
+        ChainEvents {
+            heads: broadcast::channel(EVENT_BUFFER).0,
+            blocks: broadcast::channel(EVENT_BUFFER).0,
+        }
+    }
+}
+
+impl ChainEvents {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Watch `chain` and publish every new block and head until `stop`
+    /// resolves.
+    pub async fn publish<S>(
+        self,
+        chain: SharedChain<S>,
+        stop: impl std::future::Future<Output = ()>,
+    ) where
+        S: Storage + Send + 'static,
+    {
+        let (mut height, mut finalized) = {
+            let chain = lock(&chain);
+            (chain.height(), chain.finalized_height())
+        };
+        let mut ticker = tokio::time::interval(EVENT_POLL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                _ = &mut stop => return,
+                _ = ticker.tick() => {}
+            }
+            let (head, blocks) = {
+                let chain = lock(&chain);
+                if chain.height() == height && chain.finalized_height() == finalized {
+                    continue;
+                }
+                let mut blocks = Vec::new();
+                if self.blocks.receiver_count() > 0 && chain.height() > height {
+                    // After a long sync, only the most recent blocks.
+                    let first =
+                        (height + 1).max(chain.height().saturating_sub(EVENT_BUFFER as u64 - 1));
+                    for h in first..=chain.height() {
+                        let block = chain.block_by_height(h).ok().flatten();
+                        if let Ok(Some(json)) = block_json(&chain, block) {
+                            blocks.push(Arc::new(json));
+                        }
+                    }
+                }
+                height = chain.height();
+                finalized = chain.finalized_height();
+                (Arc::new(head_json(&chain)), blocks)
+            };
+            // Sending fails only when nobody is subscribed.
+            for block in blocks {
+                let _ = self.blocks.send(block);
+            }
+            let _ = self.heads.send(head);
+        }
+    }
+}
+
+/// Accept a subscription and forward `events` to it until either side ends.
+async fn forward<T: Serialize>(
+    pending: PendingSubscriptionSink,
+    mut events: broadcast::Receiver<Arc<T>>,
+) -> SubscriptionResult {
+    let sink = pending.accept().await?;
+    loop {
+        tokio::select! {
+            _ = sink.closed() => return Ok(()),
+            event = events.recv() => match event {
+                Ok(event) => {
+                    let message = serde_json::value::to_raw_value(&*event)?;
+                    if sink.send(message).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    return Err(format!("subscriber fell {n} events behind; resubscribe").into());
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            }
+        }
+    }
+}
+
 /// Build the RPC method table over a shared chain.
 /// `gossip`, when given, receives every transaction `nexora_sendTransaction`
 /// accepts, so the network service can forward it to peers.
-pub fn rpc_module<S>(chain: SharedChain<S>, gossip: Option<TxGossip>) -> RpcModule<SharedChain<S>>
+/// `snapshots` are served by `nexora_getSnapshots` and
+/// `nexora_getSnapshotChunk`.
+/// `events` feed the subscriptions.
+pub fn rpc_module<S>(
+    chain: SharedChain<S>,
+    gossip: Option<TxGossip>,
+    snapshots: SnapshotCache,
+    events: ChainEvents,
+) -> RpcModule<SharedChain<S>>
 where
     S: Storage + Send + 'static,
 {
     let mut module = RpcModule::new(chain);
 
+    let heads = events.heads.clone();
+    module
+        .register_subscription(
+            "nexora_subscribeNewHeads",
+            "nexora_newHead",
+            "nexora_unsubscribeNewHeads",
+            move |_, pending, _, _| forward(pending, heads.subscribe()),
+        )
+        .expect("unique method name");
+
+    let blocks = events.blocks.clone();
+    module
+        .register_subscription(
+            "nexora_subscribeNewBlocks",
+            "nexora_newBlock",
+            "nexora_unsubscribeNewBlocks",
+            move |_, pending, _, _| forward(pending, blocks.subscribe()),
+        )
+        .expect("unique method name");
+
+    let cache = snapshots.clone();
+    module
+        .register_method("nexora_getSnapshots", move |_, _, _| {
+            Ok::<_, ErrorObjectOwned>(cache.list())
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getSnapshotChunk", move |params, _, _| {
+            let (height, index): (u64, u64) = params.parse()?;
+            let snapshot = snapshots
+                .get(height)
+                .ok_or_else(|| chain_error(format!("no snapshot at height {height}")))?;
+            let chunk = usize::try_from(index)
+                .ok()
+                .and_then(|i| snapshot.chunk(i))
+                .ok_or_else(|| invalid_params("chunk index out of range"))?;
+            Ok::<_, ErrorObjectOwned>(hex0x(chunk))
+        })
+        .expect("unique method name");
+
     module
         .register_method("nexora_head", |_, chain, _| {
-            let chain = lock(chain);
-            let tip = chain.tip();
-            Ok::<_, ErrorObjectOwned>(HeadJson {
-                chain_id: chain.config.chain_id.clone(),
-                height: tip.header.height,
-                hash: tip.hash().to_hex_0x(),
-                slot: tip.header.slot,
-                epoch: tip.header.slot / chain.config.slots_per_epoch,
-                timestamp: tip.header.timestamp,
-                finalized_height: chain.finalized_height(),
-                mempool_size: chain.mempool.len(),
-                slot_duration_ms: chain.config.slot_duration_ms,
-                slots_per_epoch: chain.config.slots_per_epoch,
-            })
+            Ok::<_, ErrorObjectOwned>(head_json(&lock(chain)))
         })
         .expect("unique method name");
 
@@ -456,20 +630,27 @@ where
     module
 }
 
-/// Start the RPC server on `addr`. Returns the handle (dropping it does not
+/// Start the RPC server (HTTP and WebSocket) on `addr`. Returns the handle (dropping it does not
 /// stop the server; call `stop()`) and the bound address, which differs from
 /// `addr` when binding port 0.
 pub async fn start<S>(
     addr: SocketAddr,
     chain: SharedChain<S>,
     gossip: Option<TxGossip>,
+    snapshots: SnapshotCache,
 ) -> std::io::Result<(ServerHandle, SocketAddr)>
 where
     S: Storage + Send + 'static,
 {
+    // A snapshot chunk is 1 MiB, 2 MiB as hex: under the 10 MiB default
+    // response limit.
     let server = Server::builder().build(addr).await?;
     let local_addr = server.local_addr()?;
-    Ok((server.start(rpc_module(chain, gossip)), local_addr))
+    let events = ChainEvents::new();
+    let handle = server.start(rpc_module(chain.clone(), gossip, snapshots, events.clone()));
+    let stopped = handle.clone();
+    tokio::spawn(events.publish(chain, async move { stopped.stopped().await }));
+    Ok((handle, local_addr))
 }
 
 #[cfg(test)]

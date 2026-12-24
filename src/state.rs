@@ -1,54 +1,89 @@
-//! World state management for Nexora.
+//! World state: every account, in a sparse Merkle tree (`crate::smt`).
 //!
-//! Manages account states using an in-memory HashMap for V1.
-//! Will be replaced with a Merkle Patricia Trie backed by RocksDB in Phase 2.
+//! Each account sits at `state_key(address)` with value hash
+//! `H(address, account.state_hash())`; the state root is the tree's root. An
+//! update costs O(log n) hashing, and cloning the state is O(1) (the tree is
+//! persistent), so executing a block on a copy, keeping snapshots, and
+//! persisting only what changed ([`WorldState::diff`]) are all cheap.
 
 use crate::crypto::{Address, Hash};
 use crate::encoding::{domain, Encoder};
+use crate::smt::{Smt, SmtProof};
 use crate::types::account::Account;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// In-memory world state (V1 implementation).
-///
-/// Tracks all account balances, nonces, and contract state.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Where `address` lives in the state tree.
+pub fn state_key(address: &Address) -> Hash {
+    let mut e = Encoder::new(domain::STATE_KEY);
+    e.fixed(&address.0);
+    e.digest()
+}
+
+/// The leaf value hash committed for `address` holding `account`.
+pub fn account_leaf_hash(address: &Address, account: &Account) -> Hash {
+    let mut e = Encoder::new(domain::STATE_ROOT);
+    e.fixed(&address.0).hash(&account.state_hash());
+    e.digest()
+}
+
+/// The world state.
+#[derive(Debug, Clone, Default)]
 pub struct WorldState {
-    /// Account states keyed by address.
-    accounts: HashMap<Address, Account>,
+    tree: Smt<(Address, Account)>,
 }
 
 impl WorldState {
     /// Create an empty world state.
     pub fn new() -> Self {
-        WorldState {
-            accounts: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Create a world state with pre-funded genesis accounts.
     pub fn with_genesis_accounts(accounts: Vec<(Address, u128)>) -> Self {
         let mut state = Self::new();
         for (addr, balance) in accounts {
-            state.accounts.insert(addr, Account::new(balance));
+            state.set_account(addr, Account::new(balance));
         }
         state
     }
 
+    /// Build a state from a list of accounts (e.g. loaded from disk).
+    pub fn from_accounts(accounts: impl IntoIterator<Item = (Address, Account)>) -> Self {
+        // Empty accounts are not stored; a later entry for an address
+        // replaces an earlier one, as with repeated `set_account`.
+        let mut latest: std::collections::HashMap<Address, Account> = Default::default();
+        for (address, account) in accounts {
+            latest.insert(address, account);
+        }
+        let entries = latest
+            .into_iter()
+            .filter(|(_, account)| !account.is_empty())
+            .map(|(address, account)| {
+                let value_hash = account_leaf_hash(&address, &account);
+                (state_key(&address), (address, account), value_hash)
+            })
+            .collect();
+        WorldState {
+            tree: Smt::from_entries(entries),
+        }
+    }
+
     /// Get an account by address (returns empty account if not found).
     pub fn get_account(&self, address: &Address) -> Account {
-        self.accounts
-            .get(address)
-            .cloned()
+        self.tree
+            .get(&state_key(address))
+            .map(|(_, account)| account.clone())
             .unwrap_or_else(Account::empty)
     }
 
     /// Set an account state. Removes the account if it's empty.
     pub fn set_account(&mut self, address: Address, account: Account) {
+        let key = state_key(&address);
         if account.is_empty() {
-            self.accounts.remove(&address);
+            self.tree.remove(&key);
         } else {
-            self.accounts.insert(address, account);
+            let value_hash = account_leaf_hash(&address, &account);
+            self.tree.insert(key, (address, account), value_hash);
         }
     }
 
@@ -62,49 +97,75 @@ impl WorldState {
         self.get_account(address).nonce
     }
 
-    /// Compute the state root hash (simple hash of all sorted accounts for V1).
+    /// The state root: the root of the account tree (`ZERO` when empty).
     pub fn state_root(&self) -> Hash {
-        if self.accounts.is_empty() {
-            return Hash::ZERO;
-        }
+        self.tree.root()
+    }
 
-        // O(n) per call. To be replaced by an incremental sparse Merkle tree (P7).
-        let mut sorted_keys: Vec<&Address> = self.accounts.keys().collect();
-        sorted_keys.sort();
-
-        let mut e = Encoder::new(domain::STATE_ROOT);
-        e.u64(sorted_keys.len() as u64);
-        for key in sorted_keys {
-            e.fixed(&key.0).hash(&self.accounts[key].state_hash());
-        }
-        e.digest()
+    /// A proof of `address`'s account (or its absence) against the root.
+    pub fn proof(&self, address: &Address) -> SmtProof {
+        self.tree.proof(&state_key(address))
     }
 
     /// Total number of accounts in the state.
     pub fn account_count(&self) -> usize {
-        self.accounts.len()
+        self.tree.len()
     }
 
     /// Check whether an address exists in the state.
     pub fn exists(&self, address: &Address) -> bool {
-        self.accounts.contains_key(address)
+        self.tree.get(&state_key(address)).is_some()
     }
 
-    /// Return a deterministic snapshot of all non-empty accounts.
+    /// Every non-empty account, sorted by address.
     pub fn accounts(&self) -> Vec<(Address, Account)> {
         let mut accounts: Vec<(Address, Account)> = self
-            .accounts
-            .iter()
-            .map(|(address, account)| (*address, account.clone()))
+            .tree
+            .entries()
+            .into_iter()
+            .map(|(_, (address, account))| (*address, account.clone()))
             .collect();
         accounts.sort_by_key(|(address, _)| address.0);
         accounts
     }
+
+    /// Accounts that differ from `old`: the new account, or `None` if it was
+    /// removed. Costs time proportional to the changes, not the state.
+    pub fn diff(&self, old: &WorldState) -> Vec<(Address, Option<Account>)> {
+        self.tree
+            .diff(&old.tree)
+            .into_iter()
+            .map(|(key, value)| match value {
+                Some((address, account)) => (*address, Some(account.clone())),
+                None => {
+                    let (address, _) = old.tree.get(&key).expect("removed key was in old");
+                    (*address, None)
+                }
+            })
+            .collect()
+    }
 }
 
-impl Default for WorldState {
-    fn default() -> Self {
-        Self::new()
+/// Two states are equal when they hold the same accounts, which their roots
+/// commit to.
+impl PartialEq for WorldState {
+    fn eq(&self, other: &Self) -> bool {
+        self.tree.len() == other.tree.len() && self.state_root() == other.state_root()
+    }
+}
+
+impl Eq for WorldState {}
+
+impl Serialize for WorldState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.accounts().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WorldState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let accounts = Vec::<(Address, Account)>::deserialize(deserializer)?;
+        Ok(WorldState::from_accounts(accounts))
     }
 }
 
@@ -192,5 +253,81 @@ mod tests {
 
         state.set_account(addr, Account::empty());
         assert_eq!(state.account_count(), 0, "Empty accounts should be pruned");
+    }
+
+    #[test]
+    fn test_diff_and_proofs() {
+        let (a, b, c) = (test_addr(), test_addr(), test_addr());
+        let mut state = WorldState::with_genesis_accounts(vec![(a, 10), (b, 20)]);
+        let before = state.clone();
+        state.set_account(a, Account::new(11));
+        state.set_account(b, Account::empty());
+        state.set_account(c, Account::new(5));
+        let mut diff = state.diff(&before);
+        diff.sort_by_key(|(addr, _)| addr.0);
+        let mut expected = vec![
+            (a, Some(Account::new(11))),
+            (b, None),
+            (c, Some(Account::new(5))),
+        ];
+        expected.sort_by_key(|(addr, _)| addr.0);
+        assert_eq!(diff, expected);
+        assert_eq!(before.balance_of(&b), 20, "the clone kept its accounts");
+
+        let root = state.state_root();
+        let account = state.get_account(&a);
+        assert!(state.proof(&a).verify(
+            &root,
+            &state_key(&a),
+            Some(&account_leaf_hash(&a, &account))
+        ));
+        assert!(state.proof(&b).verify(&root, &state_key(&b), None));
+
+        let copy: WorldState = bincode::deserialize(&bincode::serialize(&state).unwrap()).unwrap();
+        assert_eq!(copy, state);
+        assert_eq!(copy.accounts(), state.accounts());
+    }
+
+    /// Rough throughput of the pieces snapshot sync is made of. Run with
+    /// `cargo test --release --lib state::tests::scale -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn scale() {
+        let n: u32 = std::env::var("NEXORA_SCALE_ACCOUNTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200_000);
+        let started = std::time::Instant::now();
+        let mut state = WorldState::new();
+        for i in 0..n {
+            let mut bytes = [0u8; 20];
+            bytes[..4].copy_from_slice(&i.to_be_bytes());
+            state.set_account(Address(bytes), Account::new(u128::from(i) + 1));
+        }
+        let root = state.state_root();
+        println!("{n} accounts inserted in {:?}", started.elapsed());
+
+        let started = std::time::Instant::now();
+        let bytes = bincode::serialize(&state).unwrap();
+        println!("encoded {} bytes in {:?}", bytes.len(), started.elapsed());
+        let started = std::time::Instant::now();
+        let decoded: WorldState = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(decoded.state_root(), root);
+        println!("decoded and rebuilt the tree in {:?}", started.elapsed());
+
+        let started = std::time::Instant::now();
+        let mut next = state.clone();
+        for i in 0..1_000u32 {
+            let mut bytes = [0u8; 20];
+            bytes[..4].copy_from_slice(&(i * 97).to_be_bytes());
+            next.set_account(Address(bytes), Account::new(7));
+        }
+        let _ = next.state_root();
+        let diff = next.diff(&state);
+        println!(
+            "1000 updates + root + diff ({}) in {:?}",
+            diff.len(),
+            started.elapsed()
+        );
     }
 }
