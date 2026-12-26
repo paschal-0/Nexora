@@ -208,6 +208,40 @@ To move a validator: stop the old node and make sure it stays stopped
 machine before starting it. Without the file, the new node waits its watch
 period first. That is safe, but it costs a few blocks of rewards.
 
+**Remote signer (optional):** the validator key can live in a separate
+`nexora signer` process, on a machine that accepts no inbound connections,
+instead of on the node. The signer dials the node. Both sides check who the
+other is: the node accepts only a signer holding `--signer-key`, and the
+signer serves only the node whose p2p peer id it was given. The link is
+encrypted (Noise). The double-sign guard and `sign_state.json` move to the
+signer.
+
+1. On the node, print its peer id: `nexora peer-id --data-dir <node data dir>`.
+2. Start the node without `--validator-key`:
+   `nexora --remote-signer 10.0.0.5:26659 --signer-key 0x<validator public key> …`.
+   Listen on a private interface or on 127.0.0.1, never on the internet.
+   The node waits until a signer connects, and logs what to run.
+3. On the signer machine:
+   `nexora signer --key validator.key --chain-id <chain id> --node 10.0.0.5:26659 --node-peer-id 12D3KooW… --data-dir /var/lib/nexora-signer`.
+   When you move an existing validator to a signer, copy its
+   `sign_state.json` into the signer's `--data-dir` first.
+
+If the signer goes away, the node keeps following the chain but signs
+nothing. That counts as downtime, as with a stopped validator. When the
+signer comes back it reconnects within a second, and signing resumes.
+Keep the signer close to the node: attestation answers are signed by the
+signer too, and anchors allow about 45 ms in total, so an extra network hop
+of more than a few milliseconds can cost you attestations. Refused or
+failed signing attempts count in `nexora_sign_refusals_total`, retries
+included.
+
+The signer protects the key, not the node: it refuses to sign anything that
+would double-sign, and anything for another chain or another producer. It
+does not re-execute blocks, so it trusts the node for block contents. A
+compromised node can still make you propose an invalid block (for example
+one with a bad activity proof), and that can be slashed. Secure the node as
+well.
+
 **Peers:** the node finds peers on its own (Kademlia), starting from the
 `--peer` addresses, and keeps up to `--max-peers` (default 50) connections
 each way. Peers that flood requests or send invalid messages are banned for

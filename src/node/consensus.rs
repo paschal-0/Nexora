@@ -32,7 +32,7 @@ use crate::consensus::Vote;
 use crate::crypto::{Hash, PrivateKey, PublicKey, Signature};
 use crate::node::metrics::{FinalizedBlock, Metrics};
 use crate::node::runtime::SharedChain;
-use crate::node::signguard::{SignGuard, Step};
+use crate::signer::{GuardStatus, LocalSigner, Observation, SignRequest, Signed, Signer};
 use crate::storage::Storage;
 use crate::types::block::{Block, CommitInfo};
 use crate::types::transaction::SignedTransaction;
@@ -196,11 +196,72 @@ impl<S: Storage + Send + 'static> ProposerSchedule for PoraSchedule<S> {
     }
 }
 
+/// How often a refused signature is retried while its round lasts.
+const SIGN_RETRY_MS: u64 = 250;
+
+/// Logs and counts what the signer refuses (the machine just sits those
+/// steps out).
+struct Reporting {
+    inner: Arc<dyn Signer>,
+    metrics: Arc<Metrics>,
+    /// The last refusal logged, and when: a signer that is down refuses
+    /// every step, which is worth one line every few seconds, not each.
+    last_logged: Mutex<Option<(String, std::time::Instant)>>,
+}
+
+impl Reporting {
+    fn log_refusal(&self, request: &SignRequest, reason: &str) {
+        let mut last = self.last_logged.lock().unwrap_or_else(|e| e.into_inner());
+        let repeat = last.as_ref().is_some_and(|(r, at)| {
+            r == reason && at.elapsed() < std::time::Duration::from_secs(10)
+        });
+        if !repeat {
+            log::warn!("not signing {}: {reason}", describe(request));
+            *last = Some((reason.to_string(), std::time::Instant::now()));
+        }
+    }
+}
+
+impl Signer for Reporting {
+    fn public_key(&self) -> PublicKey {
+        self.inner.public_key()
+    }
+
+    fn sign(&self, request: &SignRequest) -> Result<Signed, String> {
+        self.inner.sign(request).inspect_err(|reason| {
+            self.log_refusal(request, reason);
+            self.metrics.sign_refused();
+        })
+    }
+
+    fn observe(&self, observation: &Observation) -> Result<GuardStatus, String> {
+        self.inner.observe(observation)
+    }
+}
+
+fn describe(request: &SignRequest) -> String {
+    match request {
+        SignRequest::Proposal { height, round, .. } => {
+            format!("proposal at height {height} round {round}")
+        }
+        SignRequest::Vote {
+            vote_type,
+            height,
+            round,
+            ..
+        } => format!("{vote_type:?} at height {height} round {round}"),
+        SignRequest::Header(header) => format!("block header at height {}", header.height),
+        SignRequest::Vrf { slot, .. } => format!("VRF proof for slot {slot}"),
+        SignRequest::Attestation { epoch, .. } => format!("attestation answer (epoch {epoch})"),
+    }
+}
+
 // ── Driver ──────────────────────────────────────────────────────────────────
 
 pub struct Driver<S: Storage, P> {
     chain: SharedChain<S>,
-    key: Option<PrivateKey>,
+    /// Signs with our validator key: in this process or a remote signer.
+    signer: Option<Arc<dyn Signer>>,
     machine: ConsensusState,
     config: DriverConfig,
 
@@ -241,9 +302,13 @@ pub struct Driver<S: Storage, P> {
     relayed_height: u64,
     /// Our validator id, if we hold a key.
     me: Option<ValidatorId>,
-    /// Double-sign protection for our votes and proposals, shared with the
-    /// machine's sign gate.
-    guard: Option<Arc<Mutex<SignGuard>>>,
+    /// The double-sign guard's state, as the signer last reported it.
+    guard_status: GuardStatus,
+    /// A block we failed to build for our own proposal, `(height, round)`.
+    value_wanted: Option<(u64, u32)>,
+    /// When to retry what the signer refused (a proposal block, or the
+    /// machine's unsigned step); `None` when nothing waits or at once.
+    retry_at: Option<u64>,
 }
 
 impl<S, P> Driver<S, P>
@@ -254,21 +319,44 @@ where
     /// `key` is our validator key, or `None` for a node that follows
     /// consensus without voting.
     pub fn new(chain: SharedChain<S>, key: Option<PrivateKey>, config: DriverConfig) -> Self {
+        let chain_id = config.consensus.chain_id.clone();
+        let signer =
+            key.map(|key| Arc::new(LocalSigner::in_memory(key, &chain_id)) as Arc<dyn Signer>);
+        Self::with_signer(chain, signer, config)
+    }
+
+    /// `signer` signs with our validator key (`None` for an observer). It
+    /// guards against double signing itself (see `crate::signer`).
+    pub fn with_signer(
+        chain: SharedChain<S>,
+        signer: Option<Arc<dyn Signer>>,
+        config: DriverConfig,
+    ) -> Self {
         let schedule = PoraSchedule {
             chain: chain.clone(),
             cache: Mutex::new((0, HashMap::new())),
         };
-        let me = key.as_ref().map(|k| {
-            ValidatorId::from_address(crate::crypto::Address::from_public_key(&k.public_key()))
+        let metrics = Arc::new(Metrics::new());
+        let me = signer.as_ref().map(|s| s.validator_id());
+        let signer = signer.map(|inner| {
+            Arc::new(Reporting {
+                inner,
+                metrics: metrics.clone(),
+                last_logged: Mutex::new(None),
+            }) as Arc<dyn Signer>
         });
-        let machine = ConsensusState::new(
+        let guard_status = signer
+            .as_ref()
+            .and_then(|s| s.observe(&Observation::Status).ok())
+            .unwrap_or_default();
+        let machine = ConsensusState::with_signer(
             config.consensus.clone(),
-            key.clone(),
+            signer.clone(),
             std::sync::Arc::new(schedule),
         );
-        let mut driver = Driver {
+        Driver {
             chain,
-            key,
+            signer,
             machine,
             config,
             blocks: HashMap::new(),
@@ -288,59 +376,64 @@ where
             sync_gaps: HashMap::new(),
             sync_stuck_warned: 0,
             outbox: Vec::new(),
-            metrics: Arc::new(Metrics::new()),
+            metrics,
             relayed: HashSet::new(),
             relayed_height: 0,
             me,
-            guard: None,
-        };
-        if let Some(me) = me {
-            driver.install_guard(SignGuard::in_memory(me));
-        }
-        driver
-    }
-
-    /// Guard our signatures with `guard` (by default an in-memory one).
-    /// Ignored for a node without a key.
-    pub fn set_sign_guard(&mut self, guard: SignGuard) {
-        if self.me.is_some() {
-            self.install_guard(guard);
+            guard_status,
+            value_wanted: None,
+            retry_at: None,
         }
     }
 
-    /// Make `guard` the machine's sign gate: it is asked before anything is
-    /// signed with our key, and a refused step is sat out.
-    fn install_guard(&mut self, guard: SignGuard) {
-        let guard = Arc::new(Mutex::new(guard));
-        let gate = guard.clone();
-        let metrics = self.metrics.clone();
-        self.machine
-            .set_sign_gate(Box::new(move |height, round, vote, hash| {
-                let step = vote.map_or(Step::Propose, Step::from);
-                let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-                match guard.approve(height, round, step, hash) {
-                    Ok(()) => true,
-                    Err(reason) => {
-                        log::warn!(
-                            "not signing {step:?} at height {height} round {round}: {reason}"
-                        );
-                        metrics.sign_refused();
-                        false
-                    }
-                }
-            }));
-        self.guard = Some(guard);
+    /// Whether a refused signature waits to be retried.
+    fn signing_pending(&self) -> bool {
+        let wanted = self
+            .value_wanted
+            .is_some_and(|w| w == (self.machine.height(), self.machine.round()));
+        wanted || self.machine.has_unsigned()
     }
 
-    fn sign_guard(&self) -> Option<MutexGuard<'_, SignGuard>> {
-        self.guard
-            .as_ref()
-            .map(|g| g.lock().unwrap_or_else(|e| e.into_inner()))
+    /// Retry what the signer refused, while it is still for the current
+    /// round. Without this, a validator whose signer blinked would sit the
+    /// round out, and a lone validator would stall for good.
+    fn retry_signing(&mut self, now: u64) {
+        if !self.signing_pending() {
+            self.value_wanted = None;
+            self.retry_at = None;
+            return;
+        }
+        if self.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        if let Some((height, round)) = self.value_wanted.take() {
+            if (height, round) == (self.machine.height(), self.machine.round()) {
+                self.run_actions(now, vec![Action::RequestValue { height, round }]);
+            }
+        }
+        if self.machine.has_unsigned() {
+            self.step(now, Event::RetrySigning);
+        }
+        self.retry_at = self.signing_pending().then_some(now + SIGN_RETRY_MS);
     }
 
-    /// Whether our signing is held back by the sign guard.
+    /// Whether our signing is held back by the double-sign guard.
     pub fn signing_paused(&self) -> bool {
-        self.sign_guard().is_some_and(|g| g.paused())
+        self.guard_status.paused
+    }
+
+    /// Tell the double-sign guard what we saw, and keep its status.
+    fn tell_guard(&mut self, observation: Observation) {
+        let Some(signer) = &self.signer else { return };
+        match signer.observe(&observation) {
+            Ok(status) => {
+                if let Some(alert) = &status.alert {
+                    log::error!("{alert}: is this validator running somewhere else?");
+                }
+                self.guard_status = status;
+            }
+            Err(err) => log::warn!("cannot reach the signer: {err}"),
+        }
     }
 
     /// What this driver records for Prometheus.
@@ -374,7 +467,8 @@ where
     /// The earliest time `tick` has work to do.
     pub fn next_wakeup(&self) -> u64 {
         let timer = self.timers.peek().map(|Reverse((at, _, _))| *at);
-        [timer, self.next_height_at, Some(self.next_gossip)]
+        let retry = self.signing_pending().then_some(self.retry_at.unwrap_or(0));
+        [timer, self.next_height_at, Some(self.next_gossip), retry]
             .into_iter()
             .flatten()
             .min()
@@ -424,6 +518,7 @@ where
             self.gossip();
             self.next_gossip = now + self.config.gossip_interval_ms;
         }
+        self.retry_signing(now);
         self.maybe_sync(now);
     }
 
@@ -453,12 +548,12 @@ where
             }
             NetMessage::Vote(vote) => {
                 if Some(vote.validator) == self.me {
-                    self.observe_own(
-                        vote.height,
-                        vote.round,
-                        vote.vote_type.into(),
-                        vote.block_hash,
-                    );
+                    self.tell_guard(Observation::OwnVote {
+                        height: vote.height,
+                        round: vote.round,
+                        vote_type: vote.vote_type,
+                        block_hash: vote.block_hash,
+                    });
                 }
                 if vote.height != self.lock().height() + 1 {
                     // Votes for other heights can only be checked against
@@ -629,7 +724,12 @@ where
 
     fn step(&mut self, now: u64, event: Event) {
         self.refresh_watch();
-        let mut work: std::collections::VecDeque<Action> = self.machine.step(now, event).into();
+        let actions = self.machine.step(now, event);
+        self.run_actions(now, actions);
+    }
+
+    fn run_actions(&mut self, now: u64, actions: Vec<Action>) {
+        let mut work: std::collections::VecDeque<Action> = actions.into();
         while let Some(action) = work.pop_front() {
             match action {
                 Action::Broadcast(Message::Vote(vote)) => {
@@ -647,8 +747,10 @@ where
                     self.outbox.push(Outbound::Broadcast(msg));
                 }
                 Action::RequestValue { height, round } => {
-                    let Some(key) = &self.key else { continue };
-                    let built = self.lock().propose_block(key, round, now);
+                    let Some(signer) = self.signer.clone() else {
+                        continue;
+                    };
+                    let built = self.lock().propose_block_with(&*signer, round, now);
                     match built {
                         Ok(block) => {
                             let block_hash = block.hash();
@@ -667,7 +769,12 @@ where
                                 },
                             ));
                         }
-                        Err(err) => log::warn!("cannot propose at round {round}: {err}"),
+                        Err(err) => {
+                            log::warn!("cannot propose at round {round}: {err}");
+                            // Retried while the round lasts (the signer may
+                            // be back in a moment).
+                            self.value_wanted = Some((height, round));
+                        }
                     }
                 }
                 Action::SetTimer { timeout, after_ms } => {
@@ -745,16 +852,19 @@ where
             log::warn!("refusing block {height}: {err}");
             return false;
         }
-        let seen = self.me.is_some().then(|| commit.clone());
+        let seen = self.me.map(|me| Observation::Finalized {
+            height: commit.height,
+            round: commit.round,
+            block_hash: commit.block_hash,
+            signed_by_us: commit.signatures.iter().any(|s| s.validator == me),
+        });
         if let Err(err) = chain.record_commit(commit) {
             log::error!("block {height} applied but its commit was refused: {err}");
             return false;
         }
         drop(chain);
-        if let (Some(mut guard), Some(commit)) = (self.sign_guard(), seen) {
-            if let Some(reason) = guard.finalized(&commit) {
-                log::error!("{reason}: is this validator running somewhere else?");
-            }
+        if let Some(observation) = seen {
+            self.tell_guard(observation);
         }
         self.metrics.block_finalized(now, &finalized);
         log::info!("finalized height {height} (round {round}, {txs} txs)");
@@ -818,11 +928,8 @@ where
 
     /// Stop watching for another instance of our key once that is pointless.
     fn refresh_watch(&mut self) {
-        let watching = self.sign_guard().is_some_and(|g| g.watching());
-        if watching && self.nothing_to_watch() {
-            if let Some(mut guard) = self.sign_guard() {
-                guard.skip_watch();
-            }
+        if self.guard_status.watching && self.nothing_to_watch() {
+            self.tell_guard(Observation::SkipWatch);
         }
     }
 
@@ -850,15 +957,6 @@ where
             return true;
         }
         false
-    }
-
-    /// A vote under our key arrived from the network.
-    fn observe_own(&mut self, height: u64, round: u32, step: Step, hash: Hash) {
-        if let Some(mut guard) = self.sign_guard() {
-            if let Some(reason) = guard.observe(height, round, step, hash) {
-                log::error!("{reason}: is this validator running somewhere else?");
-            }
-        }
     }
 
     /// Accept a correctly signed vote by a known validator, reject a forged

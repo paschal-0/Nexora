@@ -173,7 +173,7 @@ async fn responder(k: &PrivateKey, chain_id: &str, delay_ms: u64) -> String {
     let anchors: Vec<_> = (0..ANCHORS).map(|i| anchor_key(i).public_key()).collect();
     let config = ResponderConfig {
         chain_id: chain_id.to_string(),
-        key: k.clone(),
+        signer: std::sync::Arc::new(nexora::signer::LocalSigner::unguarded(k.clone(), chain_id)),
         max_per_second: 1_000,
         delay: Duration::from_millis(delay_ms),
     };

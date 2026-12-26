@@ -51,6 +51,7 @@ use crate::encoding::{domain, Encoder};
 use crate::execution::{ExecutionEngine, TransactionReceipt};
 use crate::genesis::GenesisConfig;
 use crate::mempool::Mempool;
+use crate::signer::{LocalSigner, SignRequest, Signer};
 use crate::snapshot::{self, Snapshot};
 use crate::staking::{self, staking_address, StakingContext};
 use crate::state::WorldState;
@@ -736,8 +737,23 @@ impl<S: Storage> Blockchain<S> {
         round: u32,
         now_ms: u64,
     ) -> Result<Block, String> {
+        self.propose_block_with(&self.tool_signer(producer_key), round, now_ms)
+    }
+
+    /// `propose_block`, signing through `signer`.
+    pub fn propose_block_with(
+        &self,
+        signer: &dyn Signer,
+        round: u32,
+        now_ms: u64,
+    ) -> Result<Block, String> {
         let timestamp = now_ms.max(self.tip().header.timestamp + 1);
-        self.produce_block(producer_key, self.slot_for_round(round), timestamp)
+        self.produce_block_with(signer, self.slot_for_round(round), timestamp)
+    }
+
+    /// A signer for tools and tests that hold the key themselves.
+    fn tool_signer(&self, key: &PrivateKey) -> LocalSigner {
+        LocalSigner::unguarded(key.clone(), &self.config.chain_id)
     }
 
     /// Build a block for the wall-clock slot containing `timestamp`.
@@ -759,7 +775,18 @@ impl<S: Storage> Blockchain<S> {
         slot: u64,
         timestamp: u64,
     ) -> Result<Block, String> {
-        let producer = ValidatorId::of(&producer_key.public_key());
+        self.produce_block_with(&self.tool_signer(producer_key), slot, timestamp)
+    }
+
+    /// `produce_block`, with the VRF proof and the header signature made by
+    /// `signer`.
+    pub fn produce_block_with(
+        &self,
+        signer: &dyn Signer,
+        slot: u64,
+        timestamp: u64,
+    ) -> Result<Block, String> {
+        let producer = signer.validator_id();
         let height = self.height() + 1;
         if timestamp <= self.tip().header.timestamp {
             return Err("Timestamp is not after the tip's timestamp".to_string());
@@ -792,11 +819,7 @@ impl<S: Storage> Blockchain<S> {
             .collect();
         let evidence = self.evidence_for_block(&view, height);
 
-        let (vrf_out, vrf_proof) = producer_key.vrf_key().prove(&vrf_input(
-            &self.config.chain_id,
-            slot,
-            &view.beacon.randomness(),
-        ));
+        let (vrf_out, vrf_proof) = signer.vrf(slot, view.beacon.randomness())?;
         let execution = self.execute(
             &view,
             slot,
@@ -846,7 +869,7 @@ impl<S: Storage> Blockchain<S> {
             },
             signature: Signature::zero(),
         };
-        header.signature = producer_key.sign(&header.signable_bytes());
+        header.signature = signer.signature(&SignRequest::Header(Box::new(header.clone())))?;
 
         Ok(Block {
             header,

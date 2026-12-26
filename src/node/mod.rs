@@ -18,6 +18,7 @@ pub mod gentx;
 pub mod metrics;
 pub mod network;
 pub mod pruner;
+pub mod remote_signer;
 pub mod rpc;
 mod runtime;
 pub mod signguard;

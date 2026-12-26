@@ -18,6 +18,7 @@
 
 use crate::attestation::challenge_message;
 use crate::crypto::{PrivateKey, PublicKey, Signature};
+use crate::signer::{SignRequest, Signer};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -92,7 +93,8 @@ impl Answer {
 /// How a validator node answers challenges.
 pub struct ResponderConfig {
     pub chain_id: String,
-    pub key: PrivateKey,
+    /// Signs the answers with our consensus key.
+    pub signer: Arc<dyn Signer>,
     /// Most answers per second (beyond it challenges are dropped).
     pub max_per_second: u32,
     /// Extra delay before each answer. Zero in production; tests use it to
@@ -126,16 +128,22 @@ where
             continue;
         }
         answered += 1;
-        let message = challenge_message(
-            &config.chain_id,
-            &challenge.anchor,
-            challenge.epoch,
-            &challenge.nonce,
-        );
+        let request = SignRequest::Attestation {
+            anchor: challenge.anchor,
+            epoch: challenge.epoch,
+            nonce: challenge.nonce,
+        };
+        let signature = match config.signer.signature(&request) {
+            Ok(signature) => signature,
+            Err(err) => {
+                log::warn!("cannot answer an attestation challenge: {err}");
+                continue;
+            }
+        };
         let answer = Answer {
             nonce: challenge.nonce,
-            validator: config.key.public_key(),
-            signature: config.key.sign(&message),
+            validator: config.signer.public_key(),
+            signature,
         }
         .encode();
         if config.delay.is_zero() {
@@ -363,7 +371,7 @@ mod tests {
         let addr = socket.local_addr().unwrap();
         let config = ResponderConfig {
             chain_id: "c".into(),
-            key: key(5),
+            signer: Arc::new(crate::signer::LocalSigner::unguarded(key(5), "c")),
             max_per_second: 1_000,
             delay: Duration::from_millis(delay_ms),
         };

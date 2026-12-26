@@ -29,6 +29,7 @@ use crate::crypto::hash::Hash;
 use crate::crypto::keys::{PrivateKey, PublicKey, Signature};
 use crate::crypto::Address;
 use crate::encoding::{domain, Encoder};
+use crate::signer::{LocalSigner, SignRequest, Signer};
 use crate::types::block::{CommitInfo, CommitSignature};
 use crate::types::validator::ValidatorId;
 use crate::validators::ValidatorSet;
@@ -322,6 +323,25 @@ pub enum Event {
     /// it to a node that fell behind. The caller has verified its signatures;
     /// the machine checks the signers hold a quorum, then decides.
     Commit(CommitInfo),
+    /// Try again to sign what the signer refused earlier in this round
+    /// (see [`ConsensusState::has_unsigned`]).
+    RetrySigning,
+}
+
+/// A proposal or vote we meant to send in the current round but could not
+/// sign (the signer was unreachable, or the double-sign guard still held
+/// back). Without a retry a lone validator would wait forever for votes
+/// that never come, its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unsigned {
+    Proposal {
+        block_hash: Hash,
+        pol_round: Option<u32>,
+    },
+    Vote {
+        kind: VoteType,
+        block_hash: Hash,
+    },
 }
 
 /// Outputs of the state machine, to be carried out in order.
@@ -460,18 +480,15 @@ impl RoundVotes {
     }
 }
 
-/// Asked before this node signs anything: `(height, round, vote, block)`,
-/// where `vote` is `None` for a proposal. Refused, the node sits that step
-/// out as if it had no key: nothing is signed, sent or counted.
-pub type SignGate = Box<dyn FnMut(u64, u32, Option<VoteType>, Hash) -> bool + Send>;
-
 /// One node's Tendermint state.
 pub struct ConsensusState {
     config: ConsensusConfig,
-    key: Option<PrivateKey>,
+    /// Signs our proposals and votes. A refusal (the double-sign guard, an
+    /// unreachable remote signer) makes us sit that step out, as if we had
+    /// no key: nothing is signed, sent or counted.
+    signer: Option<Arc<dyn Signer>>,
     me: Option<ValidatorId>,
     schedule: Arc<dyn ProposerSchedule>,
-    gate: Option<SignGate>,
 
     voters: VoterSet,
     height: u64,
@@ -497,6 +514,8 @@ pub struct ConsensusState {
 
     /// Next-height messages, replayed on `NewHeight`.
     future: Vec<Event>,
+    /// What we could not sign in the current round, to retry.
+    unsigned: Option<Unsigned>,
     /// `(validator, round, kind)` already reported as equivocating.
     reported: BTreeSet<(ValidatorId, u32, u8)>,
 }
@@ -523,13 +542,23 @@ impl ConsensusState {
         key: Option<PrivateKey>,
         schedule: Arc<dyn ProposerSchedule>,
     ) -> Self {
-        let me = key.as_ref().map(validator_id);
+        let signer = key
+            .map(|key| Arc::new(LocalSigner::unguarded(key, &config.chain_id)) as Arc<dyn Signer>);
+        Self::with_signer(config, signer, schedule)
+    }
+
+    /// `signer` is `None` for a non-validating observer.
+    pub fn with_signer(
+        config: ConsensusConfig,
+        signer: Option<Arc<dyn Signer>>,
+        schedule: Arc<dyn ProposerSchedule>,
+    ) -> Self {
+        let me = signer.as_ref().map(|s| s.validator_id());
         ConsensusState {
             config,
-            key,
+            signer,
             me,
             schedule,
-            gate: None,
             voters: VoterSet::default(),
             height: 0,
             round: 0,
@@ -545,20 +574,15 @@ impl ConsensusState {
             precommit_timer_set: false,
             polka_handled: false,
             future: Vec::new(),
+            unsigned: None,
             reported: BTreeSet::new(),
         }
     }
 
-    /// Ask `gate` before every signature from now on.
-    pub fn set_sign_gate(&mut self, gate: SignGate) {
-        self.gate = Some(gate);
-    }
-
-    fn may_sign(&mut self, vote: Option<VoteType>, block_hash: Hash) -> bool {
-        let (height, round) = (self.height, self.round);
-        self.gate
-            .as_mut()
-            .is_none_or(|gate| gate(height, round, vote, block_hash))
+    /// Whether something we meant to sign this round was refused and waits
+    /// for `Event::RetrySigning`.
+    pub fn has_unsigned(&self) -> bool {
+        self.unsigned.is_some()
     }
 
     pub fn height(&self) -> u64 {
@@ -657,6 +681,16 @@ impl ConsensusState {
                 prevotes,
             } => self.on_polka(proposal, valid, prevotes, &mut out),
             Event::Commit(commit) => self.on_commit_certificate(commit, &mut out),
+            Event::RetrySigning => match self.unsigned.take() {
+                Some(Unsigned::Proposal {
+                    block_hash,
+                    pol_round,
+                }) => self.send_proposal(now, block_hash, pol_round, &mut out),
+                Some(Unsigned::Vote { kind, block_hash }) => {
+                    self.cast_vote(now, kind, block_hash, &mut out)
+                }
+                None => {}
+            },
         }
         self.run_rules(now, &mut out);
         out
@@ -902,6 +936,7 @@ impl ConsensusState {
     fn start_round(&mut self, now: u64, round: u32, out: &mut Vec<Action>) {
         self.round = round;
         self.step = Step::Propose;
+        self.unsigned = None;
         self.awaiting_value = false;
         self.prevote_timer_set = false;
         self.precommit_timer_set = false;
@@ -944,38 +979,63 @@ impl ConsensusState {
         pol_round: Option<u32>,
         out: &mut Vec<Action>,
     ) {
-        if self.key.is_none() || !self.may_sign(None, block_hash) {
+        let (Some(signer), Some(me)) = (&self.signer, self.me) else {
             return;
-        }
-        let Some(key) = &self.key else { return };
-        let proposal = Proposal::sign(
-            key,
-            &self.config.chain_id,
-            self.height,
-            self.round,
+        };
+        let request = SignRequest::Proposal {
+            height: self.height,
+            round: self.round,
             block_hash,
             pol_round,
-            now,
-        );
+            timestamp: now,
+        };
+        let Ok(signature) = signer.signature(&request) else {
+            self.unsigned = Some(Unsigned::Proposal {
+                block_hash,
+                pol_round,
+            });
+            return;
+        };
+        let proposal = Proposal {
+            height: self.height,
+            round: self.round,
+            block_hash,
+            pol_round,
+            proposer: me,
+            timestamp: now,
+            signature,
+        };
         self.on_proposal(proposal.clone(), true, out);
         out.push(Action::Broadcast(Message::Proposal(proposal)));
     }
 
     fn cast_vote(&mut self, now: u64, kind: VoteType, block_hash: Hash, out: &mut Vec<Action>) {
-        let Some(me) = self.me else { return };
-        if !self.voters.contains(&me) || !self.may_sign(Some(kind), block_hash) {
+        let (Some(signer), Some(me)) = (&self.signer, self.me) else {
+            return;
+        };
+        if !self.voters.contains(&me) {
             return;
         }
-        let Some(key) = &self.key else { return };
-        let vote = Vote::sign(
-            key,
-            &self.config.chain_id,
-            kind,
-            self.height,
-            self.round,
+        let request = SignRequest::Vote {
+            vote_type: kind,
+            height: self.height,
+            round: self.round,
             block_hash,
-            now,
-        );
+            timestamp: now,
+        };
+        let Ok(signature) = signer.signature(&request) else {
+            self.unsigned = Some(Unsigned::Vote { kind, block_hash });
+            return;
+        };
+        let vote = Vote {
+            vote_type: kind,
+            height: self.height,
+            round: self.round,
+            block_hash,
+            validator: me,
+            signature,
+            timestamp: now,
+        };
         self.on_vote(vote.clone(), out);
         out.push(Action::Broadcast(Message::Vote(vote)));
     }

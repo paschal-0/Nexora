@@ -253,13 +253,20 @@ impl SignGuard {
     /// our signature restarts the wait; a clean one counts down.
     pub fn finalized(&mut self, commit: &CommitInfo) -> Option<String> {
         let signed_by_us = commit.signatures.iter().any(|s| s.validator == self.me);
+        self.finalized_block(commit.height, commit.round, commit.block_hash, signed_by_us)
+    }
+
+    /// `finalized` from the parts of the commit it needs (what a remote
+    /// signer is told).
+    pub fn finalized_block(
+        &mut self,
+        height: u64,
+        round: u32,
+        block_hash: Hash,
+        signed_by_us: bool,
+    ) -> Option<String> {
         if signed_by_us {
-            return self.observe(
-                commit.height,
-                commit.round,
-                Step::Precommit,
-                commit.block_hash,
-            );
+            return self.observe(height, round, Step::Precommit, block_hash);
         }
         self.watch_left = self.watch_left.saturating_sub(1);
         None

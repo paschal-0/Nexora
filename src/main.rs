@@ -34,12 +34,14 @@ use nexora::node::format::{
     format_nxr, hex0x, load_private_key, parse_address, parse_nxr, parse_private_key,
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
+use nexora::node::remote_signer::{self, RemoteSigner, RemoteSignerConfig, SignerConfig};
 use nexora::node::rpc::{HeadJson, ValidatorJson};
 use nexora::node::signguard::{SignGuard, DEFAULT_CHECK_BLOCKS};
 use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
 };
+use nexora::signer::{LocalSigner, Signer};
 use nexora::staking::{staking_address, StakingCall};
 use nexora::storage::{RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
@@ -83,6 +85,16 @@ struct RunArgs {
     /// File holding this node's validator key (32-byte hex seed).
     #[arg(long)]
     validator_key: Option<PathBuf>,
+
+    /// Keep the validator key in a separate `nexora signer` process instead:
+    /// listen for it on this address (e.g. 127.0.0.1:26659, or a private
+    /// interface the signer's machine can reach). Needs --signer-key.
+    #[arg(long, requires = "signer_key", conflicts_with_all = ["validator_key", "dev"])]
+    remote_signer: Option<SocketAddr>,
+
+    /// The validator public key (0x…) the remote signer must hold.
+    #[arg(long, requires = "remote_signer")]
+    signer_key: Option<String>,
 
     /// JSON-RPC listen address.
     #[arg(long, default_value = "127.0.0.1:8545")]
@@ -227,6 +239,31 @@ enum Command {
         /// Fee cap per gas, in base units; 0 takes the node's suggestion (nexora_suggestFee).
         #[arg(long, default_value_t = 0)]
         gas_price: u64,
+    },
+    /// Hold a validator key for a node started with --remote-signer: dial
+    /// the node, check it is the node you trust, and sign what it asks,
+    /// behind the double-sign guard.
+    Signer {
+        /// The validator key: a 32-byte hex seed, or a file containing one.
+        #[arg(long)]
+        key: String,
+        /// The chain to sign for (its chain id).
+        #[arg(long)]
+        chain_id: String,
+        /// The node's --remote-signer address, host:port.
+        #[arg(long)]
+        node: String,
+        /// The node's p2p peer id (`nexora peer-id` on the node). The signer
+        /// serves only that node.
+        #[arg(long)]
+        node_peer_id: String,
+        /// Where the double-sign guard keeps sign_state.json.
+        #[arg(long, default_value = ".nexora-signer")]
+        data_dir: PathBuf,
+        /// Blocks to watch for another instance before the first signature,
+        /// when there is no sign_state.json yet (0 disables).
+        #[arg(long, default_value_t = DEFAULT_CHECK_BLOCKS)]
+        double_sign_check_blocks: u64,
     },
     /// Serve a web faucet that sends testnet NXR from --key's account.
     Faucet {
@@ -460,6 +497,21 @@ fn main() -> ExitCode {
                 gas_price,
                 rpc,
             }) => transfer(&key, &to, &amount, cluster, gas_price, &rpc).await,
+            Some(Command::Signer {
+                key,
+                chain_id,
+                node,
+                node_peer_id,
+                data_dir,
+                double_sign_check_blocks,
+            }) => run_signer(
+                &key,
+                &chain_id,
+                node,
+                &node_peer_id,
+                &data_dir,
+                double_sign_check_blocks,
+            ),
             Some(Command::Faucet {
                 key,
                 rpc,
@@ -631,9 +683,15 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         (None, true) => Some(dev::validator_key()),
         (None, false) => None,
     };
+    let signer_key = args
+        .signer_key
+        .as_deref()
+        .map(nexora::node::format::parse_public_key)
+        .transpose()?;
+    let validator_key = key.as_ref().map(|k| k.public_key()).or(signer_key);
     let mut our_cluster = None;
-    if let Some(key) = &key {
-        let id = Address::from_public_key(&key.public_key());
+    if let Some(public_key) = &validator_key {
+        let id = Address::from_public_key(public_key);
         match chain.validators.get(&nexora::types::ValidatorId(id)) {
             Some(v) => our_cluster = Some(v.cluster_id),
             None => log::warn!("validator key {} is not in this chain's validator set", id),
@@ -658,28 +716,36 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         DriverConfig::for_chain(&chain.config.chain_id, chain.config.slot_duration_ms);
     driver_config.relay = args.sentry;
     let chain_id = chain.config.chain_id.clone();
+    let identity = load_or_create_identity(&data_dir.join("node.key"))?;
+    let signer: Option<Arc<dyn Signer>> = match (key, args.remote_signer, signer_key) {
+        (Some(key), _, _) => Some(local_signer(
+            key,
+            &chain_id,
+            &data_dir,
+            args.double_sign_check_blocks,
+        )?),
+        (None, Some(listen), Some(expected)) => {
+            Some(remote_signer(listen, &chain_id, expected, identity.clone()).await?)
+        }
+        _ => None,
+    };
     if args.reserved_only && args.peers.is_empty() {
         return Err("--reserved-only needs at least one --peer (this node's sentries)".to_string());
     }
-    if args.sentry && key.is_some() && !args.dev {
+    if args.sentry && signer.is_some() && !args.dev {
         log::warn!("--sentry with a validator key: sentries normally hold no key");
     }
     let chain: SharedChain<_> = Arc::new(Mutex::new(chain));
     if let Some(addr) = args.attest_listen {
-        let Some(key) = key.clone() else {
+        let Some(signer) = signer.clone() else {
             return Err("--attest-listen needs a validator key".to_string());
         };
         let socket = tokio::net::UdpSocket::bind(addr)
             .await
             .map_err(|e| format!("cannot listen for attestation on {addr}: {e}"))?;
         let config = ResponderConfig {
-            chain_id: chain
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .config
-                .chain_id
-                .clone(),
-            key,
+            chain_id: chain_id.clone(),
+            signer,
             max_per_second: 200,
             delay: std::time::Duration::ZERO,
         };
@@ -690,30 +756,7 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         }));
         log::info!("answering attestation challenges on udp://{addr}");
     }
-    let mut driver = Driver::new(chain.clone(), key.clone(), driver_config);
-    if let Some(key) = &key {
-        let path = data_dir.join("sign_state.json");
-        let guard = SignGuard::open(
-            &path,
-            ValidatorId::of(&key.public_key()),
-            args.double_sign_check_blocks,
-        )?;
-        match guard.last() {
-            Some(last) => log::info!(
-                "double-sign guard: last signed height {} round {} {:?}",
-                last.height,
-                last.round,
-                last.step
-            ),
-            None if args.double_sign_check_blocks > 0 => log::info!(
-                "double-sign guard: no sign state in {}; watching {} block(s) for another instance before signing (unless at genesis)",
-                path.display(),
-                args.double_sign_check_blocks
-            ),
-            None => {}
-        }
-        driver.set_sign_guard(guard);
-    }
+    let driver = Driver::with_signer(chain.clone(), signer, driver_config);
 
     let (gossip_tx, gossip_rx) = tokio::sync::mpsc::unbounded_channel();
     let snapshot_cache = SnapshotCache::new();
@@ -729,7 +772,6 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         .map_err(|e| format!("cannot start RPC on {}: {e}", args.rpc_addr))?;
     log::info!("JSON-RPC listening on http://{rpc_addr}");
 
-    let identity = load_or_create_identity(&data_dir.join("node.key"))?;
     let node_name = if args.node_name.is_empty() {
         identity.public().to_peer_id().to_string()
     } else {
@@ -811,6 +853,100 @@ fn client(url: &str) -> Result<HttpClient, String> {
     HttpClientBuilder::default()
         .build(url)
         .map_err(|e| format!("bad RPC url {url}: {e}"))
+}
+
+/// Wait for `nexora signer` to connect on `listen`.
+async fn remote_signer(
+    listen: SocketAddr,
+    chain_id: &str,
+    expected: nexora::crypto::PublicKey,
+    identity: libp2p::identity::Keypair,
+) -> Result<Arc<dyn Signer>, String> {
+    let peer_id = identity.public().to_peer_id();
+    let (remote, bound) = RemoteSigner::listen(RemoteSignerConfig {
+        listen,
+        chain_id: chain_id.to_string(),
+        expected,
+        identity,
+    })?;
+    log::info!(
+        "waiting for the remote signer on {bound} (run: nexora signer --node <this host>:{} --node-peer-id {peer_id} --chain-id {chain_id} --key …)",
+        bound.port()
+    );
+    let mut waited = 0u64;
+    while !remote.is_connected() {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        waited += 1;
+        if waited.is_multiple_of(150) {
+            log::info!("still waiting for the remote signer on {bound}");
+        }
+    }
+    Ok(remote)
+}
+
+/// `nexora signer`: serve the node until interrupted.
+fn run_signer(
+    key: &str,
+    chain_id: &str,
+    node: String,
+    node_peer_id: &str,
+    data_dir: &Path,
+    check_blocks: u64,
+) -> Result<(), String> {
+    let key = read_key(key)?;
+    let node_peer_id: libp2p::PeerId = node_peer_id
+        .parse()
+        .map_err(|e| format!("bad --node-peer-id: {e}"))?;
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
+    let path = data_dir.join("sign_state.json");
+    let guard = SignGuard::open(&path, ValidatorId::of(&key.public_key()), check_blocks)?;
+    match guard.last() {
+        Some(last) => log::info!(
+            "double-sign guard: last signed height {} round {} {:?}",
+            last.height,
+            last.round,
+            last.step
+        ),
+        None => log::info!("double-sign guard: no sign state yet in {}", path.display()),
+    }
+    log::info!(
+        "signing for validator {} on {chain_id}; dialing {node}",
+        ValidatorId::of(&key.public_key()).0
+    );
+    let config = SignerConfig {
+        node,
+        node_peer_id,
+        signer: Arc::new(LocalSigner::new(key, chain_id, guard)),
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    remote_signer::run(&config, &stop);
+    Ok(())
+}
+
+/// A signer holding `key` in this process, with the double-sign guard's
+/// state in `data_dir`.
+fn local_signer(
+    key: PrivateKey,
+    chain_id: &str,
+    data_dir: &std::path::Path,
+    check_blocks: u64,
+) -> Result<Arc<dyn Signer>, String> {
+    let path = data_dir.join("sign_state.json");
+    let guard = SignGuard::open(&path, ValidatorId::of(&key.public_key()), check_blocks)?;
+    match guard.last() {
+        Some(last) => log::info!(
+            "double-sign guard: last signed height {} round {} {:?}",
+            last.height,
+            last.round,
+            last.step
+        ),
+        None if check_blocks > 0 => log::info!(
+            "double-sign guard: no sign state in {}; watching {check_blocks} block(s) for another instance before signing (unless at genesis)",
+            path.display(),
+        ),
+        None => {}
+    }
+    Ok(Arc::new(LocalSigner::new(key, chain_id, guard)))
 }
 
 async fn status(url: &str) -> Result<(), String> {

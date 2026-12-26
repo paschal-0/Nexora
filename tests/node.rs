@@ -21,6 +21,7 @@ use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain, SyncResponse,
 };
+use nexora::signer::LocalSigner;
 use nexora::storage::{InMemoryStorage, RedbStorage, Storage};
 use nexora::types::account::Account;
 use nexora::types::cluster::ClusterId;
@@ -50,6 +51,20 @@ fn driver<S: Storage + Send + 'static>(
         DriverConfig::for_chain(&c.config.chain_id, c.config.slot_duration_ms)
     };
     Driver::new(chain, key, config)
+}
+
+/// A validator driver whose signer keeps its double-sign guard in `guard`.
+fn guarded_driver<S: Storage + Send + 'static>(
+    chain: SharedChain<S>,
+    key: PrivateKey,
+    guard: SignGuard,
+) -> Driver<S, usize> {
+    let config = {
+        let c = chain.lock().unwrap();
+        DriverConfig::for_chain(&c.config.chain_id, c.config.slot_duration_ms)
+    };
+    let signer = LocalSigner::new(key, &config.consensus.chain_id, guard);
+    Driver::with_signer(chain, Some(Arc::new(signer)), config)
 }
 
 /// Drivers connected by an instant, lossless in-memory network with a
@@ -318,9 +333,8 @@ fn sign_state_survives_a_restart() {
     let state_path = dir.path().join("sign_state.json");
     let me = ValidatorId::of(&dev::validator_key().public_key());
     let guarded = |chain| {
-        let mut d = driver(shared(chain), Some(dev::validator_key()));
-        d.set_sign_guard(SignGuard::open(&state_path, me, 3).unwrap());
-        d
+        let guard = SignGuard::open(&state_path, me, 3).unwrap();
+        guarded_driver(shared(chain), dev::validator_key(), guard)
     };
 
     let (height, now) = {
@@ -355,11 +369,11 @@ fn a_second_instance_of_a_validator_waits_until_the_first_is_gone() {
     // directory, while the first instance still runs.
     let dir = tempfile::tempdir().unwrap();
     let state_path = dir.path().join("sign_state.json");
-    let mut twin = driver(
+    let twin = guarded_driver(
         shared(Blockchain::new(config, genesis).unwrap()),
-        Some(keys[0].clone()),
+        keys[0].clone(),
+        SignGuard::open(&state_path, me, 3).unwrap(),
     );
-    twin.set_sign_guard(SignGuard::open(&state_path, me, 3).unwrap());
     net.add(twin);
     net.run_for(5_000);
 
@@ -400,6 +414,171 @@ fn a_second_instance_of_a_validator_waits_until_the_first_is_gone() {
         commit.signatures.iter().any(|s| s.validator == me),
         "the twin's precommit made it into a commit"
     );
+}
+
+/// A signer that can be switched off, like a remote one whose link drops.
+struct Switchable {
+    inner: LocalSigner,
+    up: std::sync::atomic::AtomicBool,
+}
+
+impl nexora::signer::Signer for Switchable {
+    fn public_key(&self) -> nexora::crypto::PublicKey {
+        self.inner.public_key()
+    }
+
+    fn sign(
+        &self,
+        request: &nexora::signer::SignRequest,
+    ) -> Result<nexora::signer::Signed, String> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("signer unreachable".into());
+        }
+        self.inner.sign(request)
+    }
+
+    fn observe(
+        &self,
+        observation: &nexora::signer::Observation,
+    ) -> Result<nexora::signer::GuardStatus, String> {
+        if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("signer unreachable".into());
+        }
+        self.inner.observe(observation)
+    }
+}
+
+/// A lone validator whose signer goes away mid-round must not stay stuck
+/// once it is back: the steps it could not sign are retried.
+#[test]
+fn a_validator_resumes_when_its_signer_comes_back() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = shared(dev_chain(&dir.path().join("chain.redb")));
+    let chain_id = ChainConfig::dev().chain_id;
+    let signer = Arc::new(Switchable {
+        inner: LocalSigner::in_memory(dev::validator_key(), &chain_id),
+        up: true.into(),
+    });
+    let config = DriverConfig::for_chain(&chain_id, ChainConfig::dev().slot_duration_ms);
+    let node = Driver::with_signer(chain, Some(signer.clone()), config);
+    let mut net = LocalNet::new(vec![node]);
+    net.run_for(3_000);
+    let before = net.height(0);
+    assert!(before >= 2, "{before}");
+
+    signer.up.store(false, Ordering::SeqCst);
+    net.run_for(5_000);
+    let stalled = net.height(0);
+    assert!(stalled <= before + 1, "nothing is signed while it is away");
+
+    signer.up.store(true, Ordering::SeqCst);
+    net.run_for(3_000);
+    assert!(
+        net.height(0) >= stalled + 2,
+        "stuck at {} after the signer returned",
+        net.height(0)
+    );
+}
+
+/// Validator 0 keeps its key in a separate signer process, reached over an
+/// authenticated TCP link. It signs blocks like the others; while the
+/// signer is gone the rest carry on without it, and when the signer comes
+/// back (from its sign state) validator 0 signs again.
+#[test]
+fn a_validator_signs_through_a_remote_signer() {
+    use nexora::node::remote_signer::{self, RemoteSigner, RemoteSignerConfig, SignerConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (keys, genesis, config) = validators(4);
+    let me = ValidatorId::of(&keys[0].public_key());
+    let identity = libp2p::identity::Keypair::generate_ed25519();
+    let (remote, addr) = RemoteSigner::listen(RemoteSignerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        chain_id: config.chain_id.clone(),
+        expected: keys[0].public_key(),
+        identity: identity.clone(),
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("sign_state.json");
+    let start_signer = || {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signer = SignerConfig {
+            node: addr.to_string(),
+            node_peer_id: identity.public().to_peer_id(),
+            signer: Arc::new(LocalSigner::new(
+                keys[0].clone(),
+                &config.chain_id,
+                SignGuard::open(&state_path, me, 3).unwrap(),
+            )),
+        };
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || remote_signer::run(&signer, &stopping));
+        (stop, thread)
+    };
+    // What the signer last signed (its guard records it before signing).
+    let last_signed = || {
+        SignGuard::open(&state_path, me, 3)
+            .unwrap()
+            .last()
+            .map_or(0, |l| l.height)
+    };
+    let wait_connected = |remote: &RemoteSigner| {
+        let start = std::time::Instant::now();
+        while !remote.is_connected() {
+            assert!(start.elapsed().as_secs() < 10, "the signer never connected");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+
+    let (stop, thread) = start_signer();
+    wait_connected(&remote);
+    let nodes = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let chain = shared(Blockchain::new(config.clone(), genesis.clone()).unwrap());
+            if i == 0 {
+                let driver_config =
+                    DriverConfig::for_chain(&config.chain_id, config.slot_duration_ms);
+                Driver::with_signer(chain, Some(remote.clone()), driver_config)
+            } else {
+                driver(chain, Some(key.clone()))
+            }
+        })
+        .collect();
+    let mut net = LocalNet::new(nodes);
+    net.run_for(3_000);
+    assert!(net.height(0) >= 3, "{}", net.height(0));
+    net.assert_agreement();
+    let signed = last_signed();
+    assert!(
+        signed + 1 >= net.height(0),
+        "validator 0 signs through its signer: {signed}"
+    );
+
+    // The signer stops: the other three carry on; validator 0 signs nothing.
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
+    net.run_for(3_000);
+    let without = net.height(1);
+    assert!(without >= signed + 3, "the others carry on: {without}");
+    assert_eq!(last_signed(), signed, "no signer, no signatures");
+    assert!(!remote.is_connected());
+
+    // It comes back from its sign state and validator 0 signs again.
+    let (stop, thread) = start_signer();
+    wait_connected(&remote);
+    net.run_for(3_000);
+    net.assert_agreement();
+    assert!(net.height(1) >= without + 3);
+    assert!(
+        last_signed() > without,
+        "signing again after the signer returned"
+    );
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
 }
 
 #[test]
