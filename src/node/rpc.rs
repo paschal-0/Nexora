@@ -98,6 +98,11 @@ pub struct HeadJson {
     /// `halving_interval_blocks`).
     #[serde(default)]
     pub block_reward: String,
+    /// The lowest height above genesis whose block this node holds: older
+    /// ones were pruned or skipped by a snapshot restore. `None` before the
+    /// first block, and from stores that cannot tell.
+    #[serde(default)]
+    pub earliest_block: Option<u64>,
 }
 
 /// A transaction found by hash: included in a block, or still pending.
@@ -597,6 +602,7 @@ fn head_json<S: Storage>(chain: &Blockchain<S>) -> HeadJson {
         total_burned: chain.total_burned().to_string(),
         block_reward: crate::economics::block_reward(&chain.config, tip.header.height + 1)
             .to_string(),
+        earliest_block: chain.earliest_block().ok().flatten(),
     }
 }
 

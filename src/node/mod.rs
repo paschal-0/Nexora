@@ -17,6 +17,7 @@ pub mod genesis_file;
 pub mod gentx;
 pub mod metrics;
 pub mod network;
+pub mod pruner;
 pub mod rpc;
 mod runtime;
 pub mod signguard;

@@ -135,6 +135,13 @@ struct RunArgs {
     #[arg(long, default_value_t = DEFAULT_CHECK_BLOCKS)]
     double_sign_check_blocks: u64,
 
+    /// Keep only the last this many blocks (and genesis), deleting older
+    /// ones as the chain grows. The node then cannot serve those blocks to
+    /// syncing peers or answer RPC lookups for them. 0 keeps every block
+    /// (an archive node).
+    #[arg(long, default_value_t = 0)]
+    prune_blocks: u64,
+
     /// Snapshot the chain every this many blocks and serve the snapshots
     /// over RPC, for fast sync (0 disables).
     #[arg(long, default_value_t = 1000)]
@@ -550,6 +557,9 @@ fn main() -> ExitCode {
 }
 
 async fn run_node(args: RunArgs) -> Result<(), String> {
+    if args.prune_blocks > 0 {
+        nexora::node::pruner::check_keep(args.prune_blocks, args.snapshot_interval)?;
+    }
     let data_dir = args
         .data_dir
         .clone()
@@ -738,6 +748,13 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot start p2p on {}: {e}", args.p2p_listen))?;
     log::info!("node {node_name}, id {}", service.local_peer_id());
+    if args.prune_blocks > 0 {
+        tokio::spawn(nexora::node::pruner::run_pruner(
+            service.chain(),
+            args.prune_blocks,
+            service.metrics(),
+        ));
+    }
 
     let _metrics_task = match args.metrics_addr {
         Some(addr) => {
@@ -809,6 +826,9 @@ async fn status(url: &str) -> Result<(), String> {
     println!("slot      : {} (epoch {})", head.slot, head.epoch);
     println!("tip       : {}", head.hash);
     println!("mempool   : {} txs", head.mempool_size);
+    if let Some(earliest) = head.earliest_block.filter(|h| *h > 1) {
+        println!("blocks    : from {earliest} (older ones pruned or skipped by a snapshot)");
+    }
     Ok(())
 }
 

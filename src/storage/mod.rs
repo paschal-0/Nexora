@@ -138,6 +138,20 @@ pub trait Storage: Clone {
         Ok(None)
     }
 
+    /// The lowest height above genesis whose block is stored, or `None`
+    /// when no block above genesis is. Blocks below it were pruned, or
+    /// skipped by a snapshot restore. Stores that cannot tell answer `None`.
+    fn earliest_block(&self) -> StorageResult<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Delete up to `max` stored blocks above genesis and below `below`,
+    /// oldest first, with their receipts and index entries. Returns how
+    /// many were deleted. Stores that cannot prune delete nothing.
+    fn prune_blocks(&mut self, _below: u64, _max: usize) -> StorageResult<usize> {
+        Ok(0)
+    }
+
     fn put_block(&mut self, block: Block) -> StorageResult<()>;
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>>;
     fn get_block_by_hash(&self, hash: Hash) -> StorageResult<Option<Block>>;
@@ -200,7 +214,7 @@ pub trait Storage: Clone {
 
 #[derive(Debug, Clone)]
 pub struct InMemoryStorage {
-    blocks_by_height: HashMap<u64, Hash>,
+    blocks_by_height: BTreeMap<u64, Hash>,
     blocks_by_hash: HashMap<Hash, Block>,
     receipts_by_block_hash: HashMap<Hash, Vec<TransactionReceipt>>,
     tx_index: HashMap<Hash, TxLocation>,
@@ -215,7 +229,7 @@ pub struct InMemoryStorage {
 impl InMemoryStorage {
     pub fn new() -> Self {
         InMemoryStorage {
-            blocks_by_height: HashMap::new(),
+            blocks_by_height: BTreeMap::new(),
             blocks_by_hash: HashMap::new(),
             receipts_by_block_hash: HashMap::new(),
             tx_index: HashMap::new(),
@@ -305,6 +319,38 @@ impl Storage for InMemoryStorage {
 
     fn get_tx_location(&self, tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
         Ok(self.tx_index.get(&tx_hash).copied())
+    }
+
+    fn earliest_block(&self) -> StorageResult<Option<u64>> {
+        Ok(self.blocks_by_height.range(1..).next().map(|(h, _)| *h))
+    }
+
+    fn prune_blocks(&mut self, below: u64, max: usize) -> StorageResult<usize> {
+        let doomed: Vec<(u64, Hash)> = self
+            .blocks_by_height
+            .range(1..below.max(1))
+            .take(max)
+            .map(|(h, hash)| (*h, *hash))
+            .collect();
+        for (height, hash) in &doomed {
+            self.blocks_by_height.remove(height);
+            self.receipts_by_block_hash.remove(hash);
+            let Some(block) = self.blocks_by_hash.remove(hash) else {
+                continue;
+            };
+            for (index, tx) in block.transactions.iter().enumerate() {
+                self.tx_index.remove(&tx.hash());
+                for party in transaction_parties(tx) {
+                    if let Some(history) = self.address_index.get_mut(&party) {
+                        history.remove(&(*height, index as u32));
+                        if history.is_empty() {
+                            self.address_index.remove(&party);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(doomed.len())
     }
 
     fn address_transactions(

@@ -308,6 +308,67 @@ impl Storage for RedbStorage {
         }))
     }
 
+    fn earliest_block(&self) -> StorageResult<Option<u64>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(HEIGHTS).map_err(db_err)?;
+        let first = table.range(1..).map_err(db_err)?.next();
+        match first {
+            Some(entry) => Ok(Some(entry.map_err(db_err)?.0.value())),
+            None => Ok(None),
+        }
+    }
+
+    fn prune_blocks(&mut self, below: u64, max: usize) -> StorageResult<usize> {
+        if below <= 1 || max == 0 {
+            return Ok(0);
+        }
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let mut pruned = 0;
+        {
+            let mut heights = txn.open_table(HEIGHTS).map_err(db_err)?;
+            let mut blocks = txn.open_table(BLOCKS).map_err(db_err)?;
+            let mut receipts = txn.open_table(RECEIPTS).map_err(db_err)?;
+            let mut tx_index = txn.open_table(TX_INDEX).map_err(db_err)?;
+            let mut history = txn.open_table(ADDRESS_TXS).map_err(db_err)?;
+            let doomed = heights
+                .range(1..below)
+                .map_err(db_err)?
+                .take(max)
+                .map(|entry| {
+                    let (height, hash) = entry.map_err(db_err)?;
+                    Ok((
+                        height.value(),
+                        Self::decode_hash(hash.value(), "height index")?,
+                    ))
+                })
+                .collect::<StorageResult<Vec<(u64, Hash)>>>()?;
+            for (height, hash) in doomed {
+                let key = hash.as_bytes().as_slice();
+                let block = blocks
+                    .remove(key)
+                    .map_err(db_err)?
+                    .map(|bytes| Self::decode::<Block>(bytes.value(), "block"))
+                    .transpose()?;
+                if let Some(block) = block {
+                    for (index, tx) in block.transactions.iter().enumerate() {
+                        tx_index
+                            .remove(tx.hash().as_bytes().as_slice())
+                            .map_err(db_err)?;
+                        for party in transaction_parties(tx) {
+                            let entry = address_key(&party, height, index as u32);
+                            history.remove(entry.as_slice()).map_err(db_err)?;
+                        }
+                    }
+                }
+                receipts.remove(key).map_err(db_err)?;
+                heights.remove(height).map_err(db_err)?;
+                pruned += 1;
+            }
+        }
+        txn.commit().map_err(db_err)?;
+        Ok(pruned)
+    }
+
     fn address_transactions(
         &self,
         address: Address,

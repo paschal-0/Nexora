@@ -225,6 +225,14 @@ pub struct Driver<S: Storage, P> {
     peer_heights: HashMap<P, u64>,
     height_since: u64,
     sync_in_flight: Option<u64>,
+    /// Who the sync request in flight went to.
+    sync_target: Option<P>,
+    /// Peers that answered a sync request from our height with nothing
+    /// (they pruned those blocks), keyed to that height: skipped until we
+    /// move on.
+    sync_gaps: HashMap<P, u64>,
+    /// The height we last warned that no peer can serve.
+    sync_stuck_warned: u64,
 
     outbox: Vec<Outbound<P>>,
     metrics: Arc<Metrics>,
@@ -276,6 +284,9 @@ where
             peer_heights: HashMap::new(),
             height_since: 0,
             sync_in_flight: None,
+            sync_target: None,
+            sync_gaps: HashMap::new(),
+            sync_stuck_warned: 0,
             outbox: Vec::new(),
             metrics: Arc::new(Metrics::new()),
             relayed: HashSet::new(),
@@ -379,6 +390,7 @@ where
 
     pub fn peer_disconnected(&mut self, peer: &P) {
         self.peer_heights.remove(peer);
+        self.sync_gaps.remove(peer);
     }
 
     /// Add a transaction to our mempool and gossip it.
@@ -583,7 +595,17 @@ where
     /// our chain.
     pub fn handle_sync_response(&mut self, now: u64, response: SyncResponse) {
         self.sync_in_flight = None;
+        let target = self.sync_target.take();
         let before = self.lock().height();
+        if response.blocks.is_empty() {
+            // It is ahead of us but holds nothing from our height: pruned.
+            if let Some(peer) = target {
+                if self.peer_heights.get(&peer).is_some_and(|h| *h > before) {
+                    self.sync_gaps.insert(peer, before);
+                }
+            }
+            return;
+        }
         let count = response.blocks.len();
         for (i, block) in response.blocks.iter().enumerate() {
             let commit = if i + 1 < count {
@@ -1007,15 +1029,31 @@ where
             return;
         }
         let ours = self.lock().height();
-        // The most advanced peer, or any peer if we only need one block.
-        let peer = self
-            .peer_heights
-            .iter()
-            .filter(|(_, h)| urgent || **h > ours)
+        self.sync_gaps.retain(|_, at| *at == ours);
+        // The most advanced peer, or any peer if we only need one block,
+        // passing over those that lack the blocks we need.
+        let candidates = || {
+            self.peer_heights
+                .iter()
+                .filter(move |(_, h)| urgent || **h > ours)
+        };
+        let peer = candidates()
+            .filter(|(p, _)| !self.sync_gaps.contains_key(*p))
             .max_by_key(|(_, h)| **h)
             .map(|(p, _)| p.clone());
-        let Some(peer) = peer else { return };
+        let Some(peer) = peer else {
+            if candidates().next().is_some() && self.sync_stuck_warned != ours {
+                self.sync_stuck_warned = ours;
+                log::warn!(
+                    "no peer holds block {}: they have pruned it. Restore from a snapshot \
+                     (--snapshot-from with --trusted-block) or add an archive node with --peer",
+                    ours + 1
+                );
+            }
+            return;
+        };
         self.sync_in_flight = Some(now);
+        self.sync_target = Some(peer.clone());
         self.outbox.push(Outbound::Sync(
             peer,
             SyncRequest {

@@ -501,6 +501,27 @@ impl<S: Storage> Blockchain<S> {
         Ok(Some((block, index, receipt)))
     }
 
+    /// Delete old blocks so that only the last `keep` finalized blocks (and
+    /// genesis) stay, at most `max` per call. Returns how many went. The
+    /// state, validators and everything consensus needs live outside the
+    /// blocks; what is lost is serving old blocks to syncing peers and RPC
+    /// lookups of old blocks and transactions.
+    pub fn prune(&mut self, keep: u64, max: usize) -> Result<usize, String> {
+        let keep = keep.max(1);
+        let below = (self.finalized_height() + 1).saturating_sub(keep);
+        if below <= 1 {
+            return Ok(0);
+        }
+        self.storage
+            .prune_blocks(below, max)
+            .map_err(|err| err.to_string())
+    }
+
+    /// The lowest height above genesis whose block this node still holds.
+    pub fn earliest_block(&self) -> Result<Option<u64>, String> {
+        self.storage.earliest_block().map_err(|err| err.to_string())
+    }
+
     /// Included transactions sent from or to `address`, newest first: at
     /// most `limit`, strictly before `before` (height, index) when given.
     /// Nodes restored from a snapshot know only what came after it.

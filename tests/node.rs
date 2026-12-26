@@ -19,7 +19,7 @@ use nexora::node::rpc::{
 use nexora::node::signguard::SignGuard;
 use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
-    dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain,
+    dev, rpc, Driver, DriverConfig, GenesisFile, NetMessage, Outbound, SharedChain, SyncResponse,
 };
 use nexora::storage::{InMemoryStorage, RedbStorage, Storage};
 use nexora::types::account::Account;
@@ -532,6 +532,147 @@ fn chain_continues_without_one_of_four_and_it_syncs_back() {
         net.height(3)
     );
     assert!(net.height(3) > stalled_at + 5);
+}
+
+/// Bring node `i` back up and reconnect it to everyone.
+fn reconnect<S: Storage + Send + 'static>(net: &mut LocalNet<S>, i: usize) {
+    net.down.remove(&i);
+    for j in 0..net.nodes.len() {
+        if j != i {
+            net.nodes[j].peer_connected(i);
+            net.nodes[i].peer_connected(j);
+        }
+    }
+    net.deliver();
+}
+
+/// Validator 3 is away while every other node prunes what it missed: no
+/// peer can serve those blocks, so it cannot catch up by sync, while the
+/// rest carry on.
+#[test]
+fn a_node_behind_everyone_s_pruning_cannot_sync() {
+    let mut net = memory_net(4);
+    net.run_for(2_000);
+    net.down.insert(3);
+    let stalled_at = net.height(3);
+    net.run_for(10_000);
+    for i in 0..3 {
+        let chain = net.chain(i);
+        let mut chain = chain.lock().unwrap();
+        while chain.prune(3, 100).unwrap() > 0 {}
+        assert!(chain.block_by_height(stalled_at + 1).unwrap().is_none());
+        assert!(chain.block_by_height(0).unwrap().is_some(), "genesis stays");
+        let earliest = chain.earliest_block().unwrap().unwrap();
+        assert_eq!(earliest + 2, chain.finalized_height(), "three blocks kept");
+    }
+    reconnect(&mut net, 3);
+    net.run_for(4_000);
+    assert_eq!(net.height(3), stalled_at, "nobody can serve what it missed");
+    assert!(net.height(0) > stalled_at + 10);
+}
+
+/// A peer that answers a sync request with nothing (it pruned those
+/// blocks) is passed over for one that can serve them, even when it is
+/// the most advanced; with nobody left, the node stops asking.
+#[test]
+fn sync_passes_over_peers_that_pruned_what_we_need() {
+    let (_, genesis, config) = validators(4);
+    let chain = shared(Blockchain::new(config, genesis).unwrap());
+    let mut node = driver(chain, None);
+    let now = GENESIS_MS + 1;
+    node.start(now);
+    let (pruned, archive) = (1usize, 2usize);
+    for (peer, height) in [(pruned, 50), (archive, 40)] {
+        node.peer_connected(peer);
+        node.handle_message(now, peer, NetMessage::Status { height });
+    }
+    let sync_targets = |node: &mut Driver<InMemoryStorage, usize>, at: u64| {
+        node.tick(at);
+        node.take_outbox()
+            .into_iter()
+            .filter_map(|out| match out {
+                Outbound::Sync(peer, request) => {
+                    assert_eq!(request.from_height, 1);
+                    Some(peer)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sync_targets(&mut node, now + 1),
+        [pruned],
+        "the most advanced first"
+    );
+    node.handle_sync_response(now + 2, SyncResponse::default());
+    assert_eq!(sync_targets(&mut node, now + 3), [archive]);
+    node.handle_sync_response(now + 4, SyncResponse::default());
+    assert!(
+        sync_targets(&mut node, now + 5).is_empty(),
+        "nobody can serve block 1"
+    );
+    // Hearing from them again changes nothing while we are still stuck.
+    node.handle_message(now + 6, pruned, NetMessage::Status { height: 51 });
+    assert!(sync_targets(&mut node, now + 7).is_empty());
+}
+
+/// A pruned redb chain reopens and keeps going; pruned transactions are no
+/// longer found, recent ones are.
+#[test]
+fn a_pruned_chain_reopens_and_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain.redb");
+    let faucet = dev::faucet_key();
+    let to = Address::from_public_key(&PrivateKey::from_bytes(&[9; 32]).public_key());
+    let transfer = |chain: &SharedChain<RedbStorage>, nonce| {
+        let mut chain = chain.lock().unwrap();
+        let tx = TransactionBuilder::new(nonce, ClusterId::AFRICA)
+            .chain_id(chain.config.chain_id.clone())
+            .to(to)
+            .value(1)
+            .sign(&faucet);
+        chain.add_transaction(tx).unwrap()
+    };
+
+    let (old_tx, new_tx, height, now) = {
+        let chain = shared(dev_chain(&path));
+        let mut net = LocalNet::new(vec![driver(chain.clone(), Some(dev::validator_key()))]);
+        let old_tx = transfer(&chain, 0);
+        net.run_for(5_000);
+        let new_tx = transfer(&chain, 1);
+        net.run_for(1_000);
+        let mut c = chain.lock().unwrap();
+        assert!(c.transaction_by_hash(old_tx).unwrap().is_some());
+        let mut pruned = 0;
+        loop {
+            let n = c.prune(5, 4).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(n <= 4);
+            pruned += n;
+        }
+        assert_eq!(pruned as u64, c.finalized_height() - 5);
+        (old_tx, new_tx, c.height(), net.now)
+    };
+
+    let reopened = Blockchain::open(ChainConfig::dev(), RedbStorage::open(&path).unwrap()).unwrap();
+    assert_eq!(reopened.height(), height);
+    assert_eq!(reopened.earliest_block().unwrap(), Some(height - 4));
+    assert!(reopened.transaction_by_hash(old_tx).unwrap().is_none());
+    assert!(reopened.transaction_by_hash(new_tx).unwrap().is_some());
+    let history = reopened.address_history(to, None, 10).unwrap();
+    assert_eq!(
+        history.len(),
+        1,
+        "only the recent transfer is still indexed"
+    );
+    let mut net = LocalNet::starting_at(
+        vec![driver(shared(reopened), Some(dev::validator_key()))],
+        now + 1_000,
+    );
+    net.run_for(2_000);
+    assert!(net.height(0) >= height + 4);
 }
 
 #[test]

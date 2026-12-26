@@ -87,6 +87,7 @@ struct Inner {
     peers_banned: u64,
     sign_refusals: u64,
     signing_paused: bool,
+    blocks_pruned: u64,
 }
 
 /// A finalized block, as the metrics see it.
@@ -160,6 +161,7 @@ impl Metrics {
                 peers_banned: 0,
                 sign_refusals: 0,
                 signing_paused: false,
+                blocks_pruned: 0,
             }),
         }
     }
@@ -243,6 +245,10 @@ impl Metrics {
 
     pub fn set_signing_paused(&self, paused: bool) {
         self.with(|m| m.signing_paused = paused);
+    }
+
+    pub fn blocks_pruned(&self, count: u64) {
+        self.with(|m| m.blocks_pruned += count);
     }
 
     /// Blocks finalized per producer cluster since this process started.
@@ -492,6 +498,12 @@ impl Metrics {
             "nexora_signing_paused",
             "1 while the double-sign guard holds our signatures back.",
             u64::from(m.signing_paused),
+        );
+        counter(
+            &mut out,
+            "nexora_blocks_pruned_total",
+            "Old blocks deleted by --prune-blocks.",
+            m.blocks_pruned,
         );
         out
     }

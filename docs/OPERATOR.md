@@ -215,6 +215,25 @@ each way. Peers that flood requests or send invalid messages are banned for
 are trusted links: never rate-limited or banned. To add flags, edit
 `NEXORA_ARGS` in `/etc/nexora/nexora.env` and restart the service.
 
+**Disk and pruning:** by default a node keeps every block (an archive
+node). `--prune-blocks N` keeps only the last N blocks (and genesis) and
+deletes older ones in the background. Consensus is not affected: the
+state, the validators and the tip live outside old blocks. What a pruned
+node gives up is serving old blocks. Peers that fall further behind than N
+blocks cannot sync from it, and RPC lookups of older blocks, transactions
+and address history come back empty. N must be at least 1,000 and at least
+twice `--snapshot-interval`, so a node restoring our latest snapshot can
+fetch the blocks after it. A reasonable validator setting is
+`--prune-blocks 100000` (about 3.5 days of 3-second blocks). Keep explorers,
+and at least a few public nodes per region, as archive nodes. The database
+stops growing once pruning catches up. Space freed by deleted blocks is
+reused for new ones, not returned to the filesystem. `nexora status` and
+`nexora_head` (`earliest_block`) show the oldest block still held, and
+`nexora_blocks_pruned_total` counts deletions. A node whose peers have all
+pruned past its height logs that it cannot sync. Restore it from a snapshot
+(`--snapshot-from` with `--trusted-block`) or add an archive node with
+`--peer`.
+
 **Monitoring:** the node serves Prometheus metrics on `127.0.0.1:9615`. The
 devnet dashboard and alert rules in `deploy/monitoring/` work for a single
 node too.
