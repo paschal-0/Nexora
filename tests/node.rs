@@ -13,7 +13,8 @@ use nexora::crypto::{Address, PrivateKey};
 use nexora::genesis::GenesisConfig;
 use nexora::node::client::RpcClient;
 use nexora::node::rpc::{
-    AccountJson, BlockJson, HeadJson, TransactionJson, TxLookupJson, ValidatorJson,
+    AccountJson, AddressHistoryJson, BlockJson, FeeHistoryJson, FeeSuggestionJson, HeadJson,
+    TransactionJson, TxLookupJson, ValidatorJson,
 };
 use nexora::node::signguard::SignGuard;
 use nexora::node::snapshots::{self, SnapshotCache};
@@ -727,6 +728,169 @@ async fn rpc_end_to_end_transfer() {
 
     handle.stop().unwrap();
     handle.stopped().await;
+}
+
+/// What wallets and explorers need beyond lookups: the pending feed, the
+/// next nonce with transactions in flight, fee guidance, and an address's
+/// history with what each transaction cost.
+#[tokio::test]
+async fn rpc_serves_pending_feed_history_and_fees() {
+    use jsonrpsee::core::client::SubscriptionClientT;
+    use jsonrpsee::ws_client::WsClientBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = shared(dev_chain(&dir.path().join("chain.redb")));
+    let (handle, addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        chain.clone(),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
+    let ws = WsClientBuilder::default()
+        .build(format!("ws://{addr}"))
+        .await
+        .unwrap();
+    let mut pending_feed = ws
+        .subscribe::<TransactionJson, _>(
+            "nexora_subscribePendingTransactions",
+            rpc_params![],
+            "nexora_unsubscribePendingTransactions",
+        )
+        .await
+        .unwrap();
+    let cli = RpcClient::new(&format!("http://{addr}")).unwrap();
+
+    // Before any transaction: the fee suggestion is the base fee plus one
+    // step of headroom, with no tip.
+    let base = ChainConfig::dev().min_base_fee;
+    let fee: FeeSuggestionJson = ws
+        .request("nexora_suggestFee", rpc_params![])
+        .await
+        .unwrap();
+    assert_eq!((fee.base_fee, fee.tip), (base, 0));
+    assert_eq!(fee.gas_price, base + base.div_ceil(8));
+
+    // Two transfers back to back: the second must take the next nonce.
+    let faucet = dev::faucet_key();
+    let from = Address::from_public_key(&faucet.public_key());
+    let to = Address::from_public_key(&PrivateKey::from_bytes(&[9; 32]).public_key());
+    let mut sent = Vec::new();
+    for nxr in [1, 2] {
+        let hash = cli
+            .submit(
+                &faucet,
+                to,
+                Account::nxr_to_base(nxr),
+                vec![],
+                ClusterId::AFRICA,
+                0,
+            )
+            .await
+            .unwrap();
+        sent.push(hash);
+    }
+    let account: AccountJson = ws
+        .request("nexora_getAccount", rpc_params![from.to_hex()])
+        .await
+        .unwrap();
+    assert_eq!((account.nonce, account.next_nonce), (0, 2));
+    let pending: Vec<TransactionJson> = ws
+        .request("nexora_getPendingTransactions", rpc_params![from.to_hex()])
+        .await
+        .unwrap();
+    assert_eq!(pending.iter().map(|t| t.nonce).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(
+        pending[0].gas_price, fee.gas_price,
+        "the client took the suggestion"
+    );
+    let wait = std::time::Duration::from_secs(5);
+    for hash in &sent {
+        let tx = tokio::time::timeout(wait, pending_feed.next())
+            .await
+            .expect("pending notification")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tx.hash.as_ref(), Some(hash));
+    }
+
+    // Both go into block 1.
+    let mut net = LocalNet::new(vec![driver(chain, Some(dev::validator_key()))]);
+    net.run_for(10);
+    assert_eq!(net.height(0), 1);
+
+    // The recipient's history, newest first, a page of one at a time.
+    let mut seen = Vec::new();
+    let mut page = serde_json::json!({ "limit": 1 });
+    loop {
+        let history: AddressHistoryJson = ws
+            .request(
+                "nexora_getTransactionsByAddress",
+                rpc_params![to.to_hex(), page.clone()],
+            )
+            .await
+            .unwrap();
+        for t in &history.transactions {
+            let fee = t.fee.as_ref().unwrap();
+            let burned = u128::from(nexora::economics::TRANSFER_GAS) * u128::from(base);
+            assert_eq!(fee.burned, burned.to_string());
+            let paid: u128 = fee.paid.parse().unwrap();
+            let tip: u128 = fee.tip.parse().unwrap();
+            assert_eq!(paid, burned + tip);
+            assert!(tip > 0);
+            seen.push(t.transaction.hash.clone().unwrap());
+        }
+        match history.next {
+            Some(next) => page = serde_json::json!({ "limit": 1, "before": next }),
+            None => break,
+        }
+    }
+    sent.reverse();
+    assert_eq!(seen, sent);
+    // The sender's history holds the same two; a stranger has none.
+    let sender: AddressHistoryJson = ws
+        .request(
+            "nexora_getTransactionsByAddress",
+            rpc_params![from.to_hex()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sender.transactions.len(), 2);
+    assert!(sender.next.is_none());
+    let stranger = Address::from_public_key(&PrivateKey::from_bytes(&[7; 32]).public_key());
+    let none: AddressHistoryJson = ws
+        .request(
+            "nexora_getTransactionsByAddress",
+            rpc_params![stranger.to_hex()],
+        )
+        .await
+        .unwrap();
+    assert!(none.transactions.is_empty());
+
+    let history: FeeHistoryJson = ws
+        .request("nexora_feeHistory", rpc_params![5])
+        .await
+        .unwrap();
+    assert_eq!(history.blocks.len(), 1);
+    let b = &history.blocks[0];
+    assert_eq!((b.height, b.tx_count, b.base_fee), (1, 2, base));
+    assert_eq!(b.median_tip, Some(fee.gas_price - base));
+    assert_eq!(b.min_tip, b.median_tip);
+    // Block 1 was far under the gas target: still no tip, so suggestions
+    // do not feed on their own headroom.
+    let again: FeeSuggestionJson = ws
+        .request("nexora_suggestFee", rpc_params![])
+        .await
+        .unwrap();
+    assert_eq!(again.tip, 0);
+    let account: AccountJson = ws
+        .request("nexora_getAccount", rpc_params![from.to_hex()])
+        .await
+        .unwrap();
+    assert_eq!((account.nonce, account.next_nonce), (2, 2));
+
+    handle.stop().unwrap();
 }
 
 /// A fresh node fetches a snapshot over HTTP from a validator, verifies it

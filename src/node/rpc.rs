@@ -10,6 +10,10 @@
 //! | `nexora_getAnchors`        | none                    | `[AnchorJson]`     |
 //! | `nexora_sendTransaction`   | `[TransactionJson]`     | tx hash `"0x…"`    |
 //! | `nexora_getTransaction`    | `["0x tx hash"]`        | [`TxLookupJson`]/null |
+//! | `nexora_getTransactionsByAddress` | `["0x address", {limit, before}?]` | [`AddressHistoryJson`] |
+//! | `nexora_getPendingTransactions` | `["0x address"?]`  | `[TransactionJson]` |
+//! | `nexora_feeHistory`        | `[blocks]`              | [`FeeHistoryJson`] |
+//! | `nexora_suggestFee`        | none                    | [`FeeSuggestionJson`] |
 //! | `nexora_getSnapshots`      | none                    | `[SnapshotInfoJson]` |
 //! | `nexora_getSnapshotChunk`  | `[height, index]`       | chunk `"0x…"`      |
 //!
@@ -19,6 +23,7 @@
 //! |------------------------------|--------------------|--------------------------------|---------|
 //! | `nexora_subscribeNewHeads`   | `nexora_newHead`   | `nexora_unsubscribeNewHeads`   | [`HeadJson`], when the tip or finalized height moves |
 //! | `nexora_subscribeNewBlocks`  | `nexora_newBlock`  | `nexora_unsubscribeNewBlocks`  | [`BlockJson`], every block in order |
+//! | `nexora_subscribePendingTransactions` | `nexora_pendingTransaction` | `nexora_unsubscribePendingTransactions` | [`TransactionJson`], each transaction entering the mempool (best effort: one included within the poll interval may be skipped) |
 //!
 //! A subscriber that falls more than [`EVENT_BUFFER`] events behind is
 //! dropped and should resubscribe.
@@ -104,6 +109,179 @@ pub struct TxLookupJson {
     pub block_height: Option<u64>,
     pub index: Option<u32>,
     pub receipt: Option<ReceiptJson>,
+    /// What the transaction cost, once included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee: Option<FeeJson>,
+}
+
+/// The fee an included transaction paid, in base units: `burned` (base
+/// fee × gas used) plus the producer's `tip`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeeJson {
+    pub paid: String,
+    pub burned: String,
+    pub tip: String,
+}
+
+impl TxLookupJson {
+    fn included(block: &Block, index: usize, receipt: Option<&TransactionReceipt>) -> Self {
+        let tx = &block.transactions[index];
+        let base_fee = block.header.base_fee;
+        let fee = receipt.map(|r| {
+            let gas = u128::from(r.gas_used);
+            let burned = gas * u128::from(base_fee);
+            let tip = gas * u128::from(tx.gas_price.saturating_sub(base_fee));
+            FeeJson {
+                paid: (burned + tip).to_string(),
+                burned: burned.to_string(),
+                tip: tip.to_string(),
+            }
+        });
+        TxLookupJson {
+            transaction: TransactionJson::from(tx),
+            block_hash: Some(block.hash().to_hex_0x()),
+            block_height: Some(block.header.height),
+            index: Some(index as u32),
+            receipt: receipt.map(ReceiptJson::from),
+            fee,
+        }
+    }
+
+    fn pending(tx: &SignedTransaction) -> Self {
+        TxLookupJson {
+            transaction: TransactionJson::from(tx),
+            block_hash: None,
+            block_height: None,
+            index: None,
+            receipt: None,
+            fee: None,
+        }
+    }
+}
+
+/// A position in an address's history: pass it back as `before` for the
+/// next (older) page.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryCursorJson {
+    pub height: u64,
+    pub index: u32,
+}
+
+/// Optional paging for `nexora_getTransactionsByAddress`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryPageJson {
+    /// At most this many (default 25, at most 100).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Only transactions before this position.
+    #[serde(default)]
+    pub before: Option<HistoryCursorJson>,
+}
+
+/// One page of an address's included transactions, newest first.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddressHistoryJson {
+    pub transactions: Vec<TxLookupJson>,
+    /// Where the next page starts; `None` on the last page.
+    pub next: Option<HistoryCursorJson>,
+}
+
+/// Fees of one recent block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeeBlockJson {
+    pub height: u64,
+    pub base_fee: u64,
+    pub gas_used: u64,
+    pub gas_target: u64,
+    pub tx_count: u32,
+    /// Median of `gas_price - base_fee` over the block's transactions.
+    pub median_tip: Option<u64>,
+    /// The lowest tip that made it in.
+    #[serde(default)]
+    pub min_tip: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeeHistoryJson {
+    /// Oldest first, ending at the tip.
+    pub blocks: Vec<FeeBlockJson>,
+    /// The base fee the next block will charge.
+    pub next_base_fee: u64,
+}
+
+/// A `gas_price` likely to be included within a couple of blocks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeeSuggestionJson {
+    /// The base fee of the next block: a lower `gas_price` waits.
+    pub base_fee: u64,
+    /// What it took to get into recent busy blocks (over the gas target),
+    /// beyond the headroom below; 0 when blocks have had room to spare.
+    pub tip: u64,
+    /// `base_fee` raised by one full step (it can rise ⅛ a block), plus
+    /// `tip`. The whole excess over the base fee goes to the producer.
+    pub gas_price: u64,
+}
+
+/// Default and largest page for address history.
+const HISTORY_PAGE: u32 = 25;
+const HISTORY_PAGE_MAX: u32 = 100;
+/// Most blocks `nexora_feeHistory` reports, and how many `suggestFee` reads.
+const FEE_HISTORY_MAX: u64 = 256;
+const FEE_SUGGEST_BLOCKS: u64 = 20;
+/// Most transactions `nexora_getPendingTransactions` returns.
+const PENDING_MAX: usize = 1_000;
+
+fn median(mut values: Vec<u64>) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    Some(values[values.len() / 2])
+}
+
+fn fee_block(config: &crate::config::ChainConfig, block: &Block) -> FeeBlockJson {
+    let base_fee = block.header.base_fee;
+    let tips: Vec<u64> = block
+        .transactions
+        .iter()
+        .map(|tx| tx.gas_price.saturating_sub(base_fee))
+        .collect();
+    FeeBlockJson {
+        height: block.header.height,
+        base_fee,
+        gas_used: block.header.gas_used,
+        gas_target: crate::economics::gas_target(config),
+        tx_count: block.transactions.len() as u32,
+        min_tip: tips.iter().min().copied(),
+        median_tip: median(tips),
+    }
+}
+
+/// The tip to suggest on top of `base fee + step`. `gas_price` is both
+/// cap and price, so the headroom of earlier suggestions shows up as tips:
+/// it is taken back out, or suggestions would climb a step every round.
+/// Quiet blocks admit anything over the base fee, so only busy ones (over
+/// the gas target) say what a tip must be: the median of their cheapest.
+fn suggested_tip(blocks: &[FeeBlockJson], step: u64) -> u64 {
+    let busy = blocks
+        .iter()
+        .filter(|b| b.gas_used > b.gas_target)
+        .filter_map(|b| b.min_tip)
+        .collect();
+    median(busy).unwrap_or(0).saturating_sub(step)
+}
+
+/// Fee data for the last `count` blocks up to the tip.
+fn fee_blocks<S: Storage>(chain: &Blockchain<S>, count: u64) -> Result<Vec<FeeBlockJson>, String> {
+    let tip = chain.height();
+    let first = tip.saturating_sub(count.saturating_sub(1)).max(1);
+    let mut blocks = Vec::new();
+    for h in first..=tip {
+        if let Some(block) = chain.block_by_height(h)? {
+            blocks.push(fee_block(&chain.config, &block));
+        }
+    }
+    Ok(blocks)
 }
 
 /// A region anchor (see `crate::attestation`).
@@ -283,6 +461,10 @@ pub struct AccountJson {
     pub address: String,
     pub balance: String,
     pub nonce: u64,
+    /// The nonce to sign the next transaction with: past `nonce` and every
+    /// pending transaction from this account that follows on without a gap.
+    #[serde(default)]
+    pub next_nonce: u64,
     pub home_cluster: Option<String>,
 }
 
@@ -423,6 +605,7 @@ fn head_json<S: Storage>(chain: &Blockchain<S>) -> HeadJson {
 pub struct ChainEvents {
     heads: broadcast::Sender<Arc<HeadJson>>,
     blocks: broadcast::Sender<Arc<BlockJson>>,
+    pending: broadcast::Sender<Arc<TransactionJson>>,
 }
 
 impl Default for ChainEvents {
@@ -430,6 +613,7 @@ impl Default for ChainEvents {
         ChainEvents {
             heads: broadcast::channel(EVENT_BUFFER).0,
             blocks: broadcast::channel(EVENT_BUFFER).0,
+            pending: broadcast::channel(EVENT_BUFFER).0,
         }
     }
 }
@@ -439,8 +623,8 @@ impl ChainEvents {
         Self::default()
     }
 
-    /// Watch `chain` and publish every new block and head until `stop`
-    /// resolves.
+    /// Watch `chain` and publish every new block, head and pending
+    /// transaction until `stop` resolves.
     pub async fn publish<S>(
         self,
         chain: SharedChain<S>,
@@ -448,9 +632,13 @@ impl ChainEvents {
     ) where
         S: Storage + Send + 'static,
     {
-        let (mut height, mut finalized) = {
+        let (mut height, mut finalized, mut arrivals) = {
             let chain = lock(&chain);
-            (chain.height(), chain.finalized_height())
+            (
+                chain.height(),
+                chain.finalized_height(),
+                chain.mempool.arrival_cursor(),
+            )
         };
         let mut ticker = tokio::time::interval(EVENT_POLL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -462,6 +650,15 @@ impl ChainEvents {
             }
             let (head, blocks) = {
                 let chain = lock(&chain);
+                if self.pending.receiver_count() > 0 {
+                    let (arrived, cursor) = chain.mempool.arrived_since(arrivals);
+                    for tx in arrived {
+                        let _ = self.pending.send(Arc::new(TransactionJson::from(tx)));
+                    }
+                    arrivals = cursor;
+                } else {
+                    arrivals = chain.mempool.arrival_cursor();
+                }
                 if chain.height() == height && chain.finalized_height() == finalized {
                     continue;
                 }
@@ -552,6 +749,16 @@ where
         )
         .expect("unique method name");
 
+    let pending = events.pending.clone();
+    module
+        .register_subscription(
+            "nexora_subscribePendingTransactions",
+            "nexora_pendingTransaction",
+            "nexora_unsubscribePendingTransactions",
+            move |_, pending_sink, _, _| forward(pending_sink, pending.subscribe()),
+        )
+        .expect("unique method name");
+
     let cache = snapshots.clone();
     module
         .register_method("nexora_getSnapshots", move |_, _, _| {
@@ -608,6 +815,7 @@ where
                 address: address.to_hex(),
                 balance: account.balance.to_string(),
                 nonce: account.nonce,
+                next_nonce: chain.mempool.next_nonce(&address, account.nonce),
                 home_cluster: account.home_cluster.map(|c| c.name().to_lowercase()),
             })
         })
@@ -654,21 +862,99 @@ where
             if let Some((block, index, receipt)) =
                 chain.transaction_by_hash(hash).map_err(chain_error)?
             {
-                return Ok::<_, ErrorObjectOwned>(Some(TxLookupJson {
-                    transaction: TransactionJson::from(&block.transactions[index]),
-                    block_hash: Some(block.hash().to_hex_0x()),
-                    block_height: Some(block.header.height),
-                    index: Some(index as u32),
-                    receipt: receipt.as_ref().map(ReceiptJson::from),
-                }));
+                return Ok::<_, ErrorObjectOwned>(Some(TxLookupJson::included(
+                    &block,
+                    index,
+                    receipt.as_ref(),
+                )));
             }
-            Ok(chain.mempool.get(&hash).map(|tx| TxLookupJson {
-                transaction: TransactionJson::from(tx),
-                block_hash: None,
-                block_height: None,
-                index: None,
-                receipt: None,
-            }))
+            Ok(chain.mempool.get(&hash).map(TxLookupJson::pending))
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getTransactionsByAddress", |params, chain, _| {
+            let mut params = params.sequence();
+            let address: String = params.next()?;
+            let address = parse_address(&address).map_err(invalid_params)?;
+            let page: HistoryPageJson = params.optional_next()?.unwrap_or_default();
+            let limit = page
+                .limit
+                .unwrap_or(HISTORY_PAGE)
+                .clamp(1, HISTORY_PAGE_MAX);
+            let before = page.before.map(|c| (c.height, c.index));
+            let chain = lock(chain);
+            let found = chain
+                .address_history(address, before, limit as usize)
+                .map_err(chain_error)?;
+            let transactions: Vec<TxLookupJson> = found
+                .iter()
+                .map(|(block, index, receipt)| {
+                    TxLookupJson::included(block, *index, receipt.as_ref())
+                })
+                .collect();
+            let next = (transactions.len() == limit as usize)
+                .then(|| found.last())
+                .flatten()
+                .map(|(block, index, _)| HistoryCursorJson {
+                    height: block.header.height,
+                    index: *index as u32,
+                });
+            Ok::<_, ErrorObjectOwned>(AddressHistoryJson { transactions, next })
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getPendingTransactions", |params, chain, _| {
+            let address: Option<String> = params.sequence().optional_next()?;
+            let address = address
+                .as_deref()
+                .map(parse_address)
+                .transpose()
+                .map_err(invalid_params)?;
+            let chain = lock(chain);
+            let mut txs = match address {
+                Some(address) => chain.mempool.pending_from(&address),
+                None => chain.mempool.pending(),
+            };
+            if address.is_none() {
+                // Best paying first, as producers pick them.
+                txs.sort_by(|a, b| b.gas_price.cmp(&a.gas_price).then(a.nonce.cmp(&b.nonce)));
+            }
+            Ok::<_, ErrorObjectOwned>(
+                txs.into_iter()
+                    .take(PENDING_MAX)
+                    .map(TransactionJson::from)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_feeHistory", |params, chain, _| {
+            let count: u64 = params.one()?;
+            let chain = lock(chain);
+            let blocks =
+                fee_blocks(&chain, count.clamp(1, FEE_HISTORY_MAX)).map_err(chain_error)?;
+            Ok::<_, ErrorObjectOwned>(FeeHistoryJson {
+                blocks,
+                next_base_fee: chain.next_base_fee(),
+            })
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_suggestFee", |_, chain, _| {
+            let chain = lock(chain);
+            let blocks = fee_blocks(&chain, FEE_SUGGEST_BLOCKS).map_err(chain_error)?;
+            let base_fee = chain.next_base_fee();
+            let step = base_fee.div_ceil(crate::economics::BASE_FEE_CHANGE_DENOMINATOR);
+            let tip = suggested_tip(&blocks, step);
+            Ok::<_, ErrorObjectOwned>(FeeSuggestionJson {
+                base_fee,
+                tip,
+                gas_price: base_fee.saturating_add(step).saturating_add(tip),
+            })
         })
         .expect("unique method name");
 
@@ -716,6 +1002,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggested_tips_come_from_busy_blocks_without_compounding() {
+        let block = |gas_used, min_tip| FeeBlockJson {
+            height: 1,
+            base_fee: 80,
+            gas_used,
+            gas_target: 100,
+            tx_count: 1,
+            median_tip: min_tip,
+            min_tip,
+        };
+        // Quiet blocks: whatever people paid, no tip is needed.
+        assert_eq!(suggested_tip(&[block(50, Some(500))], 10), 0);
+        // Busy blocks whose cheapest tip is just our own headroom: none.
+        assert_eq!(suggested_tip(&vec![block(150, Some(10)); 3], 10), 0);
+        // Outbid: the excess over the headroom carries over, unchanged.
+        let busy = [
+            block(150, Some(30)),
+            block(150, Some(40)),
+            block(50, Some(900)),
+        ];
+        assert_eq!(suggested_tip(&busy, 10), 30);
+    }
     use crate::crypto::{Address, PrivateKey};
     use crate::types::transaction::TransactionBuilder;
 

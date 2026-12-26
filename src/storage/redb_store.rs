@@ -11,6 +11,7 @@
 //! | `receipts`      | block hash     | bincode `Vec<Receipt>`   |
 //! | `accounts`      | address        | bincode `Account`        |
 //! | `tx_index`      | tx hash        | block hash ‖ index (u32) |
+//! | `address_txs`   | address ‖ height (u64) ‖ index (u32), big-endian | tx hash |
 //! | `singletons`    | name           | tip, metadata, validators, … |
 //!
 //! Accounts get a table of their own so that a block writes only the
@@ -19,8 +20,11 @@
 //!
 //! bincode is fine here: this is local storage, never hashed by consensus.
 
-use super::{ChainMetadata, Storage, StorageError, StorageResult, TxLocation};
+use super::{
+    transaction_parties, AddressTx, ChainMetadata, Storage, StorageError, StorageResult, TxLocation,
+};
 use crate::consensus::ActivityScorer;
+use crate::crypto::Address;
 use crate::crypto::Hash;
 use crate::execution::TransactionReceipt;
 use crate::state::WorldState;
@@ -39,11 +43,22 @@ const RECEIPTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("receipts")
 const SINGLETONS: TableDefinition<&str, &[u8]> = TableDefinition::new("singletons");
 const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
 const TX_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_index");
+const ADDRESS_TXS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("address_txs");
 
 const KEY_CANONICAL_TIP: &str = "canonical_tip";
 const KEY_METADATA: &str = "metadata";
 const KEY_VALIDATORS: &str = "validators";
 const KEY_SCORER: &str = "activity_scorer";
+
+/// `address ‖ height ‖ index`, big-endian, so one address's entries are
+/// contiguous and in chain order.
+fn address_key(address: &Address, height: u64, index: u32) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    key[..20].copy_from_slice(&address.0);
+    key[20..28].copy_from_slice(&height.to_be_bytes());
+    key[28..].copy_from_slice(&index.to_be_bytes());
+    key
+}
 
 fn db_err(err: impl fmt::Display) -> StorageError {
     StorageError::Corrupt(err.to_string())
@@ -85,6 +100,7 @@ impl RedbStorage {
         txn.open_table(SINGLETONS).map_err(db_err)?;
         txn.open_table(ACCOUNTS).map_err(db_err)?;
         txn.open_table(TX_INDEX).map_err(db_err)?;
+        txn.open_table(ADDRESS_TXS).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
 
         Ok(RedbStorage {
@@ -125,12 +141,21 @@ impl RedbStorage {
         block_hash: Hash,
     ) -> StorageResult<()> {
         let mut table = txn.open_table(TX_INDEX).map_err(db_err)?;
+        let mut history = txn.open_table(ADDRESS_TXS).map_err(db_err)?;
+        let height = block.header.height;
         for (index, tx) in block.transactions.iter().enumerate() {
+            let tx_hash = tx.hash();
             let mut value = block_hash.as_bytes().to_vec();
             value.extend_from_slice(&(index as u32).to_be_bytes());
             table
-                .insert(tx.hash().as_bytes().as_slice(), value.as_slice())
+                .insert(tx_hash.as_bytes().as_slice(), value.as_slice())
                 .map_err(db_err)?;
+            for party in transaction_parties(tx) {
+                let key = address_key(&party, height, index as u32);
+                history
+                    .insert(key.as_slice(), tx_hash.as_bytes().as_slice())
+                    .map_err(db_err)?;
+            }
         }
         Ok(())
     }
@@ -281,6 +306,40 @@ impl Storage for RedbStorage {
             block_hash: Hash(block_hash),
             index,
         }))
+    }
+
+    fn address_transactions(
+        &self,
+        address: Address,
+        before: Option<(u64, u32)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AddressTx>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(ADDRESS_TXS).map_err(db_err)?;
+        let start = address_key(&address, 0, 0);
+        let (height, index) = before.unwrap_or((u64::MAX, u32::MAX));
+        let end = address_key(&address, height, index);
+        let mut found = Vec::new();
+        for entry in table
+            .range(start.as_slice()..end.as_slice())
+            .map_err(db_err)?
+            .rev()
+            .take(limit)
+        {
+            let (key, value) = entry.map_err(db_err)?;
+            let (key, value) = (key.value(), value.value());
+            if key.len() != 32 || value.len() != 32 {
+                return Err(StorageError::Corrupt("bad address index entry".into()));
+            }
+            let mut tx_hash = [0u8; 32];
+            tx_hash.copy_from_slice(value);
+            found.push(AddressTx {
+                height: u64::from_be_bytes(key[20..28].try_into().expect("8 bytes")),
+                index: u32::from_be_bytes(key[28..].try_into().expect("4 bytes")),
+                tx_hash: Hash(tx_hash),
+            });
+        }
+        Ok(found)
     }
 
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {

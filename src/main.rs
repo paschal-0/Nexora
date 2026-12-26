@@ -189,7 +189,7 @@ enum Command {
         /// Cluster to submit through.
         #[arg(long, default_value = "africa")]
         cluster: ClusterId,
-        /// Fee cap per gas, in base units; 0 offers twice the current base fee.
+        /// Fee cap per gas, in base units; 0 takes the node's suggestion (nexora_suggestFee).
         #[arg(long, default_value_t = 0)]
         gas_price: u64,
         #[arg(long, default_value = DEFAULT_RPC)]
@@ -217,7 +217,7 @@ enum Command {
         /// for the ASN diversity cap.
         #[arg(long)]
         asn_map: Option<PathBuf>,
-        /// Fee cap per gas, in base units; 0 offers twice the current base fee.
+        /// Fee cap per gas, in base units; 0 takes the node's suggestion (nexora_suggestFee).
         #[arg(long, default_value_t = 0)]
         gas_price: u64,
     },
@@ -323,7 +323,7 @@ struct OperatorArgs {
     /// seed, or a path to a file containing one.
     #[arg(long)]
     key: String,
-    /// Fee cap per gas, in base units; 0 offers twice the current base fee.
+    /// Fee cap per gas, in base units; 0 takes the node's suggestion (nexora_suggestFee).
     #[arg(long, default_value_t = 0)]
     gas_price: u64,
     #[arg(long, default_value = DEFAULT_RPC)]

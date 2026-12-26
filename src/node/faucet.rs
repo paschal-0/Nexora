@@ -125,17 +125,18 @@ impl Faucet {
             .head()
             .await
             .map_err(|e| error(StatusCode::BAD_GATEWAY, e))?;
-        let account = self
+        let account_nonce = self
             .client
-            .account(&self.address)
+            .next_nonce(&self.address)
             .await
             .map_err(|e| error(StatusCode::BAD_GATEWAY, e))?;
-        let nonce = limits.next_nonce.max(account.nonce);
+        let nonce = limits.next_nonce.max(account_nonce);
+        let gas_price = self.client.gas_price(&head).await;
         let tx = TransactionBuilder::new(nonce, self.config.cluster)
             .chain_id(head.chain_id)
             .to(to)
             .value(self.config.amount)
-            .gas_price(head.base_fee.max(1).saturating_mul(2))
+            .gas_price(gas_price)
             .sign(&self.config.key);
         let hash = self.client.send(&tx).await.map_err(|e| {
             log::warn!("faucet claim for {to} failed: {e}");

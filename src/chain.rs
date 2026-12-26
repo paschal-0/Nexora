@@ -501,6 +501,28 @@ impl<S: Storage> Blockchain<S> {
         Ok(Some((block, index, receipt)))
     }
 
+    /// Included transactions sent from or to `address`, newest first: at
+    /// most `limit`, strictly before `before` (height, index) when given.
+    /// Nodes restored from a snapshot know only what came after it.
+    pub fn address_history(
+        &self,
+        address: Address,
+        before: Option<(u64, u32)>,
+        limit: usize,
+    ) -> Result<Vec<(Block, usize, Option<TransactionReceipt>)>, String> {
+        let entries = self
+            .storage
+            .address_transactions(address, before, limit)
+            .map_err(|err| err.to_string())?;
+        let mut found = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(tx) = self.transaction_by_hash(entry.tx_hash)? {
+                found.push(tx);
+            }
+        }
+        Ok(found)
+    }
+
     pub fn receipts_by_block_hash(
         &self,
         hash: Hash,
@@ -1921,6 +1943,43 @@ mod tests {
             .value(1)
             .gas_price(gas_price)
             .sign(&net.sender)
+    }
+
+    #[test]
+    fn address_history_pages_newest_first() {
+        let mut config = ChainConfig::dev();
+        config.min_base_fee = 10;
+        let mut net = Net::with_config(&[ClusterId::AFRICA], config);
+        let sender = addr_of(&net.sender);
+        let recipient = addr_of(&key(9));
+        let mut hashes = Vec::new();
+        for (height, nonces) in [(1, [0, 1]), (2, [2, 3])] {
+            for nonce in nonces {
+                let tx = priced_transfer(&net, nonce, 20);
+                hashes.push(tx.hash());
+                net.chain.add_transaction(tx).unwrap();
+            }
+            net.advance(height);
+        }
+        let positions = |address, before, limit| {
+            net.chain
+                .address_history(address, before, limit)
+                .unwrap()
+                .into_iter()
+                .map(|(block, index, receipt)| {
+                    assert!(receipt.unwrap().success);
+                    (block.header.height, index as u32)
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = [(2, 1), (2, 0), (1, 1), (1, 0)];
+        assert_eq!(positions(recipient, None, 10), all);
+        assert_eq!(positions(sender, None, 10), all);
+        assert_eq!(positions(recipient, None, 3), all[..3]);
+        assert_eq!(positions(recipient, Some((2, 0)), 10), all[2..]);
+        assert!(positions(addr_of(&key(7)), None, 10).is_empty());
+        let newest = net.chain.address_history(recipient, None, 1).unwrap();
+        assert_eq!(newest[0].0.transactions[newest[0].1].hash(), hashes[3]);
     }
 
     #[test]

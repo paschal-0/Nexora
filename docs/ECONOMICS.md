@@ -30,9 +30,15 @@ EIP-1559 works like this:
   - `gas_used × (gas_price − base_fee)` is the **tip**, paid to the block
     producer's operator.
 
-The next block's base fee is the `base_fee` field of `nexora_head`. The CLI
-offers twice that by default (`--gas-price 0`), so a transaction survives a
-few full blocks in a row.
+The next block's base fee is the `base_fee` field of `nexora_head`.
+`nexora_suggestFee` turns it into a price to offer: the base fee, plus one
+step of headroom (⅛, the most it can rise in a block), plus a tip. The tip
+is 0 unless recent blocks were busy (over the gas target). Then it is what
+the cheapest transactions in those blocks paid beyond that headroom. All of
+`gas_price − base_fee` goes to the producer, so the headroom is not refunded:
+it is kept to one step. The CLI and the faucet use this suggestion by
+default (`--gas-price 0`). `nexora_feeHistory` shows the base fee, gas used
+and tips of recent blocks.
 
 ## Block rewards and halving
 

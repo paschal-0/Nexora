@@ -1,7 +1,9 @@
 //! A JSON-RPC client for the node API (`super::rpc`), shared by the CLI and
 //! the anchor service.
 
-use super::rpc::{AccountJson, AnchorJson, HeadJson, TransactionJson, ValidatorJson};
+use super::rpc::{
+    AccountJson, AnchorJson, FeeSuggestionJson, HeadJson, TransactionJson, ValidatorJson,
+};
 use super::snapshots::SnapshotInfoJson;
 use crate::crypto::{Address, PrivateKey};
 use crate::types::cluster::ClusterId;
@@ -44,6 +46,26 @@ impl RpcClient {
             .request("nexora_getAccount", rpc_params![address.to_hex()])
             .await
             .map_err(|e| self.err(e))
+    }
+
+    /// A `gas_price` likely to be included soon. Nodes from before
+    /// `nexora_suggestFee` get twice the head's base fee instead.
+    pub async fn gas_price(&self, head: &HeadJson) -> u64 {
+        match self
+            .inner
+            .request::<FeeSuggestionJson, _>("nexora_suggestFee", rpc_params![])
+            .await
+        {
+            Ok(fee) => fee.gas_price.max(1),
+            Err(_) => head.base_fee.max(1).saturating_mul(2),
+        }
+    }
+
+    /// The nonce `address`'s next transaction should carry, counting its
+    /// pending transactions (older nodes report only the account nonce).
+    pub async fn next_nonce(&self, address: &Address) -> Result<u64, String> {
+        let account = self.account(address).await?;
+        Ok(account.next_nonce.max(account.nonce))
     }
 
     pub async fn validators(&self) -> Result<Vec<ValidatorJson>, String> {
@@ -107,8 +129,7 @@ impl RpcClient {
     }
 
     /// Sign and submit a transaction from `key` at its next nonce; returns
-    /// the transaction hash. A `gas_price` of 0 offers twice the current
-    /// base fee.
+    /// the transaction hash. A `gas_price` of 0 takes the node's suggestion.
     pub async fn submit(
         &self,
         key: &PrivateKey,
@@ -120,13 +141,12 @@ impl RpcClient {
     ) -> Result<String, String> {
         let from = Address::from_public_key(&key.public_key());
         let head = self.head().await?;
-        // Twice the base fee leaves room for it to rise before inclusion.
         let gas_price = match gas_price {
-            0 => head.base_fee.max(1).saturating_mul(2),
+            0 => self.gas_price(&head).await,
             price => price,
         };
-        let account = self.account(&from).await?;
-        let tx = TransactionBuilder::new(account.nonce, cluster)
+        let nonce = self.next_nonce(&from).await?;
+        let tx = TransactionBuilder::new(nonce, cluster)
             .chain_id(head.chain_id)
             .to(to)
             .value(value)

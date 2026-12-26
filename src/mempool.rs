@@ -7,7 +7,10 @@ use crate::crypto::Hash;
 use crate::state::WorldState;
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// How many recent arrivals the pool remembers for `arrived_since`.
+pub const ARRIVAL_LOG: usize = 4096;
 
 /// The transaction mempool — holds validated pending transactions.
 pub struct Mempool {
@@ -16,6 +19,10 @@ pub struct Mempool {
 
     /// Maximum number of transactions to hold.
     max_size: usize,
+
+    /// Recent arrivals in order, each with a sequence number, for feeds.
+    arrivals: VecDeque<(u64, Hash)>,
+    next_arrival: u64,
 }
 
 impl Mempool {
@@ -24,6 +31,8 @@ impl Mempool {
         Mempool {
             transactions: HashMap::new(),
             max_size,
+            arrivals: VecDeque::new(),
+            next_arrival: 0,
         }
     }
 
@@ -81,6 +90,11 @@ impl Mempool {
         }
 
         self.transactions.insert(tx_hash, tx);
+        if self.arrivals.len() == ARRIVAL_LOG {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.push_back((self.next_arrival, tx_hash));
+        self.next_arrival += 1;
         Ok(tx_hash)
     }
 
@@ -183,6 +197,50 @@ impl Mempool {
         self.transactions.get(hash)
     }
 
+    /// The sequence number the next arrival will get.
+    pub fn arrival_cursor(&self) -> u64 {
+        self.next_arrival
+    }
+
+    /// Transactions that arrived at or after `cursor` and are still
+    /// pending, oldest first, and the cursor to ask from next time. Only the
+    /// last `ARRIVAL_LOG` arrivals are remembered.
+    pub fn arrived_since(&self, cursor: u64) -> (Vec<&SignedTransaction>, u64) {
+        let txs = self
+            .arrivals
+            .iter()
+            .filter(|(seq, _)| *seq >= cursor)
+            .filter_map(|(_, hash)| self.transactions.get(hash))
+            .collect();
+        (txs, self.next_arrival)
+    }
+
+    /// Pending transactions from `sender`, by nonce.
+    pub fn pending_from(&self, sender: &Address) -> Vec<&SignedTransaction> {
+        let mut txs: Vec<_> = self
+            .transactions
+            .values()
+            .filter(|tx| tx.from == *sender)
+            .collect();
+        txs.sort_by_key(|tx| tx.nonce);
+        txs
+    }
+
+    /// The nonce `sender`'s next transaction should carry: past its
+    /// account nonce and every pending transaction that follows on without
+    /// a gap.
+    pub fn next_nonce(&self, sender: &Address, account_nonce: u64) -> u64 {
+        let mut next = account_nonce;
+        for tx in self.pending_from(sender) {
+            if tx.nonce == next {
+                next += 1;
+            } else if tx.nonce > next {
+                break;
+            }
+        }
+        next
+    }
+
     /// Get all pending transactions (unsorted).
     pub fn pending(&self) -> Vec<&SignedTransaction> {
         self.transactions.values().collect()
@@ -248,6 +306,37 @@ mod tests {
         let result = pool.add(tx, &state);
         assert!(result.is_ok());
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn arrivals_are_fed_in_order_and_next_nonce_skips_pending() {
+        let (sk, addr, state) = setup();
+        let mut pool = Mempool::new(100);
+        let tx = |nonce| {
+            TransactionBuilder::new(nonce, ClusterId::AFRICA)
+                .value(1)
+                .sign(&sk)
+        };
+        let start = pool.arrival_cursor();
+        let first = pool.add(tx(0), &state).unwrap();
+        let second = pool.add(tx(1), &state).unwrap();
+        let (seen, cursor) = pool.arrived_since(start);
+        assert_eq!(
+            seen.iter().map(|t| t.hash()).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert!(pool.arrived_since(cursor).0.is_empty());
+
+        // 0 and 1 pending, 3 waits behind a gap: the next one is 2.
+        pool.add(tx(3), &state).unwrap();
+        assert_eq!(pool.next_nonce(&addr, 0), 2);
+        assert_eq!(pool.pending_from(&addr).len(), 3);
+        // Included transactions leave the pool; the account nonce moved on.
+        pool.remove(&first);
+        pool.remove(&second);
+        assert_eq!(pool.next_nonce(&addr, 2), 2);
+        let (seen, _) = pool.arrived_since(start);
+        assert_eq!(seen.len(), 1, "only what is still pending is fed");
     }
 
     #[test]

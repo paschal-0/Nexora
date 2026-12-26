@@ -24,6 +24,9 @@ const READ_METHODS: &[(&str, usize)] = &[
     ("nexora_getAccount", 1),
     ("nexora_getValidators", 0),
     ("nexora_getAnchors", 0),
+    // First page only: the explorer forwards no paging objects.
+    ("nexora_getTransactionsByAddress", 1),
+    ("nexora_suggestFee", 0),
 ];
 
 /// The parameters to forward for `method`, or why the request is refused.

@@ -103,6 +103,17 @@ function txTable(txs, receipts) {
     </table></div>`;
 }
 
+function historyTable(list) {
+  if (!list.length) return '<p class="muted">No transactions.</p>';
+  return `<div class="scroll"><table><tr><th>Hash</th><th>Block</th><th>From</th><th>To</th><th>Value</th><th>Fee</th><th>Result</th></tr>
+    ${list.map((t) => { const x = t.transaction, r = t.receipt;
+      return `<tr><td>${hashLink('tx', x.hash)}</td><td>${blockLink(t.block_height)}</td><td>${hashLink('account', x.from)}</td>
+      <td>${x.to ? hashLink('account', x.to) : '<span class="muted">—</span>'}</td><td>${nxr(x.value)}</td>
+      <td>${t.fee ? nxr(t.fee.paid) : ''}</td>
+      <td>${r ? (r.success ? '<span class="ok">ok</span>' : `<span class="bad">${esc(r.error || 'failed')}</span>`) : ''}</td></tr>`; }).join('')}
+    </table></div>`;
+}
+
 async function block(id) {
   const b = /^\d+$/.test(id) ? await rpc('nexora_getBlockByHeight', Number(id)) : await rpc('nexora_getBlockByHash', id);
   view.innerHTML = `<h1>Block ${b.height}</h1>` + kv([
@@ -139,20 +150,23 @@ async function tx(hash) {
     ['Nonce', x.nonce],
     ['Cluster', esc(x.cluster)],
     ['Gas used / limit', `${r ? r.gas_used.toLocaleString() : '—'} / ${x.gas_limit.toLocaleString()}`],
-    ['Fee cap', x.gas_price + ' per gas'],
+    ['Gas price', x.gas_price + ' per gas'],
+    ['Fee', t.fee ? `${nxr(t.fee.paid)} (${nxr(t.fee.burned)} burned, ${nxr(t.fee.tip)} tip)` : '—'],
     ['Data', x.data && x.data !== '0x' ? `<span class="mono">${esc(x.data)}</span>` : '—'],
   ]);
 }
 
 async function account(address) {
-  const [a, validators] = await Promise.all([rpc('nexora_getAccount', address), rpc('nexora_getValidators')]);
+  const [a, validators, history] = await Promise.all([rpc('nexora_getAccount', address), rpc('nexora_getValidators'),
+    rpc('nexora_getTransactionsByAddress', address).catch(() => null)]);
   const operated = validators.filter((v) => v.operator.toLowerCase() === a.address.toLowerCase());
   view.innerHTML = `<h1>Account</h1>` + kv([
     ['Address', `<span class="mono">${esc(a.address)}</span>`],
     ['Balance', nxr(a.balance)],
-    ['Nonce', a.nonce],
+    ['Nonce', a.next_nonce > a.nonce ? `${a.nonce} (${a.next_nonce - a.nonce} pending)` : a.nonce],
     ['Home cluster', esc(a.home_cluster || '—')],
-  ]) + (operated.length ? `<h2>Validators operated</h2>` + validatorTable(operated) : '');
+  ]) + (operated.length ? `<h2>Validators operated</h2>` + validatorTable(operated) : '') +
+    (history ? `<h2>Recent transactions</h2>` + historyTable(history.transactions) : '');
 }
 
 function validatorTable(list) {

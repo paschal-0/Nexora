@@ -19,13 +19,13 @@ pub use rocksdb_store::RocksDbStorage;
 
 use crate::config::ChainConfig;
 use crate::consensus::{ActivityScorer, RandomnessBeacon};
-use crate::crypto::Hash;
+use crate::crypto::{Address, Hash};
 use crate::execution::TransactionReceipt;
 use crate::state::WorldState;
 use crate::types::block::{Block, CommitInfo};
 use crate::validators::ValidatorSet;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
@@ -99,8 +99,38 @@ pub struct TxLocation {
     pub index: u32,
 }
 
+/// Where an included transaction sits in an address's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressTx {
+    pub height: u64,
+    pub index: u32,
+    pub tx_hash: Hash,
+}
+
+/// The addresses whose history a transaction belongs to: its sender, and
+/// its recipient when that is someone else.
+pub fn transaction_parties(tx: &crate::types::transaction::SignedTransaction) -> Vec<Address> {
+    let mut parties = vec![tx.from];
+    if let Some(to) = tx.to.filter(|to| *to != tx.from) {
+        parties.push(to);
+    }
+    parties
+}
+
 pub trait Storage: Clone {
     fn is_initialized(&self) -> bool;
+
+    /// Included transactions sent from or to `address`, newest first: at
+    /// most `limit`, all strictly before position `before` (height, index)
+    /// when given. Stores that keep no index answer nothing.
+    fn address_transactions(
+        &self,
+        _address: Address,
+        _before: Option<(u64, u32)>,
+        _limit: usize,
+    ) -> StorageResult<Vec<AddressTx>> {
+        Ok(Vec::new())
+    }
 
     /// The block and position of an included transaction. Stores that keep
     /// no index answer `None`.
@@ -174,6 +204,7 @@ pub struct InMemoryStorage {
     blocks_by_hash: HashMap<Hash, Block>,
     receipts_by_block_hash: HashMap<Hash, Vec<TransactionReceipt>>,
     tx_index: HashMap<Hash, TxLocation>,
+    address_index: HashMap<Address, BTreeMap<(u64, u32), Hash>>,
     canonical_tip: Option<(u64, Hash)>,
     state: Option<WorldState>,
     validators: Option<ValidatorSet>,
@@ -188,6 +219,7 @@ impl InMemoryStorage {
             blocks_by_hash: HashMap::new(),
             receipts_by_block_hash: HashMap::new(),
             tx_index: HashMap::new(),
+            address_index: HashMap::new(),
             canonical_tip: None,
             state: None,
             validators: None,
@@ -259,6 +291,12 @@ impl Storage for InMemoryStorage {
                 index: index as u32,
             };
             self.tx_index.insert(tx.hash(), location);
+            for party in transaction_parties(tx) {
+                self.address_index
+                    .entry(party)
+                    .or_default()
+                    .insert((height, index as u32), tx.hash());
+            }
         }
         self.blocks_by_height.insert(height, hash);
         self.blocks_by_hash.insert(hash, block);
@@ -267,6 +305,29 @@ impl Storage for InMemoryStorage {
 
     fn get_tx_location(&self, tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
         Ok(self.tx_index.get(&tx_hash).copied())
+    }
+
+    fn address_transactions(
+        &self,
+        address: Address,
+        before: Option<(u64, u32)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AddressTx>> {
+        let Some(history) = self.address_index.get(&address) else {
+            return Ok(Vec::new());
+        };
+        // No position is (MAX, MAX): a block never holds 2^32 transactions.
+        let end = before.unwrap_or((u64::MAX, u32::MAX));
+        Ok(history
+            .range(..end)
+            .rev()
+            .take(limit)
+            .map(|(&(height, index), &tx_hash)| AddressTx {
+                height,
+                index,
+                tx_hash,
+            })
+            .collect())
     }
 
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {
