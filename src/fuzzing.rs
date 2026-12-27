@@ -15,6 +15,7 @@
 //! | [`staking_call`]    | transaction data sent to the staking address  |
 //! | [`attest_packet`]   | an attestation challenge or answer (UDP)      |
 //! | [`transaction_json`]| a transaction submitted over RPC              |
+//! | [`light_block`]     | a light block from a node (`nexora light`)    |
 
 use crate::chain::Blockchain;
 use crate::node::attest::{Answer, Challenge};
@@ -107,5 +108,15 @@ pub fn transaction_json(data: &[u8]) {
                 .expect("a decoded transaction converts back");
             assert_eq!(back.hash(), tx.hash());
         }
+    }
+}
+
+/// A light block as a light client reads it from a node it does not trust.
+pub fn light_block(data: &[u8]) {
+    if let Ok(block) = crate::light::LightBlock::decode(data) {
+        let _ = block.verify("nexora-dev");
+        let again = crate::light::LightBlock::decode(&block.encode())
+            .expect("re-encoded light blocks decode");
+        assert_eq!(again, block);
     }
 }

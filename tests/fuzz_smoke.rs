@@ -251,3 +251,25 @@ fn transaction_json() {
     let seeds = vec![serde_json::to_vec(&TransactionJson::from(&tx)).unwrap()];
     run("tx", fuzzing::transaction_json, &seeds, 5_000);
 }
+
+#[test]
+fn light_blocks() {
+    let (mut chain, block) = dev_chain_with_block();
+    chain.apply_block(block).unwrap();
+    let tip = chain.tip().clone();
+    let seed = nexora::light::LightBlock {
+        header: tip.header.clone(),
+        commit: nexora::types::block::CommitInfo {
+            height: tip.header.height,
+            round: 0,
+            block_hash: tip.hash(),
+            signatures: Vec::new(),
+        },
+        voters: chain.tip_voters().clone(),
+        next_validators: chain.validators.commitment(),
+        scorer: nexora::crypto::Hash::ZERO,
+        beacon: nexora::crypto::Hash::ZERO,
+        total_burned: chain.total_burned(),
+    };
+    run("light", fuzzing::light_block, &[seed.encode()], 3_000);
+}

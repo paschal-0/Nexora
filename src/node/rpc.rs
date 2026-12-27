@@ -506,6 +506,37 @@ pub struct AccountJson {
     pub home_cluster: Option<String>,
 }
 
+/// The finalized tip for a light client (`nexora_getLightBlock`, see
+/// `crate::light`). As with account proofs, only `encoded` counts; the rest
+/// is for display.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LightBlockJson {
+    pub height: u64,
+    pub block_hash: String,
+    /// Commitment to the block's voters.
+    pub voters_commitment: String,
+    pub encoded: String,
+}
+
+impl LightBlockJson {
+    pub fn new(block: &crate::light::LightBlock) -> Self {
+        LightBlockJson {
+            height: block.header.height,
+            block_hash: block.header.hash().to_hex_0x(),
+            voters_commitment: crate::light::voters_commitment(&crate::light::voters_of(
+                &block.voters,
+            ))
+            .to_hex_0x(),
+            encoded: hex0x(block.encode()),
+        }
+    }
+
+    /// The light block to verify.
+    pub fn decode(&self) -> Result<crate::light::LightBlock, String> {
+        crate::light::LightBlock::decode(&super::format::parse_hex_bytes(&self.encoded)?)
+    }
+}
+
 /// A verifiable account read (`nexora_getAccountProof`, see
 /// `crate::light`). The readable fields are for display; `encoded` is the
 /// whole proof (bincode, hex), which [`AccountProofJson::decode`] turns
@@ -904,6 +935,13 @@ where
                 next_nonce: chain.mempool.next_nonce(&address, account.nonce),
                 home_cluster: account.home_cluster.map(|c| c.name().to_lowercase()),
             })
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getLightBlock", |_, chain, _| {
+            let block = lock(chain).light_block().map_err(chain_error)?;
+            Ok::<_, ErrorObjectOwned>(LightBlockJson::new(&block))
         })
         .expect("unique method name");
 

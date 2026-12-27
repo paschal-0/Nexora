@@ -224,13 +224,45 @@ enum Command {
         /// The validator commitment you trust (0x…).
         #[arg(
             long,
-            conflicts_with = "trusted_rpc",
-            required_unless_present = "trusted_rpc"
+            conflicts_with_all = ["trusted_rpc", "trust"],
+            required_unless_present_any = ["trusted_rpc", "trust"]
         )]
         voters: Option<String>,
         /// Another node, run by someone else, to take the commitment from.
+        #[arg(long, conflicts_with = "trust")]
+        trusted_rpc: Option<String>,
+        /// A light client's trust file (`nexora light`): brought up to the
+        /// tip first, then used to check the read.
+        #[arg(long)]
+        trust: Option<PathBuf>,
+        /// With --trust: the trusting period, in hours.
+        #[arg(long, default_value_t = DEFAULT_TRUSTING_PERIOD_HOURS)]
+        trusting_period_hours: u64,
+    },
+    /// Follow the chain as a light client: keep one finalized block you
+    /// trust in a file, and move it to the tip, checking each step against
+    /// the validators you trusted before. The first run anchors on a
+    /// validator commitment you trust (--voters or --trusted-rpc).
+    Light {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+        /// Where the trusted block is kept.
+        #[arg(long, default_value = "light-trust.json")]
+        trust: PathBuf,
+        /// First run only: the validator commitment you trust (0x…).
+        #[arg(long, conflicts_with = "trusted_rpc")]
+        voters: Option<String>,
+        /// First run only: another node to take the commitment from.
         #[arg(long)]
         trusted_rpc: Option<String>,
+        /// Keep following the tip.
+        #[arg(long)]
+        follow: bool,
+        /// How long a trusted block stays good, in hours. Keep it well
+        /// below the unbonding period (21 days), after which the
+        /// validators you trust may have left with their stake.
+        #[arg(long, default_value_t = DEFAULT_TRUSTING_PERIOD_HOURS)]
+        trusting_period_hours: u64,
     },
     /// Print the node's p2p peer id, creating its network key in the data
     /// directory if there is none yet (for gentx --p2p and peers' --peer).
@@ -594,7 +626,35 @@ fn main() -> ExitCode {
                 rpc,
                 voters,
                 trusted_rpc,
-            }) => prove_account(&address, &rpc, voters.as_deref(), trusted_rpc.as_deref()).await,
+                trust,
+                trusting_period_hours,
+            }) => match trust {
+                Some(trust) => {
+                    prove_account_trusted(&address, &rpc, &trust, hours_ms(trusting_period_hours))
+                        .await
+                }
+                None => {
+                    prove_account(&address, &rpc, voters.as_deref(), trusted_rpc.as_deref()).await
+                }
+            },
+            Some(Command::Light {
+                rpc,
+                trust,
+                voters,
+                trusted_rpc,
+                follow,
+                trusting_period_hours,
+            }) => {
+                light(
+                    &rpc,
+                    &trust,
+                    voters.as_deref(),
+                    trusted_rpc.as_deref(),
+                    follow,
+                    hours_ms(trusting_period_hours),
+                )
+                .await
+            }
             Some(Command::Snapshots { rpc }) => list_snapshots(&rpc).await,
             Some(Command::PeerId { data_dir }) => {
                 std::fs::create_dir_all(&data_dir)
@@ -1189,6 +1249,166 @@ async fn prove_account(
     );
     println!("nonce     : {}", account.nonce);
     Ok(())
+}
+
+/// Two thirds of the 21-day unbonding period.
+const DEFAULT_TRUSTING_PERIOD_HOURS: u64 = 14 * 24;
+
+fn hours_ms(hours: u64) -> u64 {
+    hours.saturating_mul(3_600_000)
+}
+
+async fn fetch_light_block(url: &str) -> Result<nexora::light::LightBlock, String> {
+    let answer: rpc::LightBlockJson = client(url)?
+        .request("nexora_getLightBlock", rpc_params![])
+        .await
+        .map_err(|e| format!("RPC {url}: {e}"))?;
+    answer.decode()
+}
+
+fn load_trust(path: &Path) -> Result<Option<nexora::light::TrustedState>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| format!("{} is not a trust file: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+fn store_trust(path: &Path, state: &nexora::light::TrustedState) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// The trusted state in `trust`, moved to the tip of `url`. Without a
+/// trust file, anchor on `voters` or `trusted_rpc`'s commitment.
+async fn light_step(
+    url: &str,
+    trust: &Path,
+    voters: Option<&str>,
+    trusted_rpc: Option<&str>,
+    trusting_period_ms: u64,
+) -> Result<nexora::light::TrustedState, String> {
+    use nexora::light::{TrustedState, Update};
+    let block = fetch_light_block(url).await?;
+    let state = match load_trust(trust)? {
+        Some(mut state) => {
+            match state.update(&block, now_ms(), trusting_period_ms)? {
+                Update::Unchanged => {}
+                Update::Next => println!("trusted   : block {} (next block)", state.height),
+                Update::Skipped { skipped } => println!(
+                    "trusted   : block {} (skipped {skipped}, vouched for by the validators trusted before)",
+                    state.height
+                ),
+            }
+            state
+        }
+        None => {
+            let (commitment, chain_id) = match (voters, trusted_rpc) {
+                (Some(hash), _) => (
+                    nexora::node::format::parse_hash(hash)?,
+                    block.header.chain_id.clone(),
+                ),
+                (None, Some(other)) => {
+                    let head: HeadJson = client(other)?
+                        .request("nexora_head", rpc_params![])
+                        .await
+                        .map_err(|e| format!("RPC {other}: {e}"))?;
+                    (
+                        nexora::node::format::parse_hash(&head.voters_commitment)?,
+                        head.chain_id,
+                    )
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "no trust file at {}: give --voters or --trusted-rpc to start",
+                        trust.display()
+                    ))
+                }
+            };
+            let state = TrustedState::anchor(&block, &chain_id, &commitment).map_err(|err| {
+                format!("{err} (if the nodes are at different epochs, their validators can differ: retry)")
+            })?;
+            println!(
+                "anchored  : block {} on {}, {} validators",
+                state.height,
+                state.chain_id,
+                state.voters.len()
+            );
+            state
+        }
+    };
+    store_trust(trust, &state)?;
+    Ok(state)
+}
+
+async fn light(
+    url: &str,
+    trust: &Path,
+    voters: Option<&str>,
+    trusted_rpc: Option<&str>,
+    follow: bool,
+    trusting_period_ms: u64,
+) -> Result<(), String> {
+    let state = light_step(url, trust, voters, trusted_rpc, trusting_period_ms).await?;
+    println!(
+        "validators: 0x{} ({} voting)",
+        state.voters_commitment().to_hex(),
+        state.voters.len()
+    );
+    if !follow {
+        return Ok(());
+    }
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+        }
+        if let Err(err) = light_step(url, trust, None, None, trusting_period_ms).await {
+            // A refused step leaves the trust file as it was.
+            eprintln!("not moved: {err}");
+        }
+    }
+}
+
+async fn prove_account_trusted(
+    address: &str,
+    url: &str,
+    trust: &Path,
+    trusting_period_ms: u64,
+) -> Result<(), String> {
+    use nexora::node::rpc::AccountProofJson;
+    // The tip can move between the two reads; its validators rarely do.
+    for attempt in 0..3 {
+        let state = light_step(url, trust, None, None, trusting_period_ms).await?;
+        let answer: AccountProofJson = client(url)?
+            .request("nexora_getAccountProof", rpc_params![address])
+            .await
+            .map_err(|e| format!("RPC {url}: {e}"))?;
+        let proof = answer.decode()?;
+        match proof.verify(&state.chain_id, &state.voters_commitment()) {
+            Ok(account) => {
+                println!(
+                    "verified  : finalized block {} ({})",
+                    answer.height, answer.block_hash
+                );
+                println!("address   : {}", proof.address);
+                println!(
+                    "balance   : {} NXR",
+                    nexora::node::format::format_nxr(account.balance)
+                );
+                println!("nonce     : {}", account.nonce);
+                return Ok(());
+            }
+            Err(err) if attempt < 2 => log::debug!("retrying: {err}"),
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("the last attempt returns")
 }
 
 async fn status(url: &str) -> Result<(), String> {

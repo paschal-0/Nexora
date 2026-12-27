@@ -801,6 +801,24 @@ impl<S: Storage> Blockchain<S> {
         })
     }
 
+    /// The finalized tip as a light client needs it to follow the
+    /// validator set (see [`crate::light::LightBlock`]).
+    pub fn light_block(&self) -> Result<crate::light::LightBlock, String> {
+        let commit = self
+            .tip_commit
+            .clone()
+            .ok_or_else(|| "the tip is not finalized yet; try again".to_string())?;
+        Ok(crate::light::LightBlock {
+            header: self.tip().header.clone(),
+            commit,
+            voters: self.tip_voters.clone(),
+            next_validators: self.validators.commitment(),
+            scorer: self.scorer.commitment(),
+            beacon: self.beacon.commitment(),
+            total_burned: self.total_burned,
+        })
+    }
+
     /// The slot whose PoRA leader proposes in BFT `round` of the next
     /// height: a failed round hands over to the next slot's leader.
     pub fn slot_for_round(&self, round: u32) -> u64 {
@@ -1555,8 +1573,13 @@ mod tests {
         }
 
         fn with_config(clusters: &[ClusterId], config: ChainConfig) -> Self {
+            Self::with_keys(clusters, config, 100)
+        }
+
+        /// Validators keyed from seed `first` on.
+        fn with_keys(clusters: &[ClusterId], config: ChainConfig, first: u8) -> Self {
             let validators: Vec<PrivateKey> =
-                (0..clusters.len()).map(|i| key(100 + i as u8)).collect();
+                (0..clusters.len()).map(|i| key(first + i as u8)).collect();
             let sender = key(1);
             let mut genesis = GenesisConfig::new(config.chain_id.clone(), GENESIS_TS)
                 .with_account(addr_of(&sender), Account::nxr_to_base(10_000));
@@ -2672,6 +2695,136 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("upgrade nexora"), "{err}");
         assert_eq!(net.chain.height(), 2);
+    }
+
+    /// Advance one block and finalize it; its light block.
+    fn light_step(net: &mut Net) -> crate::light::LightBlock {
+        let slot = net.chain.tip().header.slot + 1;
+        net.advance(slot);
+        net.finalize_tip();
+        net.chain.light_block().unwrap()
+    }
+
+    const TRUSTING: u64 = 1_000_000;
+
+    #[test]
+    fn a_light_client_follows_the_validators_through_a_change() {
+        use crate::light::{voters_commitment, voters_of, TrustedState, Update};
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        let chain_id = net.chain.config.chain_id.clone();
+        net.advance(1);
+        assert!(net.chain.light_block().is_err(), "tip not finalized");
+        net.finalize_tip();
+        let first = net.chain.light_block().unwrap();
+        let commitment = voters_commitment(&voters_of(net.chain.tip_voters()));
+        assert!(TrustedState::anchor(&first, &chain_id, &Hash::ZERO).is_err());
+        assert!(TrustedState::anchor(&first, "other", &commitment).is_err());
+        let mut trust = TrustedState::anchor(&first, &chain_id, &commitment).unwrap();
+        assert_eq!(trust.voters.len(), 4);
+
+        // The next block: checked exactly.
+        let second = light_step(&mut net);
+        let now = |b: &crate::light::LightBlock| b.header.timestamp + 1;
+        assert_eq!(
+            trust.update(&second, now(&second), TRUSTING),
+            Ok(Update::Next)
+        );
+        assert_eq!(
+            trust.update(&second, now(&second), TRUSTING),
+            Ok(Update::Unchanged)
+        );
+        assert!(trust.update(&first, now(&second), TRUSTING).is_err());
+
+        // A validator double-signs and is jailed: the voters change.
+        let offender = net.validators[3].clone();
+        net.chain
+            .add_evidence(double_vote(&offender, &chain_id, 2))
+            .unwrap();
+        light_step(&mut net);
+        light_step(&mut net);
+        let fifth = light_step(&mut net);
+        assert_eq!(voters_of(&fifth.voters).len(), 3);
+        assert_eq!(
+            trust.update(&fifth, now(&fifth), TRUSTING),
+            Ok(Update::Skipped { skipped: 2 })
+        );
+        assert_eq!(trust.voters.len(), 3);
+        assert!(!trust
+            .voters
+            .iter()
+            .any(|v| v.id == ValidatorId::of(&offender.public_key())));
+        // Exactly, one block at a time, from here on.
+        let sixth = light_step(&mut net);
+        assert_eq!(
+            trust.update(&sixth, now(&sixth), TRUSTING),
+            Ok(Update::Next)
+        );
+
+        // Account reads check against the state the client follows.
+        let proof = net.chain.account_proof(addr_of(&net.sender)).unwrap();
+        assert!(proof.verify(&chain_id, &trust.voters_commitment()).is_ok());
+    }
+
+    #[test]
+    fn a_light_client_refuses_what_its_validators_did_not_sign() {
+        use crate::light::{voters_commitment, voters_of, TrustedState, MAX_CLOCK_DRIFT_MS};
+        // Minute slots, so header times leave room to test clock drift.
+        let mut config = ChainConfig::dev();
+        config.slot_duration_ms = 60_000;
+        let mut net = Net::with_config(&[ClusterId::AFRICA; 4], config.clone());
+        let chain_id = net.chain.config.chain_id.clone();
+        net.advance(1);
+        light_step(&mut net);
+        let trusted_block = net.chain.light_block().unwrap();
+        let commitment = voters_commitment(&voters_of(net.chain.tip_voters()));
+        let trust = TrustedState::anchor(&trusted_block, &chain_id, &commitment).unwrap();
+        let next = light_step(&mut net);
+        let now = next.header.timestamp + 1;
+        let refused = |block: &crate::light::LightBlock, now: u64| {
+            trust.clone().update(block, now, TRUSTING).unwrap_err()
+        };
+
+        // A node that edits the voters, or the parts of the root, is caught.
+        let mut padded = next.clone();
+        let id = ValidatorId::of(&net.validators[0].public_key());
+        padded.voters.add_stake(id, 1).unwrap();
+        assert!(
+            refused(&padded, now).contains("commits to"),
+            "{}",
+            refused(&padded, now)
+        );
+        let mut burned = next.clone();
+        burned.total_burned += 1;
+        assert!(refused(&burned, now).contains("commits to"));
+        let mut thin = next.clone();
+        thin.commit.signatures.truncate(2);
+        assert!(refused(&thin, now).contains("not finalized"));
+
+        // A chain with the same id run by other validators: self-consistent,
+        // fully signed, and refused.
+        let mut impostor = Net::with_keys(&[ClusterId::AFRICA; 4], config, 150);
+        impostor.advance(1);
+        let fake2 = light_step(&mut impostor);
+        assert!(fake2.verify(&chain_id).is_ok());
+        assert!(refused(&fake2, now).contains("different block at trusted height"));
+        let fake3 = light_step(&mut impostor);
+        assert!(refused(&fake3, now).contains("does not follow"));
+        light_step(&mut impostor);
+        let fake5 = light_step(&mut impostor);
+        assert!(
+            refused(&fake5, fake5.header.timestamp).contains("too few"),
+            "{}",
+            refused(&fake5, fake5.header.timestamp)
+        );
+
+        // Trust runs out; clocks are checked.
+        let late = trust.time_ms + TRUSTING + 1;
+        assert!(refused(&next, late).contains("trusting period"));
+        let early = next.header.timestamp - MAX_CLOCK_DRIFT_MS - 1;
+        assert!(refused(&next, early).contains("future"));
+        // Nothing above moved the trusted state.
+        let mut trust = trust;
+        assert!(trust.update(&next, now, TRUSTING).is_ok());
     }
 
     #[test]

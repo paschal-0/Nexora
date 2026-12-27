@@ -46,12 +46,30 @@ pub fn consensus_root(
     total_burned: u128,
     voters: &ValidatorSet,
 ) -> Hash {
+    consensus_root_of(
+        &validators.commitment(),
+        &scorer.commitment(),
+        &beacon.commitment(),
+        total_burned,
+        &voters.commitment(),
+    )
+}
+
+/// [`consensus_root`] from the parts' commitments, as a light client that
+/// holds only some of the parts computes it.
+pub fn consensus_root_of(
+    validators: &Hash,
+    scorer: &Hash,
+    beacon: &Hash,
+    total_burned: u128,
+    voters: &Hash,
+) -> Hash {
     let mut e = Encoder::new(domain::CONSENSUS_ROOT);
-    e.hash(&validators.commitment())
-        .hash(&scorer.commitment())
-        .hash(&beacon.commitment())
+    e.hash(validators)
+        .hash(scorer)
+        .hash(beacon)
         .u128(total_burned)
-        .hash(&voters.commitment());
+        .hash(voters);
     e.digest()
 }
 

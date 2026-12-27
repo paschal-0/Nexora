@@ -161,6 +161,16 @@ finalized tip. `nexora prove-account <address> --rpc <endpoint>
 node>`). It changes only when the validator set or a stake changes, so
 publish it with the genesis file and at each epoch that changes it.
 
+A client that stays online need not look the hash up again.
+`nexora light --rpc <endpoint> --voters <hash>` anchors once and keeps the
+trusted block in `light-trust.json`. Each later run (or `--follow`) moves
+it to the tip and checks every step: exactly for the next block, and
+otherwise only if validators holding over a third of the stake it trusted
+signed the new block. `nexora prove-account <address> --trust
+light-trust.json` then verifies against it. A trust file older than its
+trusting period (14 days by default) is refused, because the validators it
+names may have unbonded since. Anchor anew from a published hash.
+
 ### During the run
 
 - Watch the dashboards in `deploy/monitoring/`. Point Prometheus at the

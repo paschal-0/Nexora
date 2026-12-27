@@ -272,6 +272,35 @@ pub fn verify_commit_with(
     Ok(())
 }
 
+/// The voting power, among `voters`, of the commit's valid precommits.
+/// Signers outside `voters`, repeats and bad signatures count for nothing:
+/// this measures how much of a *different* set (one a light client
+/// trusts) stands behind a commit, not whether the commit is valid.
+pub fn signed_power(
+    commit: &CommitInfo,
+    chain_id: &str,
+    voters: &HashMap<ValidatorId, (PublicKey, u128)>,
+) -> u128 {
+    let mut seen = HashSet::new();
+    commit
+        .signatures
+        .iter()
+        .filter(|sig| seen.insert(sig.validator))
+        .filter_map(|sig| {
+            let (public_key, power) = voters.get(&sig.validator)?;
+            let bytes = vote_sign_bytes(
+                chain_id,
+                VoteType::Precommit,
+                commit.height,
+                commit.round,
+                &commit.block_hash,
+                sig.timestamp,
+            );
+            public_key.verify(&bytes, &sig.signature).then_some(*power)
+        })
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

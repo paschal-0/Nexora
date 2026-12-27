@@ -1708,3 +1708,53 @@ async fn an_account_read_over_rpc_is_verified_against_trusted_validators() {
 
     handle.stop().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_light_client_follows_a_node_over_rpc() {
+    use nexora::light::{TrustedState, Update};
+    use nexora::node::rpc::LightBlockJson;
+    let mut net = memory_net(4);
+    net.run_for(3_000);
+
+    let (handle, addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        net.chain(1),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let fetch = || async {
+        let answer: LightBlockJson = client
+            .request("nexora_getLightBlock", rpc_params![])
+            .await
+            .unwrap();
+        (answer.decode().unwrap(), answer)
+    };
+
+    // Anchor on node 0's word for the validators, as a user would.
+    let trusted = {
+        let chain = net.chain(0);
+        let chain = chain.lock().unwrap();
+        nexora::light::voters_commitment(&nexora::light::voters_of(chain.tip_voters()))
+    };
+    let chain_id = ChainConfig::dev().chain_id;
+    let (block, answer) = fetch().await;
+    assert_eq!(answer.voters_commitment, format!("0x{}", trusted.to_hex()));
+    let mut trust = TrustedState::anchor(&block, &chain_id, &trusted).unwrap();
+    let anchored = trust.height;
+
+    // The chain moves on; the client catches up in one step.
+    net.run_for(3_000);
+    let (block, _) = fetch().await;
+    let update = trust
+        .update(&block, block.header.timestamp + 1, 3_600_000)
+        .unwrap();
+    assert!(trust.height > anchored);
+    assert!(matches!(update, Update::Next | Update::Skipped { .. }));
+
+    handle.stop().unwrap();
+}

@@ -28,6 +28,7 @@ jobs:
           - staking_call
           - attest_packet
           - transaction_json
+          - light_block
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

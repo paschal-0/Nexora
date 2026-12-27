@@ -66,3 +66,10 @@ path = "fuzz_targets/gossip_message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "light_block"
+path = "fuzz_targets/light_block.rs"
+test = false
+doc = false
+bench = false
