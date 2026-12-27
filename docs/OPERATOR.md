@@ -185,8 +185,12 @@ reachable by the anchors.
   catch every mistake.
 - **False region claim.** Failing attestation for 3 epochs in a row burns 3%
   and jails you.
-- **Downtime.** Missing `max_consecutive_missed_slots` commits in a row jails
-  you. Unjail after the sentence.
+- **Downtime.** Missing `max_consecutive_missed_slots` commits in a row (50
+  by default) burns 0.1% and jails you for a day. Unjail after the sentence. A
+  precommit that arrives after the block was decided still counts: nodes
+  add it to the commit until the next block is proposed
+  (`nexora_late_precommits_total` counts these). Only a precommit that
+  arrives later than the block time is missed.
 
 **Double-sign protection:** before the node signs anything, it writes what
 it signs (height, round, step, block) to `sign_state.json` in the data

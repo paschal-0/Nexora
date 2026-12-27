@@ -42,7 +42,10 @@
 //! commits are submitted through [`Blockchain::record_commit`].
 
 use crate::config::ChainConfig;
-use crate::consensus::{verify_commit, ActivityScorer, RandomnessBeacon, SlotScheduler};
+use crate::consensus::finality::vote_sign_bytes;
+use crate::consensus::{
+    verify_commit, ActivityScorer, RandomnessBeacon, SlotScheduler, Vote, VoteType,
+};
 use crate::crypto::hash::{merkle_root, Hash};
 use crate::crypto::keys::{PrivateKey, Signature};
 use crate::crypto::Address;
@@ -58,7 +61,7 @@ use crate::state::WorldState;
 use crate::storage::{ChainMetadata, InMemoryStorage, Storage};
 use crate::types::activity::ActivityProof;
 use crate::types::block::{
-    commit_hash, evidence_root, Block, BlockHeader, CommitInfo, Evidence, VrfProof,
+    commit_hash, evidence_root, Block, BlockHeader, CommitInfo, CommitSignature, Evidence, VrfProof,
 };
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
@@ -713,6 +716,62 @@ impl<S: Storage> Blockchain<S> {
         Ok(())
     }
 
+    /// Add a precommit for the tip that arrived after its commit was
+    /// recorded. Consensus decides on the first quorum it sees, so the
+    /// slowest voters' precommits would otherwise never reach a commit,
+    /// and count against them as downtime. Returns whether the commit
+    /// grew; an `Err` means the vote is forged.
+    pub fn add_late_precommit(&mut self, vote: &Vote) -> Result<bool, String> {
+        let Some(commit) = &self.tip_commit else {
+            return Ok(false);
+        };
+        let ours = vote.vote_type == VoteType::Precommit
+            && vote.height == commit.height
+            && vote.round == commit.round
+            && vote.block_hash == commit.block_hash;
+        if !ours
+            || commit
+                .signatures
+                .iter()
+                .any(|s| s.validator == vote.validator)
+        {
+            return Ok(false);
+        }
+        let Some(voter) = self
+            .tip_voters
+            .eligible()
+            .into_iter()
+            .find(|v| v.id == vote.validator)
+        else {
+            return Ok(false);
+        };
+        let bytes = vote_sign_bytes(
+            &self.config.chain_id,
+            VoteType::Precommit,
+            vote.height,
+            vote.round,
+            &vote.block_hash,
+            vote.timestamp,
+        );
+        if !voter.public_key.verify(&bytes, &vote.signature) {
+            return Err("Precommit signature is invalid".to_string());
+        }
+
+        let mut commit = commit.clone();
+        commit.signatures.push(CommitSignature {
+            validator: vote.validator,
+            signature: vote.signature,
+            timestamp: vote.timestamp,
+        });
+        let mut metadata = self.metadata();
+        metadata.tip_commit = Some(commit.clone());
+        self.storage
+            .save_metadata(metadata)
+            .map_err(|err| err.to_string())?;
+        self.tip_commit = Some(commit);
+        Ok(true)
+    }
+
     /// The slot whose PoRA leader proposes in BFT `round` of the next
     /// height: a failed round hands over to the next slot's leader.
     pub fn slot_for_round(&self, round: u32) -> u64 {
@@ -1320,7 +1379,8 @@ impl<S: Storage> Blockchain<S> {
         // rounding remainder, and the peer share when there are no peers,
         // is burned too.
         let reward_pool = economics::block_reward(&self.config, height);
-        let producer_reward = reward_pool * self.config.producer_reward_bps / 10_000;
+        let producer_reward =
+            economics::producer_reward(&self.config, reward_pool, self.commit_power(commit));
         let mut paid = 0u128;
         if let Some(v) = validators.get(&producer) {
             Self::credit(&mut state, v.operator, producer_reward + tips);
@@ -1352,6 +1412,22 @@ impl<S: Storage> Blockchain<S> {
             validators,
             gas_used,
         }
+    }
+
+    /// Voting power whose precommits `commit` carries, and the power of the
+    /// whole set that voted on the tip.
+    fn commit_power(&self, commit: Option<&CommitInfo>) -> Option<(u128, u128)> {
+        let commit = commit?;
+        let signed: std::collections::HashSet<ValidatorId> =
+            commit.signatures.iter().map(|s| s.validator).collect();
+        let voters = self.tip_voters.eligible();
+        let total = voters.iter().map(|v| v.stake).sum();
+        let included = voters
+            .iter()
+            .filter(|v| signed.contains(&v.id))
+            .map(|v| v.stake)
+            .sum();
+        Some((included, total))
     }
 
     /// The base fee of the next block, from the tip.
@@ -2422,6 +2498,76 @@ mod tests {
         resign(&mut block, &producer);
         let err = net.chain.validate_block(&block).unwrap_err();
         assert!(err.contains("evidence"), "{err}");
+    }
+
+    #[test]
+    fn a_late_precommit_joins_the_commit_and_spares_the_voter() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        let slow = net.validators[3].clone();
+        let slow_id = ValidatorId::of(&slow.public_key());
+        let chain_id = net.chain.config.chain_id.clone();
+        let late = |chain: &Blockchain, round: u32, ts: u64| {
+            Vote::sign(
+                &slow,
+                &chain_id,
+                VoteType::Precommit,
+                chain.height(),
+                round,
+                chain.tip().hash(),
+                ts,
+            )
+        };
+        let limit = net.chain.config.max_consecutive_missed_slots;
+        net.offline.push(slow_id);
+        net.advance(1);
+        for slot in 2..=limit + 2 {
+            net.finalize_tip();
+            assert_eq!(net.chain.tip_commit().unwrap().signatures.len(), 3);
+
+            // Precommits for another round, and forged ones, do not count.
+            assert_eq!(
+                net.chain.add_late_precommit(&late(&net.chain, 1, 7)),
+                Ok(false)
+            );
+            let mut forged = late(&net.chain, 0, 7);
+            forged.timestamp += 1;
+            assert!(net.chain.add_late_precommit(&forged).is_err());
+
+            assert_eq!(
+                net.chain.add_late_precommit(&late(&net.chain, 0, 7)),
+                Ok(true)
+            );
+            assert_eq!(
+                net.chain.add_late_precommit(&late(&net.chain, 0, 8)),
+                Ok(false),
+                "a second precommit from the same voter"
+            );
+            assert_eq!(net.chain.tip_commit().unwrap().signatures.len(), 4);
+            let block = net.advance(slot);
+            assert_eq!(block.last_commit.unwrap().signatures.len(), 4);
+        }
+        // Past the downtime limit, and never counted as down.
+        assert_eq!(net.info(&slow).consecutive_missed, 0);
+        assert!(net.info(&slow).is_eligible());
+    }
+
+    #[test]
+    fn a_producer_that_leaves_precommits_out_earns_less() {
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        net.advance(1);
+        let reward = economics::block_reward(&net.chain.config, 2);
+        let bonus = reward * net.chain.config.commit_inclusion_bps / 10_000;
+
+        let before = net.chain.total_burned();
+        net.advance(2); // every precommit included
+        let full = net.chain.total_burned() - before;
+
+        net.offline
+            .push(ValidatorId::of(&net.validators[3].public_key()));
+        let before = net.chain.total_burned();
+        net.advance(3); // one of four equal voters left out
+        let partial = net.chain.total_burned() - before;
+        assert_eq!(partial, full + bonus / 4);
     }
 
     #[test]

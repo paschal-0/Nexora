@@ -67,8 +67,8 @@ pub struct ChainConfig {
     #[serde(default = "default_asn_cap_bps")]
     pub asn_cap_bps: u32,
 
-    /// A validator that misses this many of its leader slots in a row is
-    /// slashed for downtime and jailed.
+    /// A validator whose precommit is missing from this many commits in a
+    /// row is slashed for downtime and jailed.
     #[serde(default = "default_max_consecutive_missed")]
     pub max_consecutive_missed_slots: u64,
 
@@ -93,6 +93,13 @@ pub struct ChainConfig {
     /// The rest of the reward is burned.
     #[serde(default = "default_cluster_reward_bps")]
     pub cluster_reward_bps: u128,
+
+    /// Part of `producer_reward_bps` paid only in proportion to the voting
+    /// power whose precommits the block's `last_commit` includes; the
+    /// unpaid part is burned. Leaving a validator's precommit out, which
+    /// counts against it as downtime, costs the producer this much.
+    #[serde(default = "default_commit_inclusion_bps")]
+    pub commit_inclusion_bps: u128,
 }
 
 fn default_min_base_fee() -> u64 {
@@ -110,6 +117,10 @@ fn default_producer_reward_bps() -> u128 {
 
 fn default_cluster_reward_bps() -> u128 {
     2_000
+}
+
+fn default_commit_inclusion_bps() -> u128 {
+    1_000
 }
 
 fn default_region_max_rtt_ms() -> u32 {
@@ -166,6 +177,7 @@ impl Default for ChainConfig {
             halving_interval_blocks: default_halving_interval(),
             producer_reward_bps: default_producer_reward_bps(),
             cluster_reward_bps: default_cluster_reward_bps(),
+            commit_inclusion_bps: default_commit_inclusion_bps(),
         }
     }
 }

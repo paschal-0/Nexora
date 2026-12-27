@@ -259,10 +259,15 @@ automatically.
   instead would slash everyone after a network-wide stall, and brick a
   one-validator dev chain after a restart. Skipped leader slots are still
   recorded (`slots_missed`) as a statistic.
-- Known limit: a proposer may leave valid precommits out of the commit it
-  includes. It takes N proposers in a row doing so to slash an honest
-  validator; P7 should reward commit inclusion or count votes seen in
-  consensus instead.
+- A proposer chooses which precommits its block's commit carries. Two
+  measures keep that honest (added after P8). Nodes add precommits that
+  arrive after the decision to the commit until the next block is proposed.
+  Without that, consensus kept only the first quorum, and the slowest voter
+  (typically the most distant region) was left out of every commit and
+  slashed for downtime. And `commit_inclusion_bps` of the reward is paid in
+  proportion to the stake the commit includes, so leaving a voter out costs
+  the proposer. It still takes N proposers in a row to slash an honest
+  validator, each paying for it.
 - A false activity proof is provable only within the epoch it lies about
   (scores for older epochs are not kept).
 

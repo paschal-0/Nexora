@@ -67,6 +67,18 @@ The cluster share pays validators for keeping their region healthy even in
 slots they do not win. When a cluster has no other eligible validator, that
 share is burned too, as is any rounding remainder.
 
+Part of the producer's share depends on the commit its block carries:
+`commit_inclusion_bps` (default 10% of the reward, inside the 70%) is paid
+only in proportion to the stake whose precommits the block's `last_commit`
+includes. The rest of that part is burned. A precommit missing from the
+commit counts against its validator as downtime, so the producer decides
+who is marked present. Leaving one of four equal validators out costs the
+producer 2.5% of the reward, which makes using that power against a rival
+cost something. Nodes keep adding precommits that arrive after the decision
+until the next block is proposed, so an honest producer includes every
+voter that is online. The first block carries no commit and earns the full
+share.
+
 The yearly gross issuance of the first era is 10 NXR × 10,512,000 blocks =
 105.12 M NXR, of which at least 10% is burned straight away.
 

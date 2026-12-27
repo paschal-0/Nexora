@@ -28,7 +28,7 @@ use crate::consensus::machine::{
     Action, ConsensusConfig, ConsensusState, Event, Message, Proposal, ProposerSchedule, Timeout,
     VoterSet,
 };
-use crate::consensus::Vote;
+use crate::consensus::{Vote, VoteType};
 use crate::crypto::{Hash, PrivateKey, PublicKey, Signature};
 use crate::node::metrics::{FinalizedBlock, Metrics};
 use crate::node::runtime::SharedChain;
@@ -555,7 +555,11 @@ where
                         block_hash: vote.block_hash,
                     });
                 }
-                if vote.height != self.lock().height() + 1 {
+                let tip = self.lock().height();
+                if vote.height == tip && vote.vote_type == VoteType::Precommit {
+                    return self.late_precommit(from, vote);
+                }
+                if vote.height != tip + 1 {
                     // Votes for other heights can only be checked against
                     // the validator set of that height.
                     return Verdict::Ignore;
@@ -873,6 +877,28 @@ where
         self.outbox
             .push(Outbound::Broadcast(NetMessage::Status { height }));
         true
+    }
+
+    /// A precommit for the block we just finalized: add it to the commit
+    /// the next block will carry, so a slow voter is not counted as down.
+    fn late_precommit(&mut self, from: P, vote: Vote) -> Verdict {
+        let added = self.lock().add_late_precommit(&vote);
+        match added {
+            Ok(true) => {
+                self.metrics.late_precommit();
+                if self.config.relay {
+                    self.outbox
+                        .push(Outbound::Relay(from, NetMessage::Vote(vote)));
+                }
+                Verdict::Accept
+            }
+            Ok(false) => Verdict::Ignore,
+            Err(err) => {
+                log::debug!("refusing a late precommit: {err}");
+                self.metrics.message_rejected();
+                Verdict::Reject
+            }
+        }
     }
 
     fn start_next_height(&mut self, now: u64) {

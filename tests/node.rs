@@ -617,6 +617,33 @@ fn four_validators_agree_and_include_a_transfer() {
     assert!(wins.values().filter(|w| **w > 0).count() >= 2, "{wins:?}");
 }
 
+/// Consensus decides on the first quorum of precommits, but the slower
+/// voters' precommits still reach the commit the next block carries, so
+/// no honest validator is counted as missing.
+#[test]
+fn commits_carry_every_precommit_not_just_the_first_quorum() {
+    let mut net = memory_net(4);
+    net.run_for(15_000);
+    net.assert_agreement();
+    let chain = net.chain(0);
+    let chain = chain.lock().unwrap();
+    assert!(chain.height() > chain.config.max_consecutive_missed_slots + 2);
+    for h in 2..=chain.height() {
+        let block = chain.block_by_height(h).unwrap().unwrap();
+        let signers = block.last_commit.unwrap().signatures.len();
+        assert_eq!(
+            signers, 4,
+            "the commit in block {h} has {signers} precommits"
+        );
+    }
+    for v in chain.validators.all() {
+        assert_eq!(v.consecutive_missed, 0, "{:?}", v.id);
+        assert!(v.is_eligible());
+    }
+    drop(chain);
+    assert!(net.nodes[0].metrics().late_precommits() > 0);
+}
+
 #[test]
 fn equivocating_validator_is_slashed_automatically() {
     let (keys, _, _) = validators(4);

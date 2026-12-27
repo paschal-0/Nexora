@@ -14,7 +14,9 @@
 //! `2 × block_reward × halving_interval_blocks` (≈ 841M NXR with the
 //! defaults). Each reward is split: `producer_reward_bps` to the producer's
 //! operator, `cluster_reward_bps` shared by the other eligible validators of
-//! its cluster, and the remainder burned.
+//! its cluster, and the remainder burned. Of the producer's share,
+//! `commit_inclusion_bps` is paid only in proportion to the voting power
+//! whose precommits the block includes (see [`producer_reward`]).
 
 use crate::config::ChainConfig;
 
@@ -77,10 +79,33 @@ pub fn max_issuance(config: &ChainConfig) -> Option<u128> {
     }
 }
 
+/// The producer's part of `reward_pool`. All of `producer_reward_bps` is
+/// earned when the block's commit carries every voter's precommit; the
+/// `commit_inclusion_bps` part of it shrinks in proportion to the voting
+/// power left out. `commit_power` is `(included, total)`, or `None` for a
+/// block that carries no commit (the first one), which earns it all.
+pub fn producer_reward(
+    config: &ChainConfig,
+    reward_pool: u128,
+    commit_power: Option<(u128, u128)>,
+) -> u128 {
+    let full = reward_pool * config.producer_reward_bps / 10_000;
+    let bonus = reward_pool * config.commit_inclusion_bps / 10_000;
+    let earned_bonus = match commit_power {
+        None => bonus,
+        Some((_, 0)) => 0,
+        Some((included, total)) => bonus * included.min(total) / total,
+    };
+    full - bonus + earned_bonus
+}
+
 /// Check the economic parameters of a config.
 pub fn check(config: &ChainConfig) -> Result<(), String> {
     if config.producer_reward_bps + config.cluster_reward_bps > 10_000 {
         return Err("producer_reward_bps + cluster_reward_bps exceeds 10000".to_string());
+    }
+    if config.commit_inclusion_bps > config.producer_reward_bps {
+        return Err("commit_inclusion_bps exceeds producer_reward_bps".to_string());
     }
     if config.min_base_fee == 0 {
         return Err("min_base_fee must be at least 1".to_string());
@@ -97,6 +122,22 @@ mod tests {
 
     fn config() -> ChainConfig {
         ChainConfig::default()
+    }
+
+    #[test]
+    fn leaving_precommits_out_costs_the_producer_its_inclusion_part() {
+        let c = config();
+        let pool = 10_000_000_000u128;
+        let full = pool * c.producer_reward_bps / 10_000;
+        let bonus = pool * c.commit_inclusion_bps / 10_000;
+        assert_eq!(producer_reward(&c, pool, None), full);
+        assert_eq!(producer_reward(&c, pool, Some((4, 4))), full);
+        assert_eq!(producer_reward(&c, pool, Some((3, 4))), full - bonus / 4);
+        assert_eq!(producer_reward(&c, pool, Some((0, 0))), full - bonus);
+
+        let mut bad = config();
+        bad.commit_inclusion_bps = bad.producer_reward_bps + 1;
+        assert!(check(&bad).is_err());
     }
 
     #[test]

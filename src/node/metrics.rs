@@ -86,6 +86,7 @@ struct Inner {
     requests_limited: u64,
     peers_banned: u64,
     sign_refusals: u64,
+    late_precommits: u64,
     signing_paused: bool,
     blocks_pruned: u64,
 }
@@ -160,6 +161,7 @@ impl Metrics {
                 requests_limited: 0,
                 peers_banned: 0,
                 sign_refusals: 0,
+                late_precommits: 0,
                 signing_paused: false,
                 blocks_pruned: 0,
             }),
@@ -243,6 +245,10 @@ impl Metrics {
         self.with(|m| m.sign_refusals += 1);
     }
 
+    pub fn late_precommit(&self) {
+        self.with(|m| m.late_precommits += 1);
+    }
+
     pub fn set_signing_paused(&self, paused: bool) {
         self.with(|m| m.signing_paused = paused);
     }
@@ -254,6 +260,11 @@ impl Metrics {
     /// Blocks finalized per producer cluster since this process started.
     pub fn blocks_by_cluster(&self) -> BTreeMap<String, u64> {
         self.with(|m| m.blocks_by_cluster.clone())
+    }
+
+    /// Precommits added to commits after their block was decided.
+    pub fn late_precommits(&self) -> u64 {
+        self.with(|m| m.late_precommits)
     }
 
     /// Prometheus text exposition (format 0.0.4).
@@ -492,6 +503,12 @@ impl Metrics {
             "nexora_sign_refusals_total",
             "Votes and proposals the double-sign guard refused to sign.",
             m.sign_refusals,
+        );
+        counter(
+            &mut out,
+            "nexora_late_precommits_total",
+            "Precommits added to a commit after the block was decided.",
+            m.late_precommits,
         );
         gauge(
             &mut out,
