@@ -212,6 +212,25 @@ enum Command {
         #[arg(long, default_value = DEFAULT_RPC)]
         rpc: String,
     },
+    /// Read an account from a node and verify it: the balance must be in
+    /// the state of a block finalized by validators you trust, given as
+    /// their commitment (--voters, from `nexora status` on a node you
+    /// trust) or as a second node to take it from (--trusted-rpc).
+    ProveAccount {
+        address: String,
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+        /// The validator commitment you trust (0x…).
+        #[arg(
+            long,
+            conflicts_with = "trusted_rpc",
+            required_unless_present = "trusted_rpc"
+        )]
+        voters: Option<String>,
+        /// Another node, run by someone else, to take the commitment from.
+        #[arg(long)]
+        trusted_rpc: Option<String>,
+    },
     /// Print the node's p2p peer id, creating its network key in the data
     /// directory if there is none yet (for gentx --p2p and peers' --peer).
     PeerId {
@@ -517,6 +536,12 @@ fn main() -> ExitCode {
             None => run_node(cli.run).await,
             Some(Command::Keygen { out }) => keygen(out.as_deref()),
             Some(Command::Status { rpc }) => status(&rpc).await,
+            Some(Command::ProveAccount {
+                address,
+                rpc,
+                voters,
+                trusted_rpc,
+            }) => prove_account(&address, &rpc, voters.as_deref(), trusted_rpc.as_deref()).await,
             Some(Command::Snapshots { rpc }) => list_snapshots(&rpc).await,
             Some(Command::PeerId { data_dir }) => {
                 std::fs::create_dir_all(&data_dir)
@@ -1062,6 +1087,54 @@ fn local_signer(
     Ok(Arc::new(LocalSigner::new(key, chain_id, guard)))
 }
 
+async fn prove_account(
+    address: &str,
+    url: &str,
+    voters: Option<&str>,
+    trusted_rpc: Option<&str>,
+) -> Result<(), String> {
+    use nexora::node::rpc::AccountProofJson;
+    let answer: AccountProofJson = client(url)?
+        .request("nexora_getAccountProof", rpc_params![address])
+        .await
+        .map_err(|e| format!("RPC {url}: {e}"))?;
+    let proof = answer.decode()?;
+    let (trusted, chain_id) = match (voters, trusted_rpc) {
+        (Some(hash), _) => (
+            nexora::node::format::parse_hash(hash)?,
+            proof.header.chain_id.clone(),
+        ),
+        (None, Some(other)) => {
+            let head: HeadJson = client(other)?
+                .request("nexora_head", rpc_params![])
+                .await
+                .map_err(|e| format!("RPC {other}: {e}"))?;
+            if head.voters_commitment.is_empty() {
+                return Err(format!("{other} does not report a validator commitment"));
+            }
+            (
+                nexora::node::format::parse_hash(&head.voters_commitment)?,
+                head.chain_id,
+            )
+        }
+        (None, None) => return Err("give --voters or --trusted-rpc".to_string()),
+    };
+    let account = proof.verify(&chain_id, &trusted).map_err(|err| {
+        format!("{err} (if the nodes are at different epochs, their validators can differ: retry)")
+    })?;
+    println!(
+        "verified  : finalized block {} ({})",
+        answer.height, answer.block_hash
+    );
+    println!("address   : {}", proof.address);
+    println!(
+        "balance   : {} NXR",
+        nexora::node::format::format_nxr(account.balance)
+    );
+    println!("nonce     : {}", account.nonce);
+    Ok(())
+}
+
 async fn status(url: &str) -> Result<(), String> {
     let head: HeadJson = client(url)?
         .request("nexora_head", rpc_params![])
@@ -1077,6 +1150,12 @@ async fn status(url: &str) -> Result<(), String> {
     println!("mempool   : {} txs", head.mempool_size);
     if let Some(earliest) = head.earliest_block.filter(|h| *h > 1) {
         println!("blocks    : from {earliest} (older ones pruned or skipped by a snapshot)");
+    }
+    if !head.voters_commitment.is_empty() {
+        println!(
+            "validators: {} (for `nexora prove-account --voters`)",
+            head.voters_commitment
+        );
     }
     if head.protocol_version > 0 {
         println!(

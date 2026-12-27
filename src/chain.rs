@@ -780,6 +780,27 @@ impl<S: Storage> Blockchain<S> {
         Ok(true)
     }
 
+    /// A proof of `address`'s account at the finalized tip, for a client
+    /// that does not follow the chain (see [`crate::light`]). Only the tip
+    /// can be proven: past states are not kept.
+    pub fn account_proof(&self, address: Address) -> Result<crate::light::AccountProof, String> {
+        let commit = self
+            .tip_commit
+            .clone()
+            .ok_or_else(|| "the tip is not finalized yet; try again".to_string())?;
+        Ok(crate::light::AccountProof {
+            header: self.tip().header.clone(),
+            commit,
+            voters: crate::light::voters_of(&self.tip_voters),
+            address,
+            account: self
+                .state
+                .exists(&address)
+                .then(|| self.state.get_account(&address)),
+            proof: self.state.proof(&address),
+        })
+    }
+
     /// The slot whose PoRA leader proposes in BFT `round` of the next
     /// height: a failed round hands over to the next slot's leader.
     pub fn slot_for_round(&self, round: u32) -> u64 {
@@ -2646,6 +2667,56 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("upgrade nexora"), "{err}");
         assert_eq!(net.chain.height(), 2);
+    }
+
+    #[test]
+    fn an_account_proof_verifies_and_any_tampering_is_caught() {
+        use crate::light::{voters_commitment, voters_of};
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        let recipient = addr_of(&key(9));
+        net.advance(1);
+        net.transfer(0, ClusterId::AFRICA, recipient, 7);
+        net.advance(2);
+        assert!(
+            net.chain.account_proof(recipient).is_err(),
+            "tip not finalized"
+        );
+        net.finalize_tip();
+
+        let chain_id = net.chain.config.chain_id.clone();
+        let trusted = voters_commitment(&voters_of(net.chain.tip_voters()));
+        let proof = net.chain.account_proof(recipient).unwrap();
+        let account = proof.verify(&chain_id, &trusted).unwrap();
+        assert_eq!(account.balance, Account::nxr_to_base(7));
+
+        // An address with no account proves empty.
+        let nobody = addr_of(&key(77));
+        let empty = net.chain.account_proof(nobody).unwrap();
+        assert!(empty.account.is_none());
+        assert_eq!(empty.verify(&chain_id, &trusted).unwrap().balance, 0);
+
+        let refused = |p: &crate::light::AccountProof| p.verify(&chain_id, &trusted).unwrap_err();
+        let mut rich = proof.clone();
+        rich.account.as_mut().unwrap().balance += 1;
+        assert!(refused(&rich).contains("state root"), "{}", refused(&rich));
+
+        let mut hidden = proof.clone();
+        hidden.account = None;
+        assert!(refused(&hidden).contains("state root"));
+
+        let mut forged_root = proof.clone();
+        forged_root.header.state_root = Hash::compute(b"another state");
+        assert!(refused(&forged_root).contains("commit is not for"));
+
+        let mut thin = proof.clone();
+        thin.commit.signatures.truncate(2);
+        assert!(refused(&thin).contains("not finalized"));
+
+        // Voters the client does not trust are refused before anything else.
+        let mut stranger = proof.clone();
+        stranger.voters[0].stake += 1;
+        assert!(refused(&stranger).contains("not the ones you trust"));
+        assert!(proof.verify("another-chain", &trusted).is_err());
     }
 
     #[test]

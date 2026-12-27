@@ -44,6 +44,7 @@ pub mod domain {
     pub const STATE_KEY: &str = "nexora/state-key/v1";
     pub const CONSENSUS_ROOT: &str = "nexora/consensus-root/v1";
     pub const SIGNER_AUTH: &str = "nexora/signer-auth/v1";
+    pub const VOTERS: &str = "nexora/voters/v1";
 }
 
 /// Builds a canonical, domain-separated byte string.

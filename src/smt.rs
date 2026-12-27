@@ -416,7 +416,7 @@ impl<V: Clone> Smt<V> {
 }
 
 /// The path from the root to where a key is, or would be.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SmtProof {
     /// Sibling hashes from the root down.
     pub siblings: Vec<Hash>,

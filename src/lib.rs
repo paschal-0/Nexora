@@ -30,6 +30,7 @@ pub mod execution;
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod genesis;
+pub mod light;
 pub mod mempool;
 pub mod node;
 pub mod protocol;

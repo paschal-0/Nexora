@@ -232,7 +232,15 @@ pub fn verify_commit(
     chain_id: &str,
     validators: &ValidatorSet,
 ) -> Result<(), String> {
-    let voters = voter_snapshot(validators);
+    verify_commit_with(commit, chain_id, &voter_snapshot(validators))
+}
+
+/// [`verify_commit`] against voters given as keys and voting power.
+pub fn verify_commit_with(
+    commit: &CommitInfo,
+    chain_id: &str,
+    voters: &HashMap<ValidatorId, (PublicKey, u128)>,
+) -> Result<(), String> {
     let total_power: u128 = voters.values().map(|(_, power)| power).sum();
 
     let mut seen = HashSet::new();

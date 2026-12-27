@@ -118,6 +118,10 @@ pub struct HeadJson {
     /// The next scheduled protocol upgrade, if any.
     #[serde(default)]
     pub next_upgrade: Option<crate::protocol::ProtocolUpgrade>,
+    /// Commitment to the validators who vote on the tip (see
+    /// `crate::light`): what light clients check account proofs against.
+    #[serde(default)]
+    pub voters_commitment: String,
 }
 
 /// A transaction found by hash: included in a block, or still pending.
@@ -488,6 +492,46 @@ pub struct AccountJson {
     pub home_cluster: Option<String>,
 }
 
+/// A verifiable account read (`nexora_getAccountProof`, see
+/// `crate::light`). The readable fields are for display; `encoded` is the
+/// whole proof (bincode, hex), which [`AccountProofJson::decode`] turns
+/// into a `light::AccountProof` to verify.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountProofJson {
+    pub address: String,
+    pub height: u64,
+    pub block_hash: String,
+    pub state_root: String,
+    /// What a client compares with a validator commitment it trusts.
+    pub voters_commitment: String,
+    /// `None` when the address holds no account.
+    pub balance: Option<String>,
+    pub nonce: u64,
+    pub encoded: String,
+}
+
+impl AccountProofJson {
+    pub fn new(proof: &crate::light::AccountProof) -> Self {
+        AccountProofJson {
+            address: proof.address.to_hex(),
+            height: proof.header.height,
+            block_hash: proof.header.hash().to_hex_0x(),
+            state_root: proof.header.state_root.to_hex_0x(),
+            voters_commitment: crate::light::voters_commitment(&proof.voters).to_hex_0x(),
+            balance: proof.account.as_ref().map(|a| a.balance.to_string()),
+            nonce: proof.account.as_ref().map_or(0, |a| a.nonce),
+            encoded: hex0x(bincode::serialize(proof).expect("a proof serializes")),
+        }
+    }
+
+    /// The proof to verify. Only `encoded` counts: the other fields are
+    /// whatever the node said.
+    pub fn decode(&self) -> Result<crate::light::AccountProof, String> {
+        let bytes = super::format::parse_hex_bytes(&self.encoded)?;
+        bincode::deserialize(&bytes).map_err(|err| format!("not an account proof: {err}"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ValidatorJson {
     pub id: String,
@@ -621,6 +665,10 @@ fn head_json<S: Storage>(chain: &Blockchain<S>) -> HeadJson {
         protocol_version: crate::protocol::version_at(&chain.config, tip.header.height + 1),
         protocol_supported: crate::protocol::CURRENT,
         next_upgrade: crate::protocol::next_upgrade(&chain.config, tip.header.height),
+        voters_commitment: crate::light::voters_commitment(&crate::light::voters_of(
+            chain.tip_voters(),
+        ))
+        .to_hex_0x(),
     }
 }
 
@@ -842,6 +890,15 @@ where
                 next_nonce: chain.mempool.next_nonce(&address, account.nonce),
                 home_cluster: account.home_cluster.map(|c| c.name().to_lowercase()),
             })
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getAccountProof", |params, chain, _| {
+            let address: String = params.one()?;
+            let address = parse_address(&address).map_err(invalid_params)?;
+            let proof = lock(chain).account_proof(address).map_err(chain_error)?;
+            Ok::<_, ErrorObjectOwned>(AccountProofJson::new(&proof))
         })
         .expect("unique method name");
 

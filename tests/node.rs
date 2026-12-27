@@ -1661,3 +1661,50 @@ async fn rpc_limits_hold_off_a_greedy_client() {
 
     handle.stop().unwrap();
 }
+
+/// A client that trusts only the validator commitment from one node checks
+/// a balance served by another, and catches a node that lies about it.
+#[tokio::test]
+async fn an_account_read_over_rpc_is_verified_against_trusted_validators() {
+    use nexora::node::rpc::AccountProofJson;
+    let mut net = memory_net(4);
+    net.run_for(4_000);
+    let faucet = Address::from_public_key(&dev::faucet_key().public_key());
+
+    let (handle, addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        net.chain(1),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
+    let client = HttpClientBuilder::default()
+        .build(format!("http://{addr}"))
+        .unwrap();
+    let answer: AccountProofJson = client
+        .request("nexora_getAccountProof", rpc_params![faucet.to_hex()])
+        .await
+        .unwrap();
+
+    // The commitment comes from another node (here, node 0's chain).
+    let trusted = {
+        let chain = net.chain(0);
+        let chain = chain.lock().unwrap();
+        nexora::light::voters_commitment(&nexora::light::voters_of(chain.tip_voters()))
+    };
+    let chain_id = ChainConfig::dev().chain_id;
+    let proof = answer.decode().unwrap();
+    let account = proof.verify(&chain_id, &trusted).unwrap();
+    assert_eq!(account.balance, Account::nxr_to_base(1_000));
+    assert_eq!(answer.balance, Some(account.balance.to_string()));
+    let head: HeadJson = client.request("nexora_head", rpc_params![]).await.unwrap();
+    assert_eq!(head.voters_commitment, format!("0x{}", trusted.to_hex()));
+
+    // A node that inflates the balance cannot make it verify.
+    let mut lie = proof.clone();
+    lie.account.as_mut().unwrap().balance *= 2;
+    assert!(lie.verify(&chain_id, &trusted).is_err());
+
+    handle.stop().unwrap();
+}

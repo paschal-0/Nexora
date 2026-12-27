@@ -149,6 +149,14 @@ and the explorer limit their own clients. Behind a reverse proxy every call
 comes from the proxy's address, so rate-limit at the proxy and pass
 `--rpc-rate-limit 0`.
 
+Wallets need not trust a public endpoint for balances.
+`nexora_getAccountProof` returns the account with a proof against the
+finalized tip. `nexora prove-account <address> --rpc <endpoint>
+--voters <hash>` checks it, where the hash is the `validators` line of
+`nexora status` on a node you trust (or use `--trusted-rpc <another
+node>`). It changes only when the validator set or a stake changes, so
+publish it with the genesis file and at each epoch that changes it.
+
 ### During the run
 
 - Watch the dashboards in `deploy/monitoring/`. Point Prometheus at the
