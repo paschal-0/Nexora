@@ -1251,6 +1251,11 @@ impl<S: Storage> Blockchain<S> {
                 &self.config.attestation_rules(),
                 release,
             );
+            // Anchor proposals are tallied on the stake as it stood.
+            validators.close_anchor_proposals(
+                self.epoch(),
+                epoch.saturating_add(self.config.unbonding_epochs()),
+            );
             let refunds = validators.apply_epoch_transition(epoch, self.config.unbonding_epochs());
             (refunds, burned)
         } else {
@@ -1400,6 +1405,7 @@ impl<S: Storage> Blockchain<S> {
             version: protocol::version_at(&self.config, height),
             anchor_min_bond: self.config.anchor_min_bond,
             unbonding_epochs: self.config.unbonding_epochs(),
+            anchor_vote_epochs: self.config.anchor_vote_epochs(),
         };
         let mut receipts = Vec::with_capacity(transactions.len());
         for tx in transactions {

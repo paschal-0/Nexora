@@ -501,6 +501,53 @@ enum AnchorsCommand {
         #[arg(long)]
         anchor: String,
     },
+    /// Propose a new anchor (protocol v4), as the operator of an eligible
+    /// validator, which votes yes. It is added once validators holding more
+    /// than two thirds of the stake approve, at an epoch boundary.
+    ProposeAdd {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        /// Your validator (0x id).
+        #[arg(long)]
+        validator: String,
+        /// The new anchor's public key (0x hex).
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        cluster: ClusterId,
+        /// Its location, e.g. lagos-2.
+        #[arg(long)]
+        name: String,
+    },
+    /// Propose removing an anchor (protocol v4); its bond returns to its
+    /// operator after the unbonding period.
+    ProposeRemove {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        #[arg(long)]
+        validator: String,
+        /// The anchor's public key (0x hex).
+        #[arg(long)]
+        anchor: String,
+    },
+    /// Vote on an open anchor proposal; a later vote replaces an earlier one.
+    Vote {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        #[arg(long)]
+        validator: String,
+        /// The proposal id (`nexora anchors proposals`).
+        #[arg(long)]
+        proposal: String,
+        /// Vote yes (the default is no).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List open anchor proposals and the stake behind them.
+    Proposals {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
     /// Prove an anchor signed two different reports for one epoch: its bond
     /// is burned and it is retired. Each report is the hash of a transaction
     /// that carried it, or the hex data of an `Attest` staking call.
@@ -1811,8 +1858,63 @@ async fn validator(command: ValidatorCommand) -> Result<(), String> {
 }
 
 async fn anchors(command: AnchorsCommand) -> Result<(), String> {
+    let is_proposal = matches!(
+        command,
+        AnchorsCommand::ProposeAdd { .. } | AnchorsCommand::ProposeRemove { .. }
+    );
     let (operator, call, value) = match command {
         AnchorsCommand::List { rpc } => return list_anchors(&rpc).await,
+        AnchorsCommand::Proposals { rpc } => return list_anchor_proposals(&rpc).await,
+        AnchorsCommand::ProposeAdd {
+            operator,
+            validator,
+            public_key,
+            cluster,
+            name,
+        } => {
+            let change = nexora::attestation::AnchorChange::Add(nexora::attestation::AnchorInfo {
+                public_key: parse_public_key(&public_key)?,
+                cluster_id: cluster,
+                name,
+            });
+            let validator = ValidatorId(parse_address(&validator)?);
+            (
+                operator,
+                StakingCall::ProposeAnchorChange { validator, change },
+                0,
+            )
+        }
+        AnchorsCommand::ProposeRemove {
+            operator,
+            validator,
+            anchor,
+        } => {
+            let change = nexora::attestation::AnchorChange::Remove(parse_public_key(&anchor)?);
+            let validator = ValidatorId(parse_address(&validator)?);
+            (
+                operator,
+                StakingCall::ProposeAnchorChange { validator, change },
+                0,
+            )
+        }
+        AnchorsCommand::Vote {
+            operator,
+            validator,
+            proposal,
+            yes,
+        } => {
+            let validator = ValidatorId(parse_address(&validator)?);
+            let proposal = nexora::node::format::parse_hash(&proposal)?;
+            (
+                operator,
+                StakingCall::VoteAnchorChange {
+                    validator,
+                    proposal,
+                    approve: yes,
+                },
+                0,
+            )
+        }
         AnchorsCommand::Bond {
             operator,
             anchor_key,
@@ -1867,6 +1969,48 @@ async fn anchors(command: AnchorsCommand) -> Result<(), String> {
     )
     .await?;
     println!("staking call sent; tx hash: {hash}");
+    if is_proposal {
+        println!(
+            "proposal id: {hash} (validators vote with `nexora anchors vote --proposal {hash}`)"
+        );
+    }
+    Ok(())
+}
+
+async fn list_anchor_proposals(url: &str) -> Result<(), String> {
+    let proposals: Vec<rpc::AnchorProposalJson> = client(url)?
+        .request("nexora_getAnchorProposals", rpc_params![])
+        .await
+        .map_err(|e| format!("RPC {url}: {e}"))?;
+    if proposals.is_empty() {
+        println!("no open anchor proposals");
+    }
+    let pct = |part: &str, total: &str| {
+        let (part, total) = (
+            part.parse::<f64>().unwrap_or(0.0),
+            total.parse::<f64>().unwrap_or(0.0),
+        );
+        if total > 0.0 {
+            100.0 * part / total
+        } else {
+            0.0
+        }
+    };
+    for p in proposals {
+        let what = match (&p.cluster, &p.name) {
+            (Some(cluster), Some(name)) => format!("add {name} ({cluster}) {}", p.public_key),
+            _ => format!("remove {}", p.public_key),
+        };
+        println!("{}", p.id);
+        println!("    {what}");
+        println!(
+            "    yes {:.1}%, no {:.1}% of eligible stake (passes above 66.7%); open through epoch {}",
+            pct(&p.yes_stake, &p.total_stake),
+            pct(&p.no_stake, &p.total_stake),
+            p.expires_epoch
+        );
+        println!("    proposed by validator {}", p.proposer);
+    }
     Ok(())
 }
 

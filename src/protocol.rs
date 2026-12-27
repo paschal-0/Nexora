@@ -18,12 +18,13 @@
 //! | 1 | Launch rules. |
 //! | 2 | The producer's `commit_inclusion_bps` share is paid in proportion to the stake its commit includes. |
 //! | 3 | Staked anchors: anchors bond NXR (`BondAnchor`, `UnbondAnchor`), reports need `anchor_min_bond`, and an anchor proven to have signed two reports for one epoch (`ReportAnchor`) loses its bond and is retired. |
+//! | 4 | Anchor governance: validators propose adding or removing anchors (`ProposeAnchorChange`) and vote (`VoteAnchorChange`); a proposal more than ⅔ of the eligible stake approves is applied at an epoch boundary. |
 
 use crate::config::ChainConfig;
 use serde::{Deserialize, Serialize};
 
 /// The highest protocol version this release implements.
-pub const CURRENT: u32 = 3;
+pub const CURRENT: u32 = 4;
 
 /// A version that activates at a height: the block at `height` is the
 /// first made under it.
@@ -40,6 +41,8 @@ pub enum Feature {
     CommitInclusionReward,
     /// Anchors bond NXR and are slashed for equivocating reports.
     StakedAnchors,
+    /// Validators add and remove anchors by stake-weighted vote.
+    AnchorGovernance,
 }
 
 impl Feature {
@@ -48,6 +51,7 @@ impl Feature {
         match self {
             Feature::CommitInclusionReward => 2,
             Feature::StakedAnchors => 3,
+            Feature::AnchorGovernance => 4,
         }
     }
 

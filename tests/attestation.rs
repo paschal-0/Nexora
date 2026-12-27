@@ -63,6 +63,10 @@ impl Harness {
                 .with_account(addr(&a), Account::nxr_to_base(100))
                 .with_anchor(a.public_key(), ClusterId::AFRICA, format!("africa-{i}"));
         }
+        // Validators operate themselves and pay their own fees.
+        for k in [&near, &far, &eu] {
+            genesis = genesis.with_account(addr(k), Account::nxr_to_base(100));
+        }
         for (k, endpoint) in [&near, &far].into_iter().zip(endpoints) {
             genesis = genesis.with_validator_key(k, ClusterId::AFRICA, ValidatorInfo::MIN_STAKE);
             if let Some(e) = endpoint {
@@ -135,6 +139,19 @@ impl Harness {
         while self.next_epoch() == epoch {
             self.step();
         }
+    }
+
+    /// Validator `v` (its own operator) sends `call`.
+    fn validator_sends(&mut self, v: usize, call: StakingCall) {
+        let key = self.validators[v].clone();
+        let account = self.chain.state.get_account(&addr(&key)).nonce;
+        let nonce = self.chain.mempool.next_nonce(&addr(&key), account);
+        let tx = TransactionBuilder::new(nonce, ClusterId::AFRICA)
+            .chain_id(self.chain.config.chain_id.clone())
+            .to(staking_address())
+            .data(call.encode())
+            .sign(&key);
+        self.chain.add_transaction(tx).unwrap();
     }
 
     /// Anchor `i` sends `call` with `value` attached.
@@ -389,4 +406,128 @@ fn an_anchor_that_signs_two_reports_for_an_epoch_loses_its_bond() {
             .map(|b| b.bonded),
         Some(0)
     );
+}
+
+#[test]
+fn validators_add_and_remove_anchors_by_vote() {
+    use nexora::attestation::AnchorChange;
+    let mut h = Harness::new([None, None]);
+    let chain_id = h.chain.config.chain_id.clone();
+    let vid = |h: &Harness, v: usize| ValidatorId::of(&h.validators[v].public_key());
+    h.step();
+
+    // Validator 0 proposes a fourth Africa anchor.
+    let newcomer = key(210);
+    let near = vid(&h, 0);
+    h.validator_sends(
+        0,
+        StakingCall::ProposeAnchorChange {
+            validator: near,
+            change: AnchorChange::Add(nexora::attestation::AnchorInfo {
+                public_key: newcomer.public_key(),
+                cluster_id: ClusterId::AFRICA,
+                name: "africa-new".into(),
+            }),
+        },
+    );
+    h.step();
+    let (id, _) = h
+        .chain
+        .validators
+        .attestation
+        .proposals()
+        .next()
+        .map(|(id, p)| (*id, p.clone()))
+        .expect("proposal open");
+
+    // Two of three equal stakes: exactly two thirds, not enough.
+    let far = vid(&h, 1);
+    h.validator_sends(
+        1,
+        StakingCall::VoteAnchorChange {
+            validator: far,
+            proposal: id,
+            approve: true,
+        },
+    );
+    h.finish_epoch();
+    h.step();
+    assert!(h
+        .chain
+        .validators
+        .attestation
+        .anchor(&newcomer.public_key())
+        .is_none());
+
+    let eu = vid(&h, 2);
+    h.validator_sends(
+        2,
+        StakingCall::VoteAnchorChange {
+            validator: eu,
+            proposal: id,
+            approve: true,
+        },
+    );
+    h.finish_epoch();
+    h.step();
+    assert!(h
+        .chain
+        .validators
+        .attestation
+        .anchor(&newcomer.public_key())
+        .is_some());
+    assert_eq!(h.chain.validators.attestation.proposals().count(), 0);
+
+    // Then they remove anchor 0, which had bonded: its bond unbonds, and
+    // its reports no longer count.
+    let bond = StakingCall::bond_anchor(&chain_id, &anchor_key(0), addr(&anchor_key(0)));
+    h.anchor_sends(0, bond, Account::nxr_to_base(10));
+    h.validator_sends(
+        0,
+        StakingCall::ProposeAnchorChange {
+            validator: near,
+            change: AnchorChange::Remove(anchor_key(0).public_key()),
+        },
+    );
+    h.step();
+    let (id, _) = h
+        .chain
+        .validators
+        .attestation
+        .proposals()
+        .next()
+        .map(|(id, p)| (*id, p.clone()))
+        .unwrap();
+    for v in [1, 2] {
+        let validator = vid(&h, v);
+        h.validator_sends(
+            v,
+            StakingCall::VoteAnchorChange {
+                validator,
+                proposal: id,
+                approve: true,
+            },
+        );
+    }
+    h.finish_epoch();
+    h.step();
+    let attestation = &h.chain.validators.attestation;
+    assert!(attestation.anchor(&anchor_key(0).public_key()).is_none());
+    let bond = attestation.bond(&anchor_key(0).public_key()).unwrap();
+    assert_eq!(bond.bonded, 0);
+    assert_eq!(bond.unbonding, Account::nxr_to_base(10));
+
+    let epoch = h.next_epoch();
+    let report = AnchorReport::sign(&anchor_key(0), &chain_id, epoch, vec![]);
+    h.anchor_sends(0, StakingCall::Attest(report), 0);
+    h.step();
+    let receipts = h
+        .chain
+        .receipts_by_height(h.chain.height())
+        .unwrap()
+        .unwrap();
+    assert!(receipts.iter().any(|r| r
+        .error
+        .as_deref()
+        .is_some_and(|e| e.contains("registered anchor"))));
 }

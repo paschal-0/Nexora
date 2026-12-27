@@ -93,6 +93,9 @@ nexora genesis add-gentx gentx/*.json
 # Region anchors: at least 3 per attested cluster, run by you or by trusted
 # parties, on machines inside the region.
 nexora genesis add-anchor --public-key 0x… --cluster africa --name af-anchor-1
+# These are the first anchors. From protocol v4 the validators add and
+# remove anchors by vote (`nexora anchors propose-add`, more than ⅔ of the
+# stake), so the set can change without a new genesis.
 # Optional: set "anchor_min_bond" (base units) in genesis.json's config so
 # only bonded anchors' reports count. Anchors start unbonded: each operator
 # runs `nexora anchors bond` in the first epoch, and until ⅔ of a cluster's

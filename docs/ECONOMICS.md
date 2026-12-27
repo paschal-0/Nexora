@@ -151,3 +151,4 @@ decision and out of scope for the testnet.
 | `min_validator_stake` | 1,000 NXR |
 | unbonding period | 21 days (validators and anchor bonds) |
 | `anchor_min_bond` | 0 (no bond required); counts from protocol v3 |
+| `anchor_vote_period_ms` | 7 days (anchor proposals, protocol v4) |

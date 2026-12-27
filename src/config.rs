@@ -109,10 +109,20 @@ pub struct ChainConfig {
     #[serde(default)]
     pub anchor_min_bond: u128,
 
+    /// How long validators may vote on an anchor proposal, in ms, from
+    /// protocol v4 (see `crate::attestation::AnchorProposal`).
+    #[serde(default = "default_anchor_vote_period_ms")]
+    pub anchor_vote_period_ms: u64,
+
     /// Protocol upgrades, by activation height (see `crate::protocol`).
     /// Not hashed anywhere, so it can be extended on a running chain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upgrades: Vec<crate::protocol::ProtocolUpgrade>,
+}
+
+/// A week.
+fn default_anchor_vote_period_ms() -> u64 {
+    7 * 24 * 60 * 60 * 1000
 }
 
 fn default_min_base_fee() -> u64 {
@@ -192,6 +202,7 @@ impl Default for ChainConfig {
             cluster_reward_bps: default_cluster_reward_bps(),
             commit_inclusion_bps: default_commit_inclusion_bps(),
             anchor_min_bond: 0,
+            anchor_vote_period_ms: default_anchor_vote_period_ms(),
             upgrades: Vec::new(),
         }
     }
@@ -231,6 +242,11 @@ impl ChainConfig {
             fail_epochs: self.attestation_fail_epochs.max(1),
             asn_cap_bps: self.asn_cap_bps,
         }
+    }
+
+    /// The anchor voting period in epochs.
+    pub fn anchor_vote_epochs(&self) -> u64 {
+        self.epochs_for(self.anchor_vote_period_ms)
     }
 
     /// The unbonding period in epochs.

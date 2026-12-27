@@ -214,6 +214,21 @@ fn staking_calls() {
             second: nexora::attestation::AnchorReport::sign(&key, "fuzz", 2, vec![]),
         }
         .encode(),
+        StakingCall::ProposeAnchorChange {
+            validator: id,
+            change: nexora::attestation::AnchorChange::Add(nexora::attestation::AnchorInfo {
+                public_key: key.public_key(),
+                cluster_id: ClusterId::ASIA,
+                name: "tokyo-1".into(),
+            }),
+        }
+        .encode(),
+        StakingCall::VoteAnchorChange {
+            validator: id,
+            proposal: nexora::crypto::Hash::compute(b"p"),
+            approve: false,
+        }
+        .encode(),
     ];
     run("staking", fuzzing::staking_call, &seeds, 5_000);
 }

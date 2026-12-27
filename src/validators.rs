@@ -35,25 +35,43 @@ impl ValidatorSet {
     /// Hash of the whole set, as committed to by `BlockHeader::consensus_root`.
     /// Every map in it is ordered, so the encoding is canonical.
     ///
-    /// While no anchor has bonded, the set commits to its pre-v3 encoding
-    /// (see [`crate::attestation::LegacyAttestationState`]), so blocks made
-    /// before staked anchors existed keep their `consensus_root`.
+    /// The attestation part is encoded as briefly as its contents allow
+    /// (see [`crate::attestation::CompatAttestationState`]), so blocks made
+    /// before anchor bonds or proposals existed keep their `consensus_root`.
     pub fn commitment(&self) -> Hash {
         #[derive(Serialize)]
-        struct Legacy<'a> {
+        struct Compat<'a> {
             validators: &'a BTreeMap<ValidatorId, ValidatorInfo>,
             punished: &'a BTreeMap<Hash, u64>,
-            attestation: crate::attestation::LegacyAttestationState<'a>,
+            attestation: crate::attestation::CompatAttestationState<'a>,
         }
-        let bytes = match self.attestation.legacy() {
-            Some(attestation) => bincode::serialize(&Legacy {
-                validators: &self.validators,
-                punished: &self.punished,
-                attestation,
-            }),
-            None => bincode::serialize(self),
-        };
+        let bytes = bincode::serialize(&Compat {
+            validators: &self.validators,
+            punished: &self.punished,
+            attestation: self.attestation.compat(),
+        });
         Hash::compute(&bytes.expect("validator set serializes"))
+    }
+
+    /// Stake of every eligible validator.
+    pub fn eligible_stakes(&self) -> BTreeMap<ValidatorId, u128> {
+        self.eligible()
+            .into_iter()
+            .map(|v| (v.id, v.stake))
+            .collect()
+    }
+
+    /// Close the anchor proposals at the end of `epoch` (see
+    /// [`AttestationState::close_proposals`]); a removed anchor's bond is
+    /// released at `release_epoch`.
+    pub fn close_anchor_proposals(
+        &mut self,
+        epoch: u64,
+        release_epoch: u64,
+    ) -> Vec<(Hash, crate::attestation::ProposalOutcome)> {
+        let stakes = self.eligible_stakes();
+        self.attestation
+            .close_proposals(epoch, &stakes, release_epoch)
     }
 
     pub fn from_validators(validators: Vec<ValidatorInfo>) -> Self {

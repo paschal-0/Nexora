@@ -349,6 +349,42 @@ fn compute_vectors() -> BTreeMap<String, String> {
             .encode(),
         ),
     );
+    // Anchor governance (protocol v4).
+    put(
+        "staking.propose_anchor_add_call",
+        hex::encode(
+            StakingCall::ProposeAnchorChange {
+                validator: ValidatorId::from_address(addr(10)),
+                change: nexora::attestation::AnchorChange::Add(nexora::attestation::AnchorInfo {
+                    public_key: key(31).public_key(),
+                    cluster_id: ClusterId::AFRICA,
+                    name: "lagos-2".into(),
+                }),
+            }
+            .encode(),
+        ),
+    );
+    put(
+        "staking.propose_anchor_remove_call",
+        hex::encode(
+            StakingCall::ProposeAnchorChange {
+                validator: ValidatorId::from_address(addr(10)),
+                change: nexora::attestation::AnchorChange::Remove(key(30).public_key()),
+            }
+            .encode(),
+        ),
+    );
+    put(
+        "staking.vote_anchor_change_call",
+        hex::encode(
+            StakingCall::VoteAnchorChange {
+                validator: ValidatorId::from_address(addr(10)),
+                proposal: h("proposal"),
+                approve: true,
+            }
+            .encode(),
+        ),
+    );
     put(
         "attest.wire_challenge",
         hex::encode(

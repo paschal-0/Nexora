@@ -20,10 +20,14 @@
 //! chain still below v3 these calls fail exactly as an older release would
 //! fail them, as unknown calls.
 //!
+//! From protocol v4 the validators govern the anchor set:
+//! `ProposeAnchorChange` and `VoteAnchorChange`, each by the operator of an
+//! eligible validator, voting with its stake.
+//!
 //! A call that fails leaves state untouched and charges nothing, like any
 //! other failed transaction in this version.
 
-use crate::attestation::{anchor_pop_message, AnchorReport};
+use crate::attestation::{anchor_pop_message, AnchorChange, AnchorInfo, AnchorReport};
 use crate::crypto::{Address, Hash, PrivateKey, PublicKey, Signature, VrfPublicKey};
 use crate::encoding::{domain, Decoder, Encoder};
 use crate::execution::TransactionReceipt;
@@ -91,6 +95,20 @@ pub enum StakingCall {
         first: AnchorReport,
         second: AnchorReport,
     },
+    /// Propose adding or removing an anchor (protocol v4), as the operator
+    /// of `validator`, which votes yes. The proposal's id is this
+    /// transaction's hash.
+    ProposeAnchorChange {
+        validator: ValidatorId,
+        change: AnchorChange,
+    },
+    /// Vote on an open anchor proposal (protocol v4), as the operator of
+    /// `validator`. A later vote replaces an earlier one.
+    VoteAnchorChange {
+        validator: ValidatorId,
+        proposal: Hash,
+        approve: bool,
+    },
 }
 
 /// Longest attestation endpoint accepted.
@@ -133,6 +151,9 @@ impl StakingCall {
             StakingCall::BondAnchor { .. }
             | StakingCall::UnbondAnchor { .. }
             | StakingCall::ReportAnchor { .. } => Feature::StakedAnchors.since(),
+            StakingCall::ProposeAnchorChange { .. } | StakingCall::VoteAnchorChange { .. } => {
+                Feature::AnchorGovernance.since()
+            }
             _ => 1,
         }
     }
@@ -148,6 +169,8 @@ impl StakingCall {
             StakingCall::BondAnchor { .. } => 6,
             StakingCall::UnbondAnchor { .. } => 7,
             StakingCall::ReportAnchor { .. } => 8,
+            StakingCall::ProposeAnchorChange { .. } => 9,
+            StakingCall::VoteAnchorChange { .. } => 10,
         }
     }
 
@@ -226,6 +249,30 @@ impl StakingCall {
                 first.encode_into(&mut e);
                 second.encode_into(&mut e);
             }
+            StakingCall::ProposeAnchorChange { validator, change } => {
+                e.u8(9).fixed(&validator.0 .0);
+                match change {
+                    AnchorChange::Add(anchor) => {
+                        e.u8(0)
+                            .fixed(&anchor.public_key.to_bytes())
+                            .u8(anchor.cluster_id.0)
+                            .str(&anchor.name);
+                    }
+                    AnchorChange::Remove(key) => {
+                        e.u8(1).fixed(&key.to_bytes());
+                    }
+                }
+            }
+            StakingCall::VoteAnchorChange {
+                validator,
+                proposal,
+                approve,
+            } => {
+                e.u8(10)
+                    .fixed(&validator.0 .0)
+                    .hash(proposal)
+                    .bool(*approve);
+            }
         }
         e.finish()
     }
@@ -272,6 +319,29 @@ impl StakingCall {
                 first: AnchorReport::decode_from(&mut d)?,
                 second: AnchorReport::decode_from(&mut d)?,
             },
+            9 => {
+                let validator = validator(&mut d)?;
+                let change = match d.u8()? {
+                    0 => AnchorChange::Add(AnchorInfo {
+                        public_key: anchor_key(&mut d)?,
+                        cluster_id: ClusterId(d.u8()?),
+                        name: String::from_utf8(d.bytes()?.to_vec())
+                            .map_err(|_| "anchor name is not UTF-8".to_string())?,
+                    }),
+                    1 => AnchorChange::Remove(anchor_key(&mut d)?),
+                    tag => return Err(format!("unknown anchor change {tag}")),
+                };
+                StakingCall::ProposeAnchorChange { validator, change }
+            }
+            10 => StakingCall::VoteAnchorChange {
+                validator: validator(&mut d)?,
+                proposal: Hash(d.fixed()?),
+                approve: match d.u8()? {
+                    0 => false,
+                    1 => true,
+                    other => return Err(format!("vote must be 0 or 1, not {other}")),
+                },
+            },
             tag => return Err(format!("unknown staking call {tag}")),
         };
         d.finish()?;
@@ -291,6 +361,8 @@ pub struct StakingContext<'a> {
     pub anchor_min_bond: u128,
     /// `ChainConfig::unbonding_epochs()`.
     pub unbonding_epochs: u64,
+    /// `ChainConfig::anchor_vote_epochs()`.
+    pub anchor_vote_epochs: u64,
 }
 
 fn failed(tx_hash: Hash, error: String) -> TransactionReceipt {
@@ -373,6 +445,19 @@ fn operated_by(
         .ok_or_else(|| "Validator not found".to_string())?;
     if &v.operator != sender {
         return Err("Only the validator's operator may do this".to_string());
+    }
+    Ok(())
+}
+
+/// `validator` is operated by `sender` and may vote: it is eligible.
+fn voting_validator(
+    validators: &ValidatorSet,
+    validator: &ValidatorId,
+    sender: &Address,
+) -> Result<(), String> {
+    operated_by(validators, validator, sender)?;
+    if !validators.get(validator).is_some_and(|v| v.is_eligible()) {
+        return Err("Only an eligible validator may propose or vote".to_string());
     }
     Ok(())
 }
@@ -489,6 +574,31 @@ fn apply(
                 .attestation
                 .punish_equivocation(first, second, ctx.chain_id)
         }
+        StakingCall::ProposeAnchorChange { validator, change } => {
+            no_value()?;
+            voting_validator(validators, validator, &tx.from)?;
+            done(validators.attestation.propose(
+                tx.hash(),
+                change.clone(),
+                *validator,
+                ctx.epoch,
+                ctx.anchor_vote_epochs,
+                ctx.max_clusters,
+            ))
+        }
+        StakingCall::VoteAnchorChange {
+            validator,
+            proposal,
+            approve,
+        } => {
+            no_value()?;
+            voting_validator(validators, validator, &tx.from)?;
+            done(
+                validators
+                    .attestation
+                    .vote(proposal, *validator, *approve, ctx.epoch),
+            )
+        }
     }
 }
 
@@ -510,6 +620,7 @@ mod tests {
             version: crate::protocol::CURRENT,
             anchor_min_bond: 0,
             unbonding_epochs: 2,
+            anchor_vote_epochs: 3,
         }
     }
 
@@ -602,6 +713,23 @@ mod tests {
             StakingCall::ReportAnchor {
                 first: AnchorReport::sign(&key, CHAIN, 4, vec![]),
                 second: AnchorReport::sign(&key, CHAIN, 5, vec![]),
+            },
+            StakingCall::ProposeAnchorChange {
+                validator: id,
+                change: AnchorChange::Add(AnchorInfo {
+                    public_key: key.public_key(),
+                    cluster_id: ClusterId::ASIA,
+                    name: "tokyo-1".into(),
+                }),
+            },
+            StakingCall::ProposeAnchorChange {
+                validator: id,
+                change: AnchorChange::Remove(key.public_key()),
+            },
+            StakingCall::VoteAnchorChange {
+                validator: id,
+                proposal: Hash::compute(b"p"),
+                approve: true,
             },
         ] {
             assert_eq!(StakingCall::decode(&call.encode()).unwrap(), call);
@@ -734,6 +862,59 @@ mod tests {
         assert_eq!(burned, 0);
         let (late, _) = send_at(&mut s, &StakingCall::Attest(report(1)), 0, &ctx(3));
         assert!(late.error.unwrap().contains("retired"));
+    }
+
+    #[test]
+    fn only_an_eligible_validators_operator_governs_anchors_from_v4() {
+        let (mut s, anchor) = with_anchor();
+        assert!(s.register().success);
+        let id = s.id();
+        let propose = StakingCall::ProposeAnchorChange {
+            validator: id,
+            change: AnchorChange::Remove(anchor.public_key()),
+        };
+        // Registered but not yet bonded into the set: may not vote.
+        let (receipt, _) = send_at(&mut s, &propose, 0, &ctx(0));
+        assert!(receipt.error.unwrap().contains("eligible"));
+        s.validators.apply_epoch_transition(1, 2);
+
+        let mut v3 = ctx(1);
+        v3.version = 3;
+        let (receipt, _) = send_at(&mut s, &propose, 0, &v3);
+        assert_eq!(
+            receipt.error.as_deref(),
+            Some("Bad staking call: unknown staking call 9")
+        );
+        let (receipt, _) = send_at(&mut s, &propose, 0, &ctx(1));
+        assert!(receipt.success, "{:?}", receipt.error);
+        let (proposal, open) = s.validators.attestation.proposals().next().unwrap();
+        assert_eq!(open.expires_epoch, 3);
+        let proposal = *proposal;
+
+        // Only the validator's operator votes for it.
+        let vote = StakingCall::VoteAnchorChange {
+            validator: id,
+            proposal,
+            approve: false,
+        };
+        let tx = TransactionBuilder::new(0, ClusterId::EUROPE)
+            .chain_id(CHAIN)
+            .to(staking_address())
+            .data(vote.encode())
+            .sign(&s.validator);
+        assert!(
+            !execute(&mut s.state, &mut s.validators, &tx, &ctx(1))
+                .0
+                .success
+        );
+        assert!(send_at(&mut s, &vote, 0, &ctx(1)).0.success);
+        // Its whole stake: alone in the set, a no keeps the anchor.
+        assert!(s.validators.close_anchor_proposals(3, 9).len() == 1);
+        assert!(s
+            .validators
+            .attestation
+            .anchor(&anchor.public_key())
+            .is_some());
     }
 
     #[test]

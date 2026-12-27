@@ -331,6 +331,29 @@ pub struct AnchorJson {
     pub retired: bool,
 }
 
+/// An open proposal to change the anchor set (protocol v4).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnchorProposalJson {
+    /// What votes name: the hash of the transaction that proposed it.
+    pub id: String,
+    /// "add" or "remove".
+    pub change: String,
+    pub public_key: String,
+    /// For "add": where the anchor would sit, and its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub proposer: String,
+    /// The last epoch whose closing boundary can still pass it.
+    pub expires_epoch: u64,
+    /// Stake, in base units, of the eligible validators voting yes and no,
+    /// and of all eligible validators. It passes with yes above ⅔ of total.
+    pub yes_stake: String,
+    pub no_stake: String,
+    pub total_stake: String,
+}
+
 /// A signed transaction. Used both for submission and in block responses
 /// (where `hash` is filled in; on submission it is ignored).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -988,6 +1011,47 @@ where
                             unbonding: bond.map_or(0, |b| b.unbonding).to_string(),
                             release_epoch: bond.map_or(0, |b| b.release_epoch),
                             retired: bond.is_some_and(|b| b.retired),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getAnchorProposals", |_, chain, _| {
+            let chain = lock(chain);
+            let stakes = chain.validators.eligible_stakes();
+            let total: u128 = stakes.values().sum();
+            Ok::<_, ErrorObjectOwned>(
+                chain
+                    .validators
+                    .attestation
+                    .proposals()
+                    .map(|(id, p)| {
+                        let (yes, no) = crate::attestation::AttestationState::tally(p, &stakes);
+                        let (change, key, cluster, name) = match &p.change {
+                            crate::attestation::AnchorChange::Add(a) => (
+                                "add",
+                                a.public_key,
+                                Some(a.cluster_id.name().to_lowercase()),
+                                Some(a.name.clone()),
+                            ),
+                            crate::attestation::AnchorChange::Remove(k) => {
+                                ("remove", *k, None, None)
+                            }
+                        };
+                        AnchorProposalJson {
+                            id: id.to_hex_0x(),
+                            change: change.to_string(),
+                            public_key: hex0x(key.to_bytes()),
+                            cluster,
+                            name,
+                            proposer: p.proposer.0.to_hex(),
+                            expires_epoch: p.expires_epoch,
+                            yes_stake: yes.to_string(),
+                            no_stake: no.to_string(),
+                            total_stake: total.to_string(),
                         }
                     })
                     .collect::<Vec<_>>(),

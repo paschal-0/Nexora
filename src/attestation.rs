@@ -38,7 +38,7 @@
 //! from. At most `asn_cap_bps` of a cluster's attested validators may share
 //! one; the excess (lowest stake first) sits out the next epoch.
 
-use crate::crypto::{Address, PrivateKey, PublicKey, Signature};
+use crate::crypto::{Address, Hash, PrivateKey, PublicKey, Signature};
 use crate::encoding::{domain, Decoder, Encoder};
 use crate::types::cluster::ClusterId;
 use crate::types::validator::ValidatorId;
@@ -226,39 +226,80 @@ pub struct AnchorBond {
     pub retired: bool,
 }
 
-/// Decode the bonds, which encodings from before protocol v3 end without.
-/// Stores written by older releases hold the attestation state as the very
-/// last thing in a record (the validator set's last field, and the
-/// metadata's), so running out of bytes *before the map starts* means
-/// "none". Running out inside it is damage, and stays an error.
-fn bonds_or_none<'de, D>(d: D) -> Result<BTreeMap<Address, AnchorBond>, D::Error>
+/// Most anchor proposals open at once.
+pub const MAX_OPEN_PROPOSALS: usize = 16;
+
+/// Longest anchor name accepted on chain.
+pub const MAX_ANCHOR_NAME: usize = 64;
+
+/// A change to the anchor set, decided by the validators (protocol v4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnchorChange {
+    Add(AnchorInfo),
+    /// Remove the anchor with this key. Its bond goes back to its operator
+    /// through the unbonding period.
+    Remove(PublicKey),
+}
+
+/// An open proposal to change the anchor set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorProposal {
+    pub change: AnchorChange,
+    pub proposer: ValidatorId,
+    /// The last epoch whose closing boundary can still pass it.
+    pub expires_epoch: u64,
+    /// Each validator's latest vote, `true` for yes.
+    pub votes: BTreeMap<ValidatorId, bool>,
+}
+
+/// What became of a proposal at an epoch boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalOutcome {
+    /// Passed and applied.
+    Passed,
+    /// Passed, but no longer applicable (the anchor was already added,
+    /// removed or retired meanwhile).
+    Moot,
+    Expired,
+}
+
+/// Decode a map that older encodings end without: the bonds (added in
+/// protocol v3) and the anchor proposals (v4). Stores written by older
+/// releases hold the attestation state as the very last thing in a record
+/// (the validator set's last field, and the metadata's), so running out of
+/// bytes *before the map starts* means "none". Running out inside it is
+/// damage, and stays an error.
+fn map_or_none<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
 {
     use serde::de::{MapAccess, Visitor};
     use std::cell::Cell;
+    use std::marker::PhantomData;
 
-    struct Bonds<'a>(&'a Cell<bool>);
+    struct Entries<'a, K, V>(&'a Cell<bool>, PhantomData<(K, V)>);
 
-    impl<'de> Visitor<'de> for Bonds<'_> {
-        type Value = BTreeMap<Address, AnchorBond>;
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for Entries<'_, K, V> {
+        type Value = BTreeMap<K, V>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map of anchor bonds")
+            f.write_str("a map")
         }
 
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             self.0.set(true);
-            let mut bonds = BTreeMap::new();
-            while let Some((id, bond)) = map.next_entry()? {
-                bonds.insert(id, bond);
+            let mut entries = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                entries.insert(key, value);
             }
-            Ok(bonds)
+            Ok(entries)
         }
     }
 
     let started = Cell::new(false);
-    match d.deserialize_map(Bonds(&started)) {
+    match d.deserialize_map(Entries(&started, PhantomData)) {
         Err(err) if !started.get() && is_end_of_input(&err.to_string()) => Ok(BTreeMap::new()),
         other => other,
     }
@@ -301,31 +342,52 @@ pub struct AttestationState {
     /// The epoch `reports` are for.
     epoch: u64,
     reports: BTreeMap<Address, Vec<Observation>>,
-    /// Anchor bonds, by anchor id. Must stay the last field: see
-    /// [`bonds_or_none`].
-    #[serde(default, deserialize_with = "bonds_or_none")]
+    /// Anchor bonds, by anchor id (protocol v3).
+    #[serde(default, deserialize_with = "map_or_none")]
     bonds: BTreeMap<Address, AnchorBond>,
+    /// Open anchor proposals, by the hash of the transaction that made them
+    /// (protocol v4). Must stay the last field: see [`map_or_none`].
+    #[serde(default, deserialize_with = "map_or_none")]
+    proposals: BTreeMap<Hash, AnchorProposal>,
 }
 
-/// The attestation state as encoded before anchor bonds existed. While no
-/// anchor has bonded, the state commits to exactly this, so every block
-/// made before protocol v3 keeps its `consensus_root`.
+/// The attestation state in the shortest encoding that holds it: as before
+/// anchor bonds (v3) while there are none, as before proposals (v4) while
+/// none are open, else whole. The state commits to this, so blocks made
+/// under older rules keep their `consensus_root`.
 #[derive(Serialize)]
-pub(crate) struct LegacyAttestationState<'a> {
-    anchors: &'a BTreeMap<Address, AnchorInfo>,
-    epoch: u64,
-    reports: &'a BTreeMap<Address, Vec<Observation>>,
+#[serde(untagged)]
+pub(crate) enum CompatAttestationState<'a> {
+    BeforeBonds {
+        anchors: &'a BTreeMap<Address, AnchorInfo>,
+        epoch: u64,
+        reports: &'a BTreeMap<Address, Vec<Observation>>,
+    },
+    BeforeProposals {
+        anchors: &'a BTreeMap<Address, AnchorInfo>,
+        epoch: u64,
+        reports: &'a BTreeMap<Address, Vec<Observation>>,
+        bonds: &'a BTreeMap<Address, AnchorBond>,
+    },
+    Whole(&'a AttestationState),
 }
 
 impl AttestationState {
-    /// The pre-v3 encoding of this state, if it is still expressible in it
-    /// (no bonds recorded).
-    pub(crate) fn legacy(&self) -> Option<LegacyAttestationState<'_>> {
-        self.bonds.is_empty().then_some(LegacyAttestationState {
-            anchors: &self.anchors,
-            epoch: self.epoch,
-            reports: &self.reports,
-        })
+    pub(crate) fn compat(&self) -> CompatAttestationState<'_> {
+        match (self.bonds.is_empty(), self.proposals.is_empty()) {
+            (true, true) => CompatAttestationState::BeforeBonds {
+                anchors: &self.anchors,
+                epoch: self.epoch,
+                reports: &self.reports,
+            },
+            (false, true) => CompatAttestationState::BeforeProposals {
+                anchors: &self.anchors,
+                epoch: self.epoch,
+                reports: &self.reports,
+                bonds: &self.bonds,
+            },
+            _ => CompatAttestationState::Whole(self),
+        }
     }
 
     pub fn add_anchor(&mut self, anchor: AnchorInfo) -> Result<(), String> {
@@ -466,7 +528,14 @@ impl AttestationState {
         chain_id: &str,
     ) -> Result<u128, String> {
         check_equivocation(first, second, chain_id)?;
-        let id = self.registered(&first.anchor)?;
+        // A removed anchor stays slashable while its bond unbonds.
+        let id = Address::from_public_key(&first.anchor);
+        if self.is_retired(&id) {
+            return Err("Anchor was retired for equivocation".to_string());
+        }
+        if !self.anchors.contains_key(&id) && !self.bonds.contains_key(&id) {
+            return Err("Not a registered anchor".to_string());
+        }
         let bond = self.bonds.entry(id).or_default();
         let burned = std::mem::take(&mut bond.bonded) + std::mem::take(&mut bond.unbonding);
         bond.retired = true;
@@ -477,6 +546,171 @@ impl AttestationState {
     /// Reports collected so far for the epoch in progress.
     pub fn report_count(&self) -> usize {
         self.reports.len()
+    }
+
+    /// Open anchor proposals, by id.
+    pub fn proposals(&self) -> impl Iterator<Item = (&Hash, &AnchorProposal)> {
+        self.proposals.iter()
+    }
+
+    fn check_change(&self, change: &AnchorChange, max_clusters: u8) -> Result<(), String> {
+        match change {
+            AnchorChange::Add(anchor) => {
+                if anchor.name.is_empty() || anchor.name.len() > MAX_ANCHOR_NAME {
+                    return Err(format!("Anchor name must be 1 to {MAX_ANCHOR_NAME} bytes"));
+                }
+                if anchor.cluster_id.0 >= max_clusters {
+                    return Err(format!("Cluster {} does not exist", anchor.cluster_id.0));
+                }
+                let id = anchor.id();
+                if self.is_retired(&id) {
+                    return Err("That key was retired for equivocation".to_string());
+                }
+                if self.anchors.contains_key(&id) {
+                    return Err("Anchor already registered".to_string());
+                }
+            }
+            AnchorChange::Remove(key) => {
+                self.registered(key)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Open proposal `id` (the hash of the transaction making it) by
+    /// `proposer`, during `epoch`, open for `voting_epochs`. The proposer
+    /// votes yes.
+    pub fn propose(
+        &mut self,
+        id: Hash,
+        change: AnchorChange,
+        proposer: ValidatorId,
+        epoch: u64,
+        voting_epochs: u64,
+        max_clusters: u8,
+    ) -> Result<(), String> {
+        if self.proposals.len() >= MAX_OPEN_PROPOSALS {
+            return Err(format!(
+                "{MAX_OPEN_PROPOSALS} anchor proposals are open already"
+            ));
+        }
+        self.check_change(&change, max_clusters)?;
+        if self.proposals.values().any(|p| p.change == change) {
+            return Err("The same change is already proposed".to_string());
+        }
+        if self.proposals.contains_key(&id) {
+            return Err("Proposal already exists".to_string());
+        }
+        self.proposals.insert(
+            id,
+            AnchorProposal {
+                change,
+                proposer,
+                expires_epoch: epoch.saturating_add(voting_epochs.max(1) - 1),
+                votes: BTreeMap::from([(proposer, true)]),
+            },
+        );
+        Ok(())
+    }
+
+    /// Record `validator`'s vote on proposal `id` during `epoch`; a later
+    /// vote replaces an earlier one.
+    pub fn vote(
+        &mut self,
+        id: &Hash,
+        validator: ValidatorId,
+        approve: bool,
+        epoch: u64,
+    ) -> Result<(), String> {
+        let proposal = self
+            .proposals
+            .get_mut(id)
+            .ok_or_else(|| "No such open proposal".to_string())?;
+        if epoch > proposal.expires_epoch {
+            return Err("Voting on that proposal has closed".to_string());
+        }
+        proposal.votes.insert(validator, approve);
+        Ok(())
+    }
+
+    /// The yes and no stake behind `proposal`, among `stakes` (the
+    /// eligible validators).
+    pub fn tally(proposal: &AnchorProposal, stakes: &BTreeMap<ValidatorId, u128>) -> (u128, u128) {
+        let mut yes = 0u128;
+        let mut no = 0u128;
+        for (validator, approve) in &proposal.votes {
+            if let Some(stake) = stakes.get(validator) {
+                if *approve {
+                    yes += stake;
+                } else {
+                    no += stake;
+                }
+            }
+        }
+        (yes, no)
+    }
+
+    /// At the end of `epoch`: apply every proposal that more than two
+    /// thirds of `stakes` (the eligible validators' stake) approve, and drop
+    /// those whose voting has closed. A removed anchor's bond is released
+    /// at `release_epoch`.
+    pub(crate) fn close_proposals(
+        &mut self,
+        epoch: u64,
+        stakes: &BTreeMap<ValidatorId, u128>,
+        release_epoch: u64,
+    ) -> Vec<(Hash, ProposalOutcome)> {
+        let total: u128 = stakes.values().sum();
+        let mut outcomes = Vec::new();
+        let ids: Vec<Hash> = self.proposals.keys().copied().collect();
+        for id in ids {
+            let proposal = &self.proposals[&id];
+            let (yes, _) = Self::tally(proposal, stakes);
+            let outcome = if total > 0 && yes.saturating_mul(3) > total.saturating_mul(2) {
+                let change = proposal.change.clone();
+                if self.apply_change(change, release_epoch) {
+                    ProposalOutcome::Passed
+                } else {
+                    ProposalOutcome::Moot
+                }
+            } else if epoch >= proposal.expires_epoch {
+                ProposalOutcome::Expired
+            } else {
+                continue;
+            };
+            self.proposals.remove(&id);
+            outcomes.push((id, outcome));
+        }
+        outcomes
+    }
+
+    fn apply_change(&mut self, change: AnchorChange, release_epoch: u64) -> bool {
+        match change {
+            AnchorChange::Add(anchor) => {
+                let id = anchor.id();
+                if self.anchors.contains_key(&id) || self.is_retired(&id) {
+                    return false;
+                }
+                self.anchors.insert(id, anchor);
+                true
+            }
+            AnchorChange::Remove(key) => {
+                let id = Address::from_public_key(&key);
+                if self.anchors.remove(&id).is_none() {
+                    return false;
+                }
+                self.reports.remove(&id);
+                if let Some(bond) = self.bonds.get_mut(&id) {
+                    if bond.bonded > 0 {
+                        bond.unbonding += std::mem::take(&mut bond.bonded);
+                        bond.release_epoch = release_epoch;
+                    }
+                }
+                self.bonds
+                    .retain(|_, b| b.retired || b.bonded > 0 || b.unbonding > 0);
+                true
+            }
+        }
     }
 
     /// Accept `report` during `epoch`. One report per anchor per epoch,
@@ -902,23 +1136,191 @@ mod tests {
     fn state_without_bonds_encodes_as_before_and_old_encodings_still_decode() {
         let mut s = state();
         report(&mut s, 1, 2, vec![obs(vid(50), 10, 0)]);
-        let legacy = bincode::serialize(&s.legacy().unwrap()).unwrap();
+        let legacy = bincode::serialize(&s.compat()).unwrap();
         // What a release from before staked anchors wrote, read back.
         let decoded: AttestationState = bincode::deserialize(&legacy).unwrap();
         assert_eq!(decoded, s);
         // Also when it ends a larger record.
-        let wrapped = bincode::serialize(&(7u64, s.legacy().unwrap())).unwrap();
+        let wrapped = bincode::serialize(&(7u64, s.compat())).unwrap();
         let (n, decoded): (u64, AttestationState) = bincode::deserialize(&wrapped).unwrap();
         assert_eq!((n, decoded), (7, s.clone()));
 
         // With a bond, the new encoding roundtrips and differs.
         s.add_bond(&key(1).public_key(), operator(40), 5).unwrap();
-        assert!(s.legacy().is_none());
         let bytes = bincode::serialize(&s).unwrap();
         assert_ne!(bytes, legacy);
+        // The v3 layout (bonds, no proposals) is a prefix of the whole one.
+        let v3 = bincode::serialize(&s.compat()).unwrap();
+        assert_eq!(&bytes[..v3.len()], &v3[..]);
+        assert_eq!(bincode::deserialize::<AttestationState>(&v3).unwrap(), s);
         assert_eq!(bincode::deserialize::<AttestationState>(&bytes).unwrap(), s);
-        // A damaged bond map is an error, never "no bonds".
-        assert!(bincode::deserialize::<AttestationState>(&bytes[..bytes.len() - 3]).is_err());
+        // A damaged bond map is an error, never "no bonds" (the last 8 bytes
+        // are the empty proposal map's length).
+        assert!(bincode::deserialize::<AttestationState>(&bytes[..bytes.len() - 11]).is_err());
+    }
+
+    fn stakes(entries: &[(u8, u128)]) -> BTreeMap<ValidatorId, u128> {
+        entries
+            .iter()
+            .map(|(seed, stake)| (vid(*seed), *stake))
+            .collect()
+    }
+
+    fn add(seed: u8, cluster: ClusterId) -> AnchorChange {
+        AnchorChange::Add(AnchorInfo {
+            public_key: key(seed).public_key(),
+            cluster_id: cluster,
+            name: format!("new-{seed}"),
+        })
+    }
+
+    #[test]
+    fn a_proposal_passes_with_more_than_two_thirds_of_the_stake() {
+        let mut s = state();
+        let voters = stakes(&[(50, 10), (51, 10), (52, 10)]);
+        let id = Hash::compute(b"proposal");
+        s.propose(id, add(20, ClusterId::AFRICA), vid(50), 4, 3, 8)
+            .unwrap();
+        s.vote(&id, vid(51), true, 4).unwrap();
+        // Exactly two thirds is not enough.
+        assert!(s.close_proposals(4, &voters, 99).is_empty());
+        assert!(!s.is_attested(ClusterId::ASIA));
+        // A vote from outside the eligible set counts for nothing.
+        s.vote(&id, vid(60), true, 5).unwrap();
+        assert!(s.close_proposals(5, &voters, 99).is_empty());
+        s.vote(&id, vid(52), true, 6).unwrap();
+        assert_eq!(
+            s.close_proposals(6, &voters, 99),
+            vec![(id, ProposalOutcome::Passed)]
+        );
+        assert!(s.anchor(&key(20).public_key()).is_some());
+        assert_eq!(s.proposals().count(), 0);
+    }
+
+    #[test]
+    fn a_proposal_expires_and_votes_can_change() {
+        let mut s = state();
+        let voters = stakes(&[(50, 10), (51, 10), (52, 10)]);
+        let id = Hash::compute(b"proposal");
+        s.propose(id, add(20, ClusterId::ASIA), vid(50), 4, 2, 8)
+            .unwrap();
+        s.vote(&id, vid(51), true, 4).unwrap();
+        s.vote(&id, vid(52), true, 4).unwrap();
+        s.vote(&id, vid(52), false, 5).unwrap();
+        let (yes, no) = AttestationState::tally(&s.proposals[&id], &voters);
+        assert_eq!((yes, no), (20, 10));
+        assert!(s.close_proposals(4, &voters, 99).is_empty());
+        // Open through epoch 5 (two epochs), then gone.
+        assert_eq!(
+            s.close_proposals(5, &voters, 99),
+            vec![(id, ProposalOutcome::Expired)]
+        );
+        assert!(s.vote(&id, vid(52), true, 6).is_err());
+        assert!(s.anchor(&key(20).public_key()).is_none());
+    }
+
+    #[test]
+    fn proposals_are_checked_and_bounded() {
+        let mut s = state();
+        let p = |n: u8| Hash::compute(&[n]);
+        // Already an anchor; no such anchor; bad cluster; bad name.
+        assert!(s
+            .propose(p(1), add(1, ClusterId::AFRICA), vid(50), 0, 3, 8)
+            .is_err());
+        assert!(s
+            .propose(
+                p(1),
+                AnchorChange::Remove(key(20).public_key()),
+                vid(50),
+                0,
+                3,
+                8
+            )
+            .is_err());
+        assert!(s
+            .propose(p(1), add(20, ClusterId(9)), vid(50), 0, 3, 8)
+            .is_err());
+        let long = AnchorChange::Add(AnchorInfo {
+            public_key: key(20).public_key(),
+            cluster_id: ClusterId::AFRICA,
+            name: "x".repeat(MAX_ANCHOR_NAME + 1),
+        });
+        assert!(s.propose(p(1), long, vid(50), 0, 3, 8).is_err());
+        // The same change twice.
+        s.propose(p(1), add(20, ClusterId::AFRICA), vid(50), 0, 3, 8)
+            .unwrap();
+        assert!(s
+            .propose(p(2), add(20, ClusterId::AFRICA), vid(51), 0, 3, 8)
+            .unwrap_err()
+            .contains("already proposed"));
+        for n in 2..MAX_OPEN_PROPOSALS as u8 + 1 {
+            s.propose(p(n), add(20 + n, ClusterId::AFRICA), vid(50), 0, 3, 8)
+                .unwrap();
+        }
+        assert!(s
+            .propose(p(99), add(99, ClusterId::AFRICA), vid(50), 0, 3, 8)
+            .unwrap_err()
+            .contains("open already"));
+        // A key retired for equivocation never comes back.
+        let mut s = state();
+        let a = AnchorReport::sign(&key(3), CHAIN, 1, vec![]);
+        let b = AnchorReport::sign(&key(3), CHAIN, 1, vec![obs(vid(50), 1, 0)]);
+        s.punish_equivocation(&a, &b, CHAIN).unwrap();
+        let back = AnchorChange::Add(AnchorInfo {
+            public_key: key(3).public_key(),
+            cluster_id: ClusterId::AFRICA,
+            name: "again".into(),
+        });
+        assert!(s
+            .propose(p(1), back, vid(50), 0, 3, 8)
+            .unwrap_err()
+            .contains("retired"));
+    }
+
+    #[test]
+    fn a_removed_anchor_leaves_the_quorum_and_its_bond_unbonds_still_slashable() {
+        let mut s = state();
+        let voters = stakes(&[(50, 10)]);
+        let gone = key(3).public_key();
+        s.add_bond(&gone, operator(40), 100).unwrap();
+        report(&mut s, 3, 1, vec![obs(vid(50), 10, 0)]);
+        let id = Hash::compute(b"remove");
+        s.propose(id, AnchorChange::Remove(gone), vid(50), 1, 3, 8)
+            .unwrap();
+        assert_eq!(
+            s.close_proposals(1, &voters, 30),
+            vec![(id, ProposalOutcome::Passed)]
+        );
+        assert!(s.anchor(&gone).is_none());
+        assert_eq!(s.report_count(), 0);
+        assert_eq!(s.anchors_in(ClusterId::AFRICA).len(), 2);
+        let bond = s.bond(&gone).unwrap();
+        assert_eq!(
+            (bond.bonded, bond.unbonding, bond.release_epoch),
+            (0, 100, 30)
+        );
+        // Lies told before removal still cost the bond.
+        let a = AnchorReport::sign(&key(3), CHAIN, 1, vec![]);
+        let b = AnchorReport::sign(&key(3), CHAIN, 1, vec![obs(vid(50), 1, 0)]);
+        assert_eq!(s.punish_equivocation(&a, &b, CHAIN).unwrap(), 100);
+
+        // Moot: passed after the anchor was already removed some other way.
+        let mut s = state();
+        let first = Hash::compute(b"one");
+        s.propose(
+            first,
+            AnchorChange::Remove(key(2).public_key()),
+            vid(50),
+            1,
+            3,
+            8,
+        )
+        .unwrap();
+        s.apply_change(AnchorChange::Remove(key(2).public_key()), 9);
+        assert_eq!(
+            s.close_proposals(1, &voters, 9),
+            vec![(first, ProposalOutcome::Moot)]
+        );
     }
 
     #[test]

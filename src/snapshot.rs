@@ -33,8 +33,9 @@ pub const CHUNK_SIZE: usize = 1 << 20;
 pub const MAX_SNAPSHOT_BYTES: u64 = 8 << 30;
 
 /// Leading bytes of an encoded snapshot: a magic tag and the format version.
-/// Version 2 added anchor bonds to the validator sets.
-const MAGIC: &[u8; 4] = b"NXS2";
+/// Version 2 added anchor bonds to the validator sets, version 3 anchor
+/// proposals.
+const MAGIC: &[u8; 4] = b"NXS3";
 
 /// What `BlockHeader::consensus_root` commits to. `voters` is the set that
 /// votes on the block (the set after its parent), so a node restored from a
