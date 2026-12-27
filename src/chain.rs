@@ -1999,7 +1999,9 @@ mod tests {
         let per_epoch = net.chain.config.slots_per_epoch;
         for (nonce, slot) in (1..=per_epoch + 3).enumerate() {
             net.transfer(nonce as u64, ClusterId::AFRICA, recipient, 1);
-            net.transfer(nonce as u64 + 1_000, ClusterId::EUROPE, recipient, 1);
+            // A gapped nonce: pending, never executable (inside the
+            // mempool's 64-nonce window).
+            net.transfer(nonce as u64 + 50, ClusterId::EUROPE, recipient, 1);
             net.advance(slot);
         }
         let snapshot = net.chain.snapshot();

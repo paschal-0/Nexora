@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       start:
-        description: First seed (default: derived from the date)
+        description: "First seed (default: derived from the date)"
         required: false
       seeds:
         description: Number of seeds

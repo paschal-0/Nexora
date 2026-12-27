@@ -1,21 +1,41 @@
 //! Transaction mempool for Nexora.
 //!
 //! Validates, orders, and stores pending transactions before block inclusion.
+//!
+//! **Admission.** Anyone can gossip transactions, so the pool must not be
+//! cheap to fill. A transaction may run at most [`MAX_NONCE_AHEAD`] nonces
+//! ahead of its sender's account (one per nonce, so that also caps each
+//! sender), a sender's pending transactions together must fit its
+//! balance, and a replacement must raise the gas price by
+//! [`REPLACEMENT_BUMP_PERCENT`]. When the pool is full, transactions that
+//! cannot execute yet (a nonce gap before them) go first, and only ever
+//! make room for each other: spam that never executes, and so never pays,
+//! can only take space nobody paying wants. Eviction takes a sender's
+//! last transaction, so it never opens a gap.
 
 use crate::crypto::Address;
 use crate::crypto::Hash;
 use crate::state::WorldState;
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// How many recent arrivals the pool remembers for `arrived_since`.
 pub const ARRIVAL_LOG: usize = 4096;
+
+/// How far past its account nonce a sender's transaction may be.
+pub const MAX_NONCE_AHEAD: u64 = 64;
+
+/// How much more a replacement must offer per gas, in percent.
+pub const REPLACEMENT_BUMP_PERCENT: u64 = 10;
 
 /// The transaction mempool — holds validated pending transactions.
 pub struct Mempool {
     /// Transactions keyed by their hash.
     transactions: HashMap<Hash, SignedTransaction>,
+
+    /// Each sender's pending transactions by nonce.
+    by_sender: HashMap<Address, BTreeMap<u64, Hash>>,
 
     /// Maximum number of transactions to hold.
     max_size: usize,
@@ -25,11 +45,20 @@ pub struct Mempool {
     next_arrival: u64,
 }
 
+/// A transaction that could be evicted to make room.
+struct Evictable {
+    hash: Hash,
+    gas_price: u64,
+    /// Whether it could execute now (no nonce gap before it).
+    ready: bool,
+}
+
 impl Mempool {
     /// Create a new mempool with the given capacity.
     pub fn new(max_size: usize) -> Self {
         Mempool {
             transactions: HashMap::new(),
+            by_sender: HashMap::new(),
             max_size,
             arrivals: VecDeque::new(),
             next_arrival: 0,
@@ -53,14 +82,12 @@ impl Mempool {
                 tx.nonce, account_nonce
             ));
         }
-
-        // Check balance (must cover value + max fee)
-        let total_cost = tx.value + tx.fee();
-        let balance = state.balance_of(&tx.from);
-        if balance < total_cost {
+        if tx.nonce - account_nonce >= MAX_NONCE_AHEAD {
             return Err(format!(
-                "Insufficient balance: need={}, have={}",
-                total_cost, balance
+                "Nonce too far ahead: tx={}, account={}, at most {} ahead",
+                tx.nonce,
+                account_nonce,
+                MAX_NONCE_AHEAD - 1
             ));
         }
 
@@ -69,26 +96,45 @@ impl Mempool {
             return Err("Duplicate transaction".to_string());
         }
 
-        if let Some(existing_hash) = self.same_sender_nonce_hash(&tx) {
-            let existing = self.transactions.get(&existing_hash).unwrap();
-            if tx.gas_price <= existing.gas_price {
-                return Err("Replacement transaction underpriced".to_string());
+        let replaced = self.hash_at(&tx.from, tx.nonce);
+        if let Some(existing) = replaced.and_then(|hash| self.transactions.get(&hash)) {
+            let floor =
+                u128::from(existing.gas_price) * u128::from(100 + REPLACEMENT_BUMP_PERCENT) / 100;
+            if u128::from(tx.gas_price) < floor.max(u128::from(existing.gas_price) + 1) {
+                return Err(format!(
+                    "Replacement transaction underpriced: offer at least {}% more than {} per gas",
+                    REPLACEMENT_BUMP_PERCENT, existing.gas_price
+                ));
             }
-            self.transactions.remove(&existing_hash);
         }
 
-        // Check capacity after possible replacement. If full, evict the
-        // cheapest transaction only when the new one is more valuable.
-        if self.transactions.len() >= self.max_size {
-            let (evict_hash, evict_gas_price) = self
-                .lowest_gas_price_tx()
-                .ok_or_else(|| "Mempool is full".to_string())?;
-            if tx.gas_price <= evict_gas_price {
-                return Err("Mempool is full".to_string());
-            }
-            self.transactions.remove(&evict_hash);
+        // Everything the sender has pending must fit its balance, this
+        // transaction included (in place of the one it replaces).
+        let committed: u128 = self
+            .pending_from(&tx.from)
+            .into_iter()
+            .filter(|pending| pending.nonce != tx.nonce)
+            .map(|pending| pending.value + pending.fee())
+            .sum();
+        let total_cost = committed + tx.value + tx.fee();
+        let balance = state.balance_of(&tx.from);
+        if balance < total_cost {
+            return Err(format!(
+                "Insufficient balance: need={}, have={} (including pending transactions)",
+                total_cost, balance
+            ));
         }
 
+        if let Some(hash) = replaced {
+            self.remove(&hash);
+        } else if self.transactions.len() >= self.max_size {
+            self.make_room(&tx, state)?;
+        }
+
+        self.by_sender
+            .entry(tx.from)
+            .or_default()
+            .insert(tx.nonce, tx_hash);
         self.transactions.insert(tx_hash, tx);
         if self.arrivals.len() == ARRIVAL_LOG {
             self.arrivals.pop_front();
@@ -98,16 +144,77 @@ impl Mempool {
         Ok(tx_hash)
     }
 
+    /// Evict one transaction for `tx`, or say why it cannot come in.
+    fn make_room(&mut self, tx: &SignedTransaction, state: &WorldState) -> Result<(), String> {
+        let ready = tx.nonce <= self.next_nonce(&tx.from, state.nonce_of(&tx.from));
+        let victim = self
+            .evictable(state, &tx.from)
+            .filter(|victim| match (victim.ready, ready) {
+                // A transaction that can execute displaces one that cannot.
+                (false, true) => true,
+                (false, false) | (true, true) => tx.gas_price > victim.gas_price,
+                // One that cannot execute never displaces one that can.
+                (true, false) => false,
+            })
+            .ok_or_else(|| "Mempool is full".to_string())?;
+        self.remove(&victim.hash);
+        Ok(())
+    }
+
+    /// The transaction to evict first: of every other sender's last
+    /// transaction, one that cannot execute yet, else the cheapest.
+    fn evictable(&self, state: &WorldState, except: &Address) -> Option<Evictable> {
+        let mut best: Option<Evictable> = None;
+        for (sender, nonces) in &self.by_sender {
+            if sender == except {
+                continue;
+            }
+            let Some((&last, &hash)) = nonces.iter().next_back() else {
+                continue;
+            };
+            let first = state.nonce_of(sender);
+            // Ready if the nonces from the account's run on without a gap.
+            let ready = nonces.range(first..).map(|(n, _)| *n).eq(first..=last);
+            let gas_price = self.transactions[&hash].gas_price;
+            let better = best.as_ref().is_none_or(|current| {
+                (current.ready && !ready)
+                    || (current.ready == ready && gas_price < current.gas_price)
+            });
+            if better {
+                best = Some(Evictable {
+                    hash,
+                    gas_price,
+                    ready,
+                });
+            }
+        }
+        best
+    }
+
     /// Remove a transaction from the pool (after block inclusion).
     pub fn remove(&mut self, tx_hash: &Hash) -> Option<SignedTransaction> {
-        self.transactions.remove(tx_hash)
+        let tx = self.transactions.remove(tx_hash)?;
+        if let Some(nonces) = self.by_sender.get_mut(&tx.from) {
+            nonces.remove(&tx.nonce);
+            if nonces.is_empty() {
+                self.by_sender.remove(&tx.from);
+            }
+        }
+        Some(tx)
     }
 
     /// Drop transactions that can no longer execute because their sender's
     /// nonce has moved past them. Call after every applied block.
     pub fn prune_stale(&mut self, state: &WorldState) {
-        self.transactions
-            .retain(|_, tx| tx.nonce >= state.nonce_of(&tx.from));
+        let stale: Vec<Hash> = self
+            .transactions
+            .iter()
+            .filter(|(_, tx)| tx.nonce < state.nonce_of(&tx.from))
+            .map(|(hash, _)| *hash)
+            .collect();
+        for hash in stale {
+            self.remove(&hash);
+        }
     }
 
     /// Get all transactions for a specific cluster, sorted by gas price (descending).
@@ -217,13 +324,15 @@ impl Mempool {
 
     /// Pending transactions from `sender`, by nonce.
     pub fn pending_from(&self, sender: &Address) -> Vec<&SignedTransaction> {
-        let mut txs: Vec<_> = self
-            .transactions
-            .values()
-            .filter(|tx| tx.from == *sender)
-            .collect();
-        txs.sort_by_key(|tx| tx.nonce);
-        txs
+        self.by_sender
+            .get(sender)
+            .map(|nonces| {
+                nonces
+                    .values()
+                    .map(|hash| &self.transactions[hash])
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The nonce `sender`'s next transaction should carry: past its
@@ -259,20 +368,11 @@ impl Mempool {
     /// Clear all transactions from the pool.
     pub fn clear(&mut self) {
         self.transactions.clear();
+        self.by_sender.clear();
     }
 
-    fn same_sender_nonce_hash(&self, tx: &SignedTransaction) -> Option<Hash> {
-        self.transactions
-            .iter()
-            .find(|(_, existing)| existing.from == tx.from && existing.nonce == tx.nonce)
-            .map(|(hash, _)| *hash)
-    }
-
-    fn lowest_gas_price_tx(&self) -> Option<(Hash, u64)> {
-        self.transactions
-            .iter()
-            .min_by_key(|(_, tx)| tx.gas_price)
-            .map(|(hash, tx)| (*hash, tx.gas_price))
+    fn hash_at(&self, sender: &Address, nonce: u64) -> Option<Hash> {
+        self.by_sender.get(sender)?.get(&nonce).copied()
     }
 }
 
@@ -456,36 +556,120 @@ mod tests {
 
     #[test]
     fn test_full_pool_evicts_lowest_fee_tx() {
-        let (sk, _addr, state) = setup();
+        let (a, b, c, state) = three_senders();
         let mut pool = Mempool::new(2);
-
-        pool.add(
-            TransactionBuilder::new(0, ClusterId::AFRICA)
-                .value(100)
-                .gas_price(1)
-                .sign(&sk),
-            &state,
-        )
-        .unwrap();
-        pool.add(
-            TransactionBuilder::new(1, ClusterId::AFRICA)
-                .value(100)
-                .gas_price(2)
-                .sign(&sk),
-            &state,
-        )
-        .unwrap();
-        pool.add(
-            TransactionBuilder::new(2, ClusterId::AFRICA)
-                .value(100)
-                .gas_price(3)
-                .sign(&sk),
-            &state,
-        )
-        .unwrap();
-
+        pool.add(transfer(&a, 0, 1), &state).unwrap();
+        pool.add(transfer(&b, 0, 2), &state).unwrap();
+        pool.add(transfer(&c, 0, 3), &state).unwrap();
         assert_eq!(pool.len(), 2);
         assert!(pool.pending().iter().all(|tx| tx.gas_price >= 2));
+        // Paying no more than the cheapest gets nothing in.
+        let (d, _, _, _) = three_senders();
+        let mut state = state;
+        state.set_account(
+            Address::from_public_key(&d.public_key()),
+            Account::new(Account::nxr_to_base(10)),
+        );
+        assert!(pool.add(transfer(&d, 0, 2), &state).is_err());
+    }
+
+    fn transfer(key: &PrivateKey, nonce: u64, gas_price: u64) -> SignedTransaction {
+        TransactionBuilder::new(nonce, ClusterId::AFRICA)
+            .value(100)
+            .gas_price(gas_price)
+            .sign(key)
+    }
+
+    /// Three funded senders.
+    fn three_senders() -> (PrivateKey, PrivateKey, PrivateKey, WorldState) {
+        let keys = [
+            PrivateKey::generate(),
+            PrivateKey::generate(),
+            PrivateKey::generate(),
+        ];
+        let mut state = WorldState::new();
+        for key in &keys {
+            state.set_account(
+                Address::from_public_key(&key.public_key()),
+                Account::new(Account::nxr_to_base(10)),
+            );
+        }
+        let [a, b, c] = keys;
+        (a, b, c, state)
+    }
+
+    #[test]
+    fn a_sender_cannot_queue_far_ahead_or_past_its_balance() {
+        let (sk, addr, mut state) = setup();
+        let mut pool = Mempool::new(1_000);
+        assert!(pool
+            .add(transfer(&sk, MAX_NONCE_AHEAD - 1, 1), &state)
+            .is_ok());
+        let err = pool
+            .add(transfer(&sk, MAX_NONCE_AHEAD, 1), &state)
+            .unwrap_err();
+        assert!(err.contains("too far ahead"), "{err}");
+
+        // Each transaction alone fits the balance; together they do not.
+        pool.clear();
+        let one = transfer(&sk, 0, 1);
+        let cost = one.value + one.fee();
+        state.set_account(addr, Account::new(cost * 2));
+        pool.add(one, &state).unwrap();
+        pool.add(transfer(&sk, 1, 1), &state).unwrap();
+        let err = pool.add(transfer(&sk, 2, 1), &state).unwrap_err();
+        assert!(err.contains("including pending"), "{err}");
+        // A replacement counts in place of the one it replaces.
+        state.set_account(addr, Account::new(cost * 2 + transfer(&sk, 1, 2).fee()));
+        assert!(pool.add(transfer(&sk, 1, 2), &state).is_ok());
+    }
+
+    #[test]
+    fn a_replacement_must_pay_ten_percent_more() {
+        let (sk, _addr, state) = setup();
+        let mut pool = Mempool::new(10);
+        pool.add(transfer(&sk, 0, 100), &state).unwrap();
+        let err = pool.add(transfer(&sk, 0, 109), &state).unwrap_err();
+        assert!(err.contains("underpriced"), "{err}");
+        pool.add(transfer(&sk, 0, 110), &state).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.pending()[0].gas_price, 110);
+        // Small prices still have to rise.
+        pool.add(transfer(&sk, 1, 1), &state).unwrap();
+        assert!(pool.add(transfer(&sk, 1, 1), &state).is_err());
+        assert!(pool.add(transfer(&sk, 1, 2), &state).is_ok());
+    }
+
+    #[test]
+    fn a_full_pool_drops_what_cannot_execute_before_what_pays() {
+        let (a, b, c, state) = three_senders();
+        let mut pool = Mempool::new(2);
+        // `a` is ready; `b` skipped nonce 0, so its transaction cannot run.
+        pool.add(transfer(&a, 0, 5), &state).unwrap();
+        let gapped = pool.add(transfer(&b, 1, 50), &state).unwrap();
+
+        // A ready transaction displaces the gapped one, though it pays less.
+        let ready = pool.add(transfer(&c, 0, 1), &state).unwrap();
+        assert!(pool.get(&gapped).is_none());
+        assert!(pool.get(&ready).is_some());
+
+        // A gapped transaction cannot displace ready ones, whatever it pays.
+        let err = pool.add(transfer(&b, 3, 1_000), &state).unwrap_err();
+        assert!(err.contains("full"), "{err}");
+
+        // Eviction takes a sender's last transaction, never one in the
+        // middle: `a` keeps nonce 0 when its nonce 1 is the cheapest.
+        let mut pool = Mempool::new(3);
+        pool.add(transfer(&a, 0, 1), &state).unwrap();
+        pool.add(transfer(&a, 1, 2), &state).unwrap();
+        pool.add(transfer(&b, 0, 3), &state).unwrap();
+        pool.add(transfer(&c, 0, 4), &state).unwrap();
+        let left: Vec<(u64, u64)> = pool
+            .pending_from(&Address::from_public_key(&a.public_key()))
+            .iter()
+            .map(|tx| (tx.nonce, tx.gas_price))
+            .collect();
+        assert_eq!(left, vec![(0, 1)]);
     }
 
     #[test]

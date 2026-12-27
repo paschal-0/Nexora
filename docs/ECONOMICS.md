@@ -25,6 +25,15 @@ EIP-1559 works like this:
   `gas_price ≥ base_fee`. A block holding a transaction priced under its
   base fee is invalid. Underpriced transactions wait in the mempool until
   the fee falls. The mempool refuses anything under `min_base_fee`.
+- **Mempool admission.** A transaction may be at most 63 nonces ahead of
+  its sender's account nonce. Everything a sender has pending must fit its
+  balance (value plus maximum fee, summed). To replace a pending
+  transaction, send the same nonce with a gas price at least 10% higher.
+  When the pool is full, transactions that cannot execute yet (a nonce
+  missing before them) are dropped first and never push out ones that can.
+  Otherwise a new transaction must pay more per gas than the cheapest
+  pending one. Eviction removes a sender's last transaction, never one in
+  the middle of its sequence.
 - For every included transaction:
   - `gas_used × base_fee` is **burned**.
   - `gas_used × (gas_price − base_fee)` is the **tip**, paid to the block
