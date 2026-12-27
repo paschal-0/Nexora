@@ -660,17 +660,21 @@ impl<S: Storage> Blockchain<S> {
                 {
                     return Err("Evidence header signature is invalid".to_string());
                 }
-                // Scores are only known for the epoch in force, so the false
-                // header must be from it.
-                if header.slot / self.config.slots_per_epoch != view.epoch {
-                    return Err("Evidence header is from another epoch".to_string());
-                }
+                // Scores are known for the epoch in force and, from protocol
+                // v5, the one before; the false header must be from one of
+                // them.
+                let header_epoch = header.slot / self.config.slots_per_epoch;
+                let known = header_epoch == view.epoch
+                    || (header_epoch + 1 == view.epoch
+                        && Feature::PreviousEpochActivityEvidence.active(&self.config, height));
+                let expected = known
+                    .then(|| view.scorer.scores_root(header_epoch))
+                    .flatten()
+                    .ok_or_else(|| "Evidence header is from another epoch".to_string())?;
                 let proof = &header.activity_proof;
-                let expected =
-                    ActivityProof::new(view.epoch, view.scorer.scores().to_vec(), Hash::ZERO);
-                let honest = proof.epoch == view.epoch
+                let honest = proof.epoch == header_epoch
                     && proof.verify_merkle_root()
-                    && proof.score_merkle_root == expected.score_merkle_root;
+                    && proof.score_merkle_root == expected;
                 if honest {
                     return Err("Evidence header's activity proof is correct".to_string());
                 }
@@ -1264,7 +1268,9 @@ impl<S: Storage> Blockchain<S> {
         let active_clusters = Self::active_clusters_from(&validators);
 
         let mut scorer = self.scorer.clone();
-        scorer.advance_to_epoch(epoch, &active_clusters, &self.state);
+        let keep_previous =
+            Feature::PreviousEpochActivityEvidence.active(&self.config, self.height() + 1);
+        scorer.advance_to_epoch(epoch, &active_clusters, &self.state, keep_previous);
         let mut beacon = self.beacon.clone();
         beacon.advance_to(epoch);
         let slot_seed = SlotScheduler::compute_slot_seed(slot, &beacon.randomness());
@@ -2970,6 +2976,55 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A false activity proof in the last slot of epoch 0, and its evidence
+    /// offered only once the chain is in epoch 1.
+    fn late_activity_fraud(version: u32) -> (Net, PrivateKey, Result<(), String>) {
+        let mut config = ChainConfig::dev();
+        config.version = version;
+        let mut net = Net::with_config(&[ClusterId::AFRICA; 3], config);
+        let last = net.chain.config.slots_per_epoch - 1;
+        for slot in 1..last {
+            net.advance(slot);
+        }
+        net.finalize_tip();
+        let honest = net.produce(last);
+        let producer = net.producer_key(last).clone();
+        let mut block = honest.clone();
+        let proof = &block.header.activity_proof;
+        let mut scores = proof.cluster_scores.clone();
+        scores[0].normalized_score += 1_000;
+        block.header.activity_proof = ActivityProof::new(proof.epoch, scores, proof.vrf_seed);
+        resign(&mut block, &producer);
+        let evidence = net.chain.activity_fraud(&block).expect("fraud is provable");
+        net.chain.apply_block(honest).unwrap();
+        net.advance(last + 1);
+        assert_eq!(net.chain.epoch(), 1);
+        let filed = net.chain.add_evidence(evidence);
+        (net, producer, filed)
+    }
+
+    #[test]
+    fn a_false_activity_proof_stays_provable_into_the_next_epoch() {
+        let (mut net, producer, filed) = late_activity_fraud(crate::protocol::CURRENT);
+        filed.unwrap();
+        let slot = net.chain.tip().header.slot + 1;
+        net.advance(slot);
+        assert!(matches!(
+            net.info(&producer).status,
+            ValidatorStatus::Jailed {
+                reason: SlashReason::InvalidActivityProof,
+                ..
+            }
+        ));
+        // In epoch 1 the scorer still holds epoch 0's root (and drops it at
+        // the next boundary).
+        assert!(net.chain.scorer.scores_root(0).is_some());
+
+        // Before protocol v5, the epoch boundary ended it.
+        let (_, _, filed) = late_activity_fraud(4);
+        assert!(filed.unwrap_err().contains("another epoch"));
     }
 
     #[test]

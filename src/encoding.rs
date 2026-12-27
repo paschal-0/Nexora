@@ -12,6 +12,8 @@
 //! on configuration and crate version. It is fine for local storage.
 
 use crate::crypto::Hash;
+use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Domain tags. Bump the `/vN` suffix whenever a layout changes.
 pub mod domain {
@@ -172,6 +174,54 @@ impl<'a> Decoder<'a> {
             Err("message has trailing bytes".to_string())
         }
     }
+}
+
+/// Decode a map that encodings from older releases end without: a field
+/// added at the end of a structure stored as the last thing in a record
+/// (the anchor bonds and proposals, the previous epoch's score root).
+/// Running out of bytes *before the map starts* means "none"; running out
+/// inside it is damage, and stays an error. Use as
+/// `#[serde(default, deserialize_with = "crate::encoding::map_or_none")]`
+/// on the structure's last field.
+pub(crate) fn map_or_none<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    use serde::de::{MapAccess, Visitor};
+    use std::cell::Cell;
+    use std::marker::PhantomData;
+
+    struct Entries<'a, K, V>(&'a Cell<bool>, PhantomData<(K, V)>);
+
+    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for Entries<'_, K, V> {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            self.0.set(true);
+            let mut entries = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                entries.insert(key, value);
+            }
+            Ok(entries)
+        }
+    }
+
+    let started = Cell::new(false);
+    match d.deserialize_map(Entries(&started, PhantomData)) {
+        Err(err) if !started.get() && is_end_of_input(&err.to_string()) => Ok(BTreeMap::new()),
+        other => other,
+    }
+}
+
+fn is_end_of_input(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("unexpected end of file") || message.contains("failed to fill whole buffer")
 }
 
 #[cfg(test)]

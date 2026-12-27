@@ -263,53 +263,6 @@ pub enum ProposalOutcome {
     Expired,
 }
 
-/// Decode a map that older encodings end without: the bonds (added in
-/// protocol v3) and the anchor proposals (v4). Stores written by older
-/// releases hold the attestation state as the very last thing in a record
-/// (the validator set's last field, and the metadata's), so running out of
-/// bytes *before the map starts* means "none". Running out inside it is
-/// damage, and stays an error.
-fn map_or_none<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    K: Deserialize<'de> + Ord,
-    V: Deserialize<'de>,
-{
-    use serde::de::{MapAccess, Visitor};
-    use std::cell::Cell;
-    use std::marker::PhantomData;
-
-    struct Entries<'a, K, V>(&'a Cell<bool>, PhantomData<(K, V)>);
-
-    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> Visitor<'de> for Entries<'_, K, V> {
-        type Value = BTreeMap<K, V>;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            self.0.set(true);
-            let mut entries = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry()? {
-                entries.insert(key, value);
-            }
-            Ok(entries)
-        }
-    }
-
-    let started = Cell::new(false);
-    match d.deserialize_map(Entries(&started, PhantomData)) {
-        Err(err) if !started.get() && is_end_of_input(&err.to_string()) => Ok(BTreeMap::new()),
-        other => other,
-    }
-}
-
-fn is_end_of_input(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("unexpected end of file") || message.contains("failed to fill whole buffer")
-}
-
 /// The thresholds a claim is judged by (from `ChainConfig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttestationRules {
@@ -343,11 +296,11 @@ pub struct AttestationState {
     epoch: u64,
     reports: BTreeMap<Address, Vec<Observation>>,
     /// Anchor bonds, by anchor id (protocol v3).
-    #[serde(default, deserialize_with = "map_or_none")]
+    #[serde(default, deserialize_with = "crate::encoding::map_or_none")]
     bonds: BTreeMap<Address, AnchorBond>,
     /// Open anchor proposals, by the hash of the transaction that made them
-    /// (protocol v4). Must stay the last field: see [`map_or_none`].
-    #[serde(default, deserialize_with = "map_or_none")]
+    /// (protocol v4). Must stay the last field: see [`crate::encoding::map_or_none`].
+    #[serde(default, deserialize_with = "crate::encoding::map_or_none")]
     proposals: BTreeMap<Hash, AnchorProposal>,
 }
 

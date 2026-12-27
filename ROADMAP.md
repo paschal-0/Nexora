@@ -268,8 +268,12 @@ automatically.
   proportion to the stake the commit includes, so leaving a voter out costs
   the proposer. It still takes N proposers in a row to slash an honest
   validator, each paying for it.
-- A false activity proof is provable only within the epoch it lies about
-  (scores for older epochs are not kept).
+- A false activity proof was provable only within the epoch it lies about,
+  since scores for older epochs were not kept. A proof signed in an epoch's
+  last slots could escape. **Since protocol v5** the scorer keeps the root
+  of the previous epoch's scores, which the consensus state commits to, so
+  evidence stays valid through the following epoch (and within
+  `max_evidence_age_blocks`).
 
 ---
 

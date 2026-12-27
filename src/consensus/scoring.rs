@@ -52,6 +52,14 @@ pub struct ActivityScorer {
 
     /// Scores in effect for `current_epoch`, computed from the previous epoch.
     scores: Vec<ClusterScore>,
+
+    /// Merkle root of the scores that were in effect for the epoch before
+    /// `current_epoch`, by that epoch (at most one entry; from protocol
+    /// v5). Kept so a false activity proof signed late in an epoch is still
+    /// provable after the epoch ends. Must stay the last field: see
+    /// [`crate::encoding::map_or_none`].
+    #[serde(default, deserialize_with = "crate::encoding::map_or_none")]
+    previous_roots: BTreeMap<u64, Hash>,
 }
 
 impl ActivityScorer {
@@ -66,6 +74,9 @@ impl ActivityScorer {
     /// Hash of the scorer's state, as committed to by
     /// `BlockHeader::consensus_root`. The config is left out: every node has
     /// it from the genesis file.
+    ///
+    /// The previous epoch's root joins only once there is one (protocol
+    /// v5), so blocks made before keep their `consensus_root`.
     pub fn commitment(&self) -> Hash {
         let state = (
             &self.history,
@@ -74,7 +85,26 @@ impl ActivityScorer {
             &self.accumulator,
             &self.scores,
         );
-        Hash::compute(&bincode::serialize(&state).expect("scorer serializes"))
+        let bytes = if self.previous_roots.is_empty() {
+            bincode::serialize(&state)
+        } else {
+            bincode::serialize(&(state, &self.previous_roots))
+        };
+        Hash::compute(&bytes.expect("scorer serializes"))
+    }
+
+    /// The Merkle root of the scores in effect for `epoch`, if the scorer
+    /// still knows it: the current epoch always, the one before from
+    /// protocol v5.
+    pub fn scores_root(&self, epoch: u64) -> Option<Hash> {
+        if epoch == self.current_epoch {
+            return Some(Self::root_of(&self.scores));
+        }
+        self.previous_roots.get(&epoch).copied()
+    }
+
+    fn root_of(scores: &[ClusterScore]) -> Hash {
+        crate::types::activity::ActivityProof::new(0, scores.to_vec(), Hash::ZERO).score_merkle_root
     }
 
     /// Set the config: after loading a scorer from storage or a snapshot.
@@ -96,6 +126,7 @@ impl ActivityScorer {
             current_epoch: 0,
             accumulator: BTreeMap::new(),
             scores,
+            previous_roots: BTreeMap::new(),
         }
     }
 
@@ -142,18 +173,30 @@ impl ActivityScorer {
     /// decides which signers hold the minimum balance. Skipped epochs close as
     /// zero activity, and at most `history_window + 1` of them are processed,
     /// since after that the history is all zeros anyway.
+    ///
+    /// With `keep_previous` (protocol v5) the scorer remembers the root of
+    /// the scores in effect for `epoch - 1` ([`Self::scores_root`]).
     pub fn advance_to_epoch(
         &mut self,
         epoch: u64,
         active_clusters: &[ClusterId],
         state: &WorldState,
+        keep_previous: bool,
     ) {
         if epoch <= self.current_epoch {
             return;
         }
         let steps = (epoch - self.current_epoch).min(self.history_window as u64 + 1);
+        let mut last = Hash::ZERO;
         for _ in 0..steps {
+            last = Self::root_of(&self.scores);
             self.close_epoch(active_clusters, state);
+        }
+        // With epochs skipped, the scores before the last close stand in
+        // for those of `epoch - 1`; every node computes the same.
+        self.previous_roots.clear();
+        if keep_previous {
+            self.previous_roots.insert(epoch - 1, last);
         }
         self.current_epoch = epoch;
     }
@@ -383,7 +426,7 @@ mod tests {
             "activity must not affect scores mid-epoch"
         );
 
-        scorer.advance_to_epoch(1, &clusters, &state);
+        scorer.advance_to_epoch(1, &clusters, &state, false);
         let get = |c| scorer.scores().iter().find(|s| s.cluster_id == c).unwrap();
         assert_eq!(get(ClusterId::EUROPE).tx_count, 20);
         assert_eq!(get(ClusterId::AFRICA).tx_count, 10);
@@ -398,7 +441,7 @@ mod tests {
         let mut scorer = ActivityScorer::new(ChainConfig::dev(), &clusters);
         let state = WorldState::new();
         for epoch in 1..=5 {
-            scorer.advance_to_epoch(epoch, &clusters, &state);
+            scorer.advance_to_epoch(epoch, &clusters, &state, false);
         }
         assert_eq!(scorer.scores()[0].normalized_score, 0);
     }
@@ -409,9 +452,9 @@ mod tests {
         let mut scorer = ActivityScorer::new(ChainConfig::dev(), &clusters);
         let mut state = WorldState::new();
         record(&mut scorer, &mut state, ClusterId::AFRICA, 4);
-        scorer.advance_to_epoch(1, &clusters, &state);
+        scorer.advance_to_epoch(1, &clusters, &state, false);
         record(&mut scorer, &mut state, ClusterId::AFRICA, 400);
-        scorer.advance_to_epoch(2, &clusters, &state);
+        scorer.advance_to_epoch(2, &clusters, &state, false);
         assert_eq!(
             scorer.scores()[0].normalized_score,
             ActivityScorer::MAX_NORMALIZED_BPS
@@ -434,7 +477,7 @@ mod tests {
             let tx = TransactionBuilder::new(0, ClusterId::AFRICA).sign(key);
             scorer.record_tx(&tx, None);
         }
-        scorer.advance_to_epoch(1, &clusters, &state);
+        scorer.advance_to_epoch(1, &clusters, &state, false);
         assert_eq!(scorer.scores()[0].tx_count, 6);
         assert_eq!(scorer.scores()[0].unique_signers, 1);
     }
@@ -471,7 +514,44 @@ mod tests {
     fn test_huge_epoch_gap_is_bounded() {
         let clusters = vec![ClusterId::AFRICA];
         let mut scorer = ActivityScorer::new(ChainConfig::dev(), &clusters);
-        scorer.advance_to_epoch(u64::MAX, &clusters, &WorldState::new());
+        scorer.advance_to_epoch(u64::MAX, &clusters, &WorldState::new(), false);
+        assert_eq!(scorer.scores_root(u64::MAX - 1), None);
         assert_eq!(scorer.current_epoch(), u64::MAX);
+    }
+
+    #[test]
+    fn the_previous_epochs_root_is_kept_from_v5_and_old_scorers_still_decode() {
+        let clusters = vec![ClusterId::AFRICA, ClusterId::EUROPE];
+        let state = WorldState::new();
+        let mut old = ActivityScorer::new(ChainConfig::dev(), &clusters);
+        let mut new = old.clone();
+        let root0 = old.scores_root(0).unwrap();
+
+        old.advance_to_epoch(1, &clusters, &state, false);
+        new.advance_to_epoch(1, &clusters, &state, true);
+        assert_eq!(old.scores_root(0), None);
+        assert_eq!(new.scores_root(0), Some(root0));
+        assert_eq!(new.scores_root(1), old.scores_root(1));
+        // Only the epoch just before is kept.
+        new.advance_to_epoch(2, &clusters, &state, true);
+        assert_eq!(new.scores_root(0), None);
+        assert!(new.scores_root(1).is_some());
+
+        // Without the root the scorer commits and encodes as before.
+        let before = (
+            &old.history,
+            old.history_window,
+            old.current_epoch,
+            &old.accumulator,
+            &old.scores,
+        );
+        let legacy = bincode::serialize(&before).unwrap();
+        assert_eq!(old.commitment(), Hash::compute(&legacy));
+        assert_ne!(new.commitment(), old.commitment());
+        let decoded: ActivityScorer = bincode::deserialize(&legacy).unwrap();
+        assert_eq!(decoded.commitment(), old.commitment());
+        let roundtrip: ActivityScorer =
+            bincode::deserialize(&bincode::serialize(&new).unwrap()).unwrap();
+        assert_eq!(roundtrip.commitment(), new.commitment());
     }
 }
