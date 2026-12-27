@@ -38,6 +38,7 @@ pub mod domain {
     pub const VALIDATOR_POP: &str = "nexora/validator-pop/v1";
     pub const STAKING_ADDRESS: &str = "nexora/staking-address/v1";
     pub const ANCHOR_REPORT: &str = "nexora/anchor-report/v1";
+    pub const ANCHOR_POP: &str = "nexora/anchor-pop/v1";
     pub const ATTEST_CHALLENGE: &str = "nexora/attest-challenge/v1";
     pub const SMT_LEAF: &str = "nexora/smt-leaf/v1";
     pub const SMT_BRANCH: &str = "nexora/smt-branch/v1";

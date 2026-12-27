@@ -311,6 +311,44 @@ fn compute_vectors() -> BTreeMap<String, String> {
             .encode(),
         ),
     );
+    // Staked anchors (protocol v3).
+    put(
+        "staking.anchor_pop_message",
+        hex::encode(nexora::attestation::anchor_pop_message(CHAIN_ID, &addr(11))),
+    );
+    put(
+        "staking.bond_anchor_call",
+        hex::encode(StakingCall::bond_anchor(CHAIN_ID, &key(30), addr(11)).encode()),
+    );
+    put(
+        "staking.unbond_anchor_call",
+        hex::encode(
+            StakingCall::UnbondAnchor {
+                anchor: key(30).public_key(),
+            }
+            .encode(),
+        ),
+    );
+    put(
+        "staking.report_anchor_call",
+        hex::encode(
+            StakingCall::ReportAnchor {
+                first: AnchorReport::sign(&key(30), CHAIN_ID, 7, vec![]),
+                second: AnchorReport::sign(
+                    &key(30),
+                    CHAIN_ID,
+                    7,
+                    vec![Observation {
+                        validator: ValidatorId::from_address(addr(10)),
+                        median_rtt_us: 300_000,
+                        samples: 10,
+                        asn: 0,
+                    }],
+                ),
+            }
+            .encode(),
+        ),
+    );
     put(
         "attest.wire_challenge",
         hex::encode(

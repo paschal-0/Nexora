@@ -315,6 +315,20 @@ pub struct AnchorJson {
     pub public_key: String,
     pub cluster: String,
     pub name: String,
+    /// The account that bonded for it, once one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<String>,
+    /// Bonded, in base units (a string: u128 does not survive JSON numbers).
+    #[serde(default)]
+    pub bonded: String,
+    /// Unbonding, in base units, and the epoch it is released at.
+    #[serde(default)]
+    pub unbonding: String,
+    #[serde(default)]
+    pub release_epoch: u64,
+    /// Retired for signing two reports for one epoch.
+    #[serde(default)]
+    pub retired: bool,
 }
 
 /// A signed transaction. Used both for submission and in block responses
@@ -924,11 +938,19 @@ where
                     .validators
                     .attestation
                     .anchors()
-                    .map(|a| AnchorJson {
-                        id: a.id().to_hex(),
-                        public_key: hex0x(a.public_key.to_bytes()),
-                        cluster: a.cluster_id.name().to_lowercase(),
-                        name: a.name.clone(),
+                    .map(|a| {
+                        let bond = chain.validators.attestation.bond(&a.public_key);
+                        AnchorJson {
+                            id: a.id().to_hex(),
+                            public_key: hex0x(a.public_key.to_bytes()),
+                            cluster: a.cluster_id.name().to_lowercase(),
+                            name: a.name.clone(),
+                            operator: bond.map(|b| b.operator.to_hex()),
+                            bonded: bond.map_or(0, |b| b.bonded).to_string(),
+                            unbonding: bond.map_or(0, |b| b.unbonding).to_string(),
+                            release_epoch: bond.map_or(0, |b| b.release_epoch),
+                            retired: bond.is_some_and(|b| b.retired),
+                        }
                     })
                     .collect::<Vec<_>>(),
             )

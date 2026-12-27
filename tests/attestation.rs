@@ -47,8 +47,14 @@ impl Harness {
     /// Validators: `near` (Africa), `far` (claims Africa), `eu` (Europe,
     /// unattested). Endpoints point at the given responder addresses.
     fn new(endpoints: [Option<String>; 2]) -> Self {
+        Self::with_min_bond(endpoints, 0)
+    }
+
+    /// As [`Self::new`], on a chain whose anchors need `min_bond` bonded.
+    fn with_min_bond(endpoints: [Option<String>; 2], min_bond: u128) -> Self {
         let mut config = ChainConfig::dev();
         config.slots_per_epoch = 6;
+        config.anchor_min_bond = min_bond;
         let (near, far, eu) = (key(100), key(101), key(102));
         let mut genesis = GenesisConfig::new(config.chain_id.clone(), 1_000);
         for i in 0..ANCHORS {
@@ -129,6 +135,18 @@ impl Harness {
         while self.next_epoch() == epoch {
             self.step();
         }
+    }
+
+    /// Anchor `i` sends `call` with `value` attached.
+    fn anchor_sends(&mut self, i: u8, call: StakingCall, value: u128) {
+        let tx = TransactionBuilder::new(self.anchor_nonces[i as usize], ClusterId::AFRICA)
+            .chain_id(self.chain.config.chain_id.clone())
+            .to(staking_address())
+            .value(value)
+            .data(call.encode())
+            .sign(&anchor_key(i));
+        self.chain.add_transaction(tx).unwrap();
+        self.anchor_nonces[i as usize] += 1;
     }
 
     /// Every anchor probes the Africa validators and submits its report.
@@ -270,4 +288,105 @@ async fn silent_anchors_slash_nobody() {
         assert!(info.is_eligible(), "{:?}", info.status);
         assert_eq!(info.failed_attestations, 0);
     }
+}
+
+/// Sum of every balance, stake and anchor bond: what the chain holds.
+fn holdings(chain: &Blockchain) -> u128 {
+    let balances: u128 = chain.state.accounts().iter().map(|(_, a)| a.balance).sum();
+    balances + chain.validators.total_stake() + chain.validators.attestation.total_bonded()
+}
+
+#[test]
+fn an_anchor_that_signs_two_reports_for_an_epoch_loses_its_bond() {
+    let min_bond = Account::nxr_to_base(50);
+    let mut h = Harness::with_min_bond([None, None], min_bond);
+    let chain_id = h.chain.config.chain_id.clone();
+    h.step();
+
+    // Anchors 0 and 1 bond (anchor accounts act as their own operators);
+    // anchor 2 does not, so its report is refused.
+    for i in 0..2 {
+        let call = StakingCall::bond_anchor(&chain_id, &anchor_key(i), addr(&anchor_key(i)));
+        h.anchor_sends(i, call, min_bond);
+    }
+    h.step();
+    for i in 0..2 {
+        let bond = h
+            .chain
+            .validators
+            .attestation
+            .bond(&anchor_key(i).public_key());
+        assert_eq!(bond.map(|b| b.bonded), Some(min_bond));
+    }
+
+    let epoch = h.next_epoch();
+    let near = ValidatorId::of(&h.validators[0].public_key());
+    let report = |i: u8, rtt_us: u32| {
+        AnchorReport::sign(
+            &anchor_key(i),
+            &chain_id,
+            epoch,
+            vec![nexora::attestation::Observation {
+                validator: near,
+                median_rtt_us: rtt_us,
+                samples: 10,
+                asn: 0,
+            }],
+        )
+    };
+    for i in 0..3 {
+        h.anchor_sends(i, StakingCall::Attest(report(i, 9_000)), 0);
+    }
+    h.step();
+    assert_eq!(h.chain.validators.attestation.report_count(), 2);
+    let receipts = h
+        .chain
+        .receipts_by_height(h.chain.height())
+        .unwrap()
+        .unwrap();
+    let refused: Vec<_> = receipts.iter().filter_map(|r| r.error.clone()).collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("bonded"), "{refused:?}");
+    // A failed call changes nothing, its sender's nonce included.
+    h.anchor_nonces[2] -= 1;
+
+    // Anchor 1 also signed a report saying the opposite, and someone holds
+    // it. Anchor 2 relays the proof (anyone may).
+    let before = holdings(&h.chain);
+    let burned_before = h.chain.total_burned();
+    let proof = StakingCall::ReportAnchor {
+        first: report(1, 9_000),
+        second: report(1, 300_000),
+    };
+    h.anchor_sends(2, proof, 0);
+    h.step();
+    let bond = h
+        .chain
+        .validators
+        .attestation
+        .bond(&anchor_key(1).public_key())
+        .unwrap();
+    assert!(bond.retired);
+    assert_eq!(bond.bonded, 0);
+    assert_eq!(h.chain.validators.attestation.report_count(), 1);
+    let burned = h.chain.total_burned() - burned_before;
+    assert!(burned >= min_bond, "burned {burned}");
+    // Nothing appears or vanishes: the block reward came in, and the bond
+    // left with the rest of what was burned.
+    let reward = h.chain.config.block_reward;
+    assert_eq!(holdings(&h.chain), before + reward - burned);
+
+    // The retired anchor is out for good; the chain goes on.
+    let late = StakingCall::bond_anchor(&chain_id, &anchor_key(1), addr(&anchor_key(1)));
+    h.anchor_sends(1, late, 1);
+    h.finish_epoch();
+    h.step();
+    assert_eq!(
+        h.chain
+            .validators
+            .attestation
+            .bond(&anchor_key(1).public_key())
+            .map(|b| b.bonded),
+        Some(0)
+    );
 }

@@ -204,6 +204,16 @@ fn staking_calls() {
             proof_of_possession: key.sign(b"pop"),
         }
         .encode(),
+        StakingCall::bond_anchor("fuzz", &key, Address([5; 20])).encode(),
+        StakingCall::UnbondAnchor {
+            anchor: key.public_key(),
+        }
+        .encode(),
+        StakingCall::ReportAnchor {
+            first: nexora::attestation::AnchorReport::sign(&key, "fuzz", 1, vec![]),
+            second: nexora::attestation::AnchorReport::sign(&key, "fuzz", 2, vec![]),
+        }
+        .encode(),
     ];
     run("staking", fuzzing::staking_call, &seeds, 5_000);
 }

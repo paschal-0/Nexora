@@ -1379,12 +1379,17 @@ impl<S: Storage> Blockchain<S> {
             epoch: view.epoch,
             now_ms: timestamp,
             max_clusters: self.config.max_clusters,
+            version: protocol::version_at(&self.config, height),
+            anchor_min_bond: self.config.anchor_min_bond,
+            unbonding_epochs: self.config.unbonding_epochs(),
         };
         let mut receipts = Vec::with_capacity(transactions.len());
         for tx in transactions {
             if tx.to == Some(staking) {
                 // Staking is not regional activity: it earns no score.
-                receipts.push(staking::execute(&mut state, &mut validators, tx, &ctx));
+                let (receipt, slashed) = staking::execute(&mut state, &mut validators, tx, &ctx);
+                burned += slashed;
+                receipts.push(receipt);
                 continue;
             }
             let recipient_home = tx.to.and_then(|to| state.get_account(&to).home_cluster);

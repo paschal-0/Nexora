@@ -78,6 +78,14 @@ is slashed and jailed; the *RegionAttestationFailing* alert fires first. For
 the ASN diversity cap, give anchors an IP-to-ASN table with `--asn-map`
 (append it to `NEXORA_ANCHOR_ARGS`).
 
+Each anchor records the report it signed last in
+`/var/lib/nexora-anchor/anchor-reports.json`. After a restart it sends that
+report again instead of signing a new one for the same epoch: from protocol
+v3, two different reports for one epoch cost a staked anchor its bond. Move
+the file with the key if an anchor changes machines, and never run two
+copies of one anchor key. Anchors bond with `nexora anchors bond` when the
+chain sets `anchor_min_bond`.
+
 ### Sentries (P7)
 
 To take the validators off the public internet, set `sentries = true` in

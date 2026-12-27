@@ -175,6 +175,100 @@ pub fn challenge_message(
     e.finish()
 }
 
+/// What an anchor's key signs to let `operator` bond for it. Without it
+/// anyone could bond a little for an anchor first and lock its real
+/// operator out.
+pub fn anchor_pop_message(chain_id: &str, operator: &Address) -> Vec<u8> {
+    let mut e = Encoder::new(domain::ANCHOR_POP);
+    e.str(chain_id).fixed(&operator.0);
+    e.finish()
+}
+
+/// Do `first` and `second` prove their anchor equivocated: two different
+/// reports, both signed by it, for the same epoch? An honest anchor signs
+/// exactly one report per epoch, so two can only mean it told different
+/// parties different things (or let its key out of its hands).
+pub fn check_equivocation(
+    first: &AnchorReport,
+    second: &AnchorReport,
+    chain_id: &str,
+) -> Result<(), String> {
+    if first.anchor != second.anchor {
+        return Err("Reports are from different anchors".to_string());
+    }
+    if first.epoch != second.epoch {
+        return Err("Reports are for different epochs".to_string());
+    }
+    if first.signing_bytes(chain_id) == second.signing_bytes(chain_id) {
+        return Err("Reports are the same report".to_string());
+    }
+    if !first.verify(chain_id) || !second.verify(chain_id) {
+        return Err("Report signature is invalid".to_string());
+    }
+    Ok(())
+}
+
+/// What an anchor has staked (protocol v3, see [`crate::protocol`]). The
+/// bond is held by the chain like validator stake: it is part of the supply
+/// but no account's balance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorBond {
+    /// Who posted the bond; it returns to them.
+    pub operator: Address,
+    /// Bonded now: this is what `anchor_min_bond` is checked against.
+    pub bonded: u128,
+    /// On its way back to the operator, released at `release_epoch`. Still
+    /// slashable until then, so an anchor cannot lie and walk away.
+    pub unbonding: u128,
+    pub release_epoch: u64,
+    /// Proven to have equivocated: its reports no longer count and it is
+    /// out of its cluster's quorum for good.
+    pub retired: bool,
+}
+
+/// Decode the bonds, which encodings from before protocol v3 end without.
+/// Stores written by older releases hold the attestation state as the very
+/// last thing in a record (the validator set's last field, and the
+/// metadata's), so running out of bytes *before the map starts* means
+/// "none". Running out inside it is damage, and stays an error.
+fn bonds_or_none<'de, D>(d: D) -> Result<BTreeMap<Address, AnchorBond>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{MapAccess, Visitor};
+    use std::cell::Cell;
+
+    struct Bonds<'a>(&'a Cell<bool>);
+
+    impl<'de> Visitor<'de> for Bonds<'_> {
+        type Value = BTreeMap<Address, AnchorBond>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of anchor bonds")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            self.0.set(true);
+            let mut bonds = BTreeMap::new();
+            while let Some((id, bond)) = map.next_entry()? {
+                bonds.insert(id, bond);
+            }
+            Ok(bonds)
+        }
+    }
+
+    let started = Cell::new(false);
+    match d.deserialize_map(Bonds(&started)) {
+        Err(err) if !started.get() && is_end_of_input(&err.to_string()) => Ok(BTreeMap::new()),
+        other => other,
+    }
+}
+
+fn is_end_of_input(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("unexpected end of file") || message.contains("failed to fill whole buffer")
+}
+
 /// The thresholds a claim is judged by (from `ChainConfig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttestationRules {
@@ -207,9 +301,33 @@ pub struct AttestationState {
     /// The epoch `reports` are for.
     epoch: u64,
     reports: BTreeMap<Address, Vec<Observation>>,
+    /// Anchor bonds, by anchor id. Must stay the last field: see
+    /// [`bonds_or_none`].
+    #[serde(default, deserialize_with = "bonds_or_none")]
+    bonds: BTreeMap<Address, AnchorBond>,
+}
+
+/// The attestation state as encoded before anchor bonds existed. While no
+/// anchor has bonded, the state commits to exactly this, so every block
+/// made before protocol v3 keeps its `consensus_root`.
+#[derive(Serialize)]
+pub(crate) struct LegacyAttestationState<'a> {
+    anchors: &'a BTreeMap<Address, AnchorInfo>,
+    epoch: u64,
+    reports: &'a BTreeMap<Address, Vec<Observation>>,
 }
 
 impl AttestationState {
+    /// The pre-v3 encoding of this state, if it is still expressible in it
+    /// (no bonds recorded).
+    pub(crate) fn legacy(&self) -> Option<LegacyAttestationState<'_>> {
+        self.bonds.is_empty().then_some(LegacyAttestationState {
+            anchors: &self.anchors,
+            epoch: self.epoch,
+            reports: &self.reports,
+        })
+    }
+
     pub fn add_anchor(&mut self, anchor: AnchorInfo) -> Result<(), String> {
         let id = anchor.id();
         if self.anchors.contains_key(&id) {
@@ -227,17 +345,133 @@ impl AttestationState {
         self.anchors.get(&Address::from_public_key(key))
     }
 
+    /// The cluster's anchors that still count: all but the retired.
     fn anchors_in(&self, cluster: ClusterId) -> Vec<Address> {
         self.anchors
             .iter()
-            .filter(|(_, a)| a.cluster_id == cluster)
+            .filter(|(id, a)| a.cluster_id == cluster && !self.is_retired(id))
             .map(|(id, _)| *id)
             .collect()
     }
 
     /// Is `cluster` attested at all?
     pub fn is_attested(&self, cluster: ClusterId) -> bool {
-        self.anchors.values().any(|a| a.cluster_id == cluster)
+        !self.anchors_in(cluster).is_empty()
+    }
+
+    /// The bond of the anchor with key `key`, if one was ever posted.
+    pub fn bond(&self, key: &PublicKey) -> Option<&AnchorBond> {
+        self.bonds.get(&Address::from_public_key(key))
+    }
+
+    /// Total bonded and unbonding across all anchors (part of the supply).
+    pub fn total_bonded(&self) -> u128 {
+        self.bonds.values().map(|b| b.bonded + b.unbonding).sum()
+    }
+
+    /// Anchors retired for equivocation.
+    pub fn retired_count(&self) -> usize {
+        self.bonds.values().filter(|b| b.retired).count()
+    }
+
+    fn is_retired(&self, id: &Address) -> bool {
+        self.bonds.get(id).is_some_and(|b| b.retired)
+    }
+
+    fn registered(&self, key: &PublicKey) -> Result<Address, String> {
+        let id = Address::from_public_key(key);
+        if !self.anchors.contains_key(&id) {
+            return Err("Not a registered anchor".to_string());
+        }
+        if self.is_retired(&id) {
+            return Err("Anchor was retired for equivocation".to_string());
+        }
+        Ok(id)
+    }
+
+    /// Add `amount` to the bond of the anchor with key `key`, posted by
+    /// `operator`. The first bond makes `operator` the anchor's operator
+    /// (the caller has checked the anchor consented, see
+    /// [`anchor_pop_message`]); later bonds must come from it.
+    pub fn add_bond(
+        &mut self,
+        key: &PublicKey,
+        operator: Address,
+        amount: u128,
+    ) -> Result<(), String> {
+        let id = self.registered(key)?;
+        if amount == 0 {
+            return Err("A bond needs a value".to_string());
+        }
+        let bond = self.bonds.entry(id).or_insert_with(|| AnchorBond {
+            operator,
+            ..AnchorBond::default()
+        });
+        if bond.operator != operator {
+            return Err("Only the anchor's operator may bond for it".to_string());
+        }
+        bond.bonded = bond
+            .bonded
+            .checked_add(amount)
+            .ok_or_else(|| "Bond overflows".to_string())?;
+        Ok(())
+    }
+
+    /// Start returning the anchor's whole bond to `operator`, at
+    /// `release_epoch`. Its reports stop counting at once if the chain
+    /// requires a bond.
+    pub fn start_unbond(
+        &mut self,
+        key: &PublicKey,
+        operator: Address,
+        release_epoch: u64,
+    ) -> Result<(), String> {
+        let id = self.registered(key)?;
+        let bond = self
+            .bonds
+            .get_mut(&id)
+            .filter(|b| b.operator == operator)
+            .ok_or_else(|| "Only the anchor's operator may unbond it".to_string())?;
+        if bond.bonded == 0 {
+            return Err("Anchor has nothing bonded".to_string());
+        }
+        bond.unbonding += std::mem::take(&mut bond.bonded);
+        bond.release_epoch = release_epoch;
+        Ok(())
+    }
+
+    /// Release the unbonding bonds due by `epoch`: the refund per operator.
+    /// A fully released bond is forgotten, so the anchor can be bonded
+    /// again, by any operator it consents to.
+    pub(crate) fn release_bonds(&mut self, epoch: u64) -> Vec<(Address, u128)> {
+        let mut refunds = Vec::new();
+        for bond in self.bonds.values_mut() {
+            if bond.unbonding > 0 && epoch >= bond.release_epoch {
+                refunds.push((bond.operator, std::mem::take(&mut bond.unbonding)));
+            }
+        }
+        self.bonds
+            .retain(|_, b| b.retired || b.bonded > 0 || b.unbonding > 0);
+        refunds
+    }
+
+    /// Punish the anchor that signed both `first` and `second` (checked
+    /// with [`check_equivocation`]): burn its whole bond, unbonding part
+    /// included, drop any report it made this epoch and retire it. Returns
+    /// the amount burned.
+    pub fn punish_equivocation(
+        &mut self,
+        first: &AnchorReport,
+        second: &AnchorReport,
+        chain_id: &str,
+    ) -> Result<u128, String> {
+        check_equivocation(first, second, chain_id)?;
+        let id = self.registered(&first.anchor)?;
+        let bond = self.bonds.entry(id).or_default();
+        let burned = std::mem::take(&mut bond.bonded) + std::mem::take(&mut bond.unbonding);
+        bond.retired = true;
+        self.reports.remove(&id);
+        Ok(burned)
     }
 
     /// Reports collected so far for the epoch in progress.
@@ -245,17 +479,28 @@ impl AttestationState {
         self.reports.len()
     }
 
-    /// Accept `report` during `epoch`. One report per anchor per epoch.
+    /// Accept `report` during `epoch`. One report per anchor per epoch,
+    /// from an anchor with at least `min_bond` bonded.
     pub fn submit(
         &mut self,
         report: &AnchorReport,
         chain_id: &str,
         epoch: u64,
+        min_bond: u128,
     ) -> Result<(), String> {
         let anchor = self
             .anchor(&report.anchor)
             .ok_or_else(|| "Report is not from a registered anchor".to_string())?;
         let id = anchor.id();
+        if self.is_retired(&id) {
+            return Err("Anchor was retired for equivocation".to_string());
+        }
+        let bonded = self.bonds.get(&id).map_or(0, |b| b.bonded);
+        if bonded < min_bond {
+            return Err(format!(
+                "Anchor has {bonded} bonded; reports need at least {min_bond}"
+            ));
+        }
         if report.epoch != epoch {
             return Err(format!(
                 "Report is for epoch {}, but this is epoch {epoch}",
@@ -397,7 +642,7 @@ mod tests {
 
     fn report(s: &mut AttestationState, anchor: u8, epoch: u64, observations: Vec<Observation>) {
         let r = AnchorReport::sign(&key(anchor), CHAIN, epoch, observations);
-        s.submit(&r, CHAIN, epoch).unwrap();
+        s.submit(&r, CHAIN, epoch, 0).unwrap();
     }
 
     #[test]
@@ -497,16 +742,16 @@ mod tests {
     fn submissions_are_checked() {
         let mut s = state();
         let good = AnchorReport::sign(&key(1), CHAIN, 3, vec![obs(vid(50), 10, 0)]);
-        assert!(s.submit(&good, CHAIN, 4).unwrap_err().contains("epoch"));
+        assert!(s.submit(&good, CHAIN, 4, 0).unwrap_err().contains("epoch"));
         let stranger = AnchorReport::sign(&key(7), CHAIN, 3, vec![]);
         assert!(s
-            .submit(&stranger, CHAIN, 3)
+            .submit(&stranger, CHAIN, 3, 0)
             .unwrap_err()
             .contains("anchor"));
         let mut forged = good.clone();
         forged.observations[0].median_rtt_us = 1;
         assert!(s
-            .submit(&forged, CHAIN, 3)
+            .submit(&forged, CHAIN, 3, 0)
             .unwrap_err()
             .contains("signature"));
         let twice = AnchorReport::sign(
@@ -515,10 +760,165 @@ mod tests {
             3,
             vec![obs(vid(50), 10, 0), obs(vid(50), 11, 0)],
         );
-        assert!(s.submit(&twice, CHAIN, 3).unwrap_err().contains("twice"));
-        s.submit(&good, CHAIN, 3).unwrap();
-        assert!(s.submit(&good, CHAIN, 3).unwrap_err().contains("already"));
+        assert!(s.submit(&twice, CHAIN, 3, 0).unwrap_err().contains("twice"));
+        s.submit(&good, CHAIN, 3, 0).unwrap();
+        assert!(s
+            .submit(&good, CHAIN, 3, 0)
+            .unwrap_err()
+            .contains("already"));
         assert_eq!(s.report_count(), 1);
+    }
+
+    fn operator(seed: u8) -> Address {
+        Address::from_public_key(&key(seed).public_key())
+    }
+
+    #[test]
+    fn bonds_follow_their_operator_and_come_back_after_unbonding() {
+        let mut s = state();
+        let anchor = key(1).public_key();
+        assert!(s
+            .add_bond(&key(7).public_key(), operator(40), 5)
+            .unwrap_err()
+            .contains("registered"));
+        assert!(s.add_bond(&anchor, operator(40), 0).is_err());
+        s.add_bond(&anchor, operator(40), 100).unwrap();
+        s.add_bond(&anchor, operator(40), 50).unwrap();
+        assert!(s
+            .add_bond(&anchor, operator(41), 1)
+            .unwrap_err()
+            .contains("operator"));
+        assert_eq!(s.bond(&anchor).unwrap().bonded, 150);
+        assert_eq!(s.total_bonded(), 150);
+
+        assert!(s.start_unbond(&anchor, operator(41), 9).is_err());
+        s.start_unbond(&anchor, operator(40), 9).unwrap();
+        assert!(s.start_unbond(&anchor, operator(40), 9).is_err());
+        let bond = s.bond(&anchor).unwrap();
+        assert_eq!(
+            (bond.bonded, bond.unbonding, bond.release_epoch),
+            (0, 150, 9)
+        );
+        // Unbonding is still part of the supply.
+        assert_eq!(s.total_bonded(), 150);
+
+        assert!(s.release_bonds(8).is_empty());
+        assert_eq!(s.release_bonds(9), vec![(operator(40), 150)]);
+        // Fully released: forgotten, so another operator may bond.
+        assert!(s.bond(&anchor).is_none());
+        s.add_bond(&anchor, operator(41), 1).unwrap();
+    }
+
+    #[test]
+    fn reports_need_the_minimum_bond() {
+        let mut s = state();
+        let r = AnchorReport::sign(&key(1), CHAIN, 3, vec![obs(vid(50), 10, 0)]);
+        assert!(s.submit(&r, CHAIN, 3, 10).unwrap_err().contains("bonded"));
+        s.add_bond(&key(1).public_key(), operator(40), 9).unwrap();
+        assert!(s.submit(&r, CHAIN, 3, 10).is_err());
+        s.add_bond(&key(1).public_key(), operator(40), 1).unwrap();
+        s.submit(&r, CHAIN, 3, 10).unwrap();
+    }
+
+    #[test]
+    fn equivocation_needs_two_different_reports_signed_by_one_anchor() {
+        let a = AnchorReport::sign(&key(1), CHAIN, 3, vec![obs(vid(50), 10, 0)]);
+        let b = AnchorReport::sign(&key(1), CHAIN, 3, vec![obs(vid(50), 200, 0)]);
+        check_equivocation(&a, &b, CHAIN).unwrap();
+        assert!(check_equivocation(&a, &a.clone(), CHAIN)
+            .unwrap_err()
+            .contains("same"));
+        let other_epoch = AnchorReport::sign(&key(1), CHAIN, 4, vec![obs(vid(50), 200, 0)]);
+        assert!(check_equivocation(&a, &other_epoch, CHAIN)
+            .unwrap_err()
+            .contains("epoch"));
+        let other_anchor = AnchorReport::sign(&key(2), CHAIN, 3, vec![obs(vid(50), 200, 0)]);
+        assert!(check_equivocation(&a, &other_anchor, CHAIN)
+            .unwrap_err()
+            .contains("anchors"));
+        // A forged second report proves nothing about the anchor.
+        let mut forged = b.clone();
+        forged.observations[0].median_rtt_us = 1;
+        assert!(check_equivocation(&a, &forged, CHAIN)
+            .unwrap_err()
+            .contains("signature"));
+        // Signed for another chain: not this chain's business.
+        let elsewhere = AnchorReport::sign(&key(1), "other", 3, vec![obs(vid(50), 200, 0)]);
+        assert!(check_equivocation(&a, &elsewhere, CHAIN).is_err());
+    }
+
+    #[test]
+    fn an_equivocating_anchor_loses_its_bond_and_its_say() {
+        let mut s = state();
+        let liar = key(3).public_key();
+        s.add_bond(&liar, operator(40), 100).unwrap();
+        s.start_unbond(&liar, operator(40), 20).unwrap();
+        s.add_bond(&liar, operator(40), 30).unwrap();
+
+        let v = vid(50);
+        report(&mut s, 1, 1, vec![obs(v, 10, 0)]);
+        report(&mut s, 2, 1, vec![obs(v, 200, 0)]);
+        report(&mut s, 3, 1, vec![obs(v, 10, 0)]);
+        assert!(matches!(
+            s.verdict(v, ClusterId::AFRICA, 1, &rules()),
+            Verdict::Pass { .. }
+        ));
+
+        let first = AnchorReport::sign(&key(3), CHAIN, 1, vec![obs(v, 10, 0)]);
+        let second = AnchorReport::sign(&key(3), CHAIN, 1, vec![obs(v, 200, 0)]);
+        // Bonded and unbonding alike are burned.
+        assert_eq!(s.punish_equivocation(&first, &second, CHAIN).unwrap(), 130);
+        assert_eq!(s.total_bonded(), 0);
+        assert_eq!(s.retired_count(), 1);
+        assert!(s.bond(&liar).unwrap().retired);
+        // Its report is gone and it is out of the quorum: the two anchors
+        // left disagree, so the claim no longer passes.
+        assert_eq!(s.report_count(), 2);
+        assert_eq!(s.verdict(v, ClusterId::AFRICA, 1, &rules()), Verdict::Fail);
+        // Punished once; no more reports, no more bonds, nothing released.
+        assert!(s
+            .punish_equivocation(&first, &second, CHAIN)
+            .unwrap_err()
+            .contains("retired"));
+        assert!(s
+            .submit(&first, CHAIN, 1, 0)
+            .unwrap_err()
+            .contains("retired"));
+        assert!(s.add_bond(&liar, operator(40), 1).is_err());
+        assert!(s.release_bonds(99).is_empty());
+        assert!(s.bond(&liar).is_some());
+
+        // A cluster whose every anchor is retired is no longer attested.
+        for seed in [1, 2] {
+            let a = AnchorReport::sign(&key(seed), CHAIN, 1, vec![]);
+            let b = AnchorReport::sign(&key(seed), CHAIN, 1, vec![obs(v, 1, 0)]);
+            s.punish_equivocation(&a, &b, CHAIN).unwrap();
+        }
+        assert!(!s.is_attested(ClusterId::AFRICA));
+        assert!(s.is_attested(ClusterId::EUROPE));
+    }
+
+    #[test]
+    fn state_without_bonds_encodes_as_before_and_old_encodings_still_decode() {
+        let mut s = state();
+        report(&mut s, 1, 2, vec![obs(vid(50), 10, 0)]);
+        let legacy = bincode::serialize(&s.legacy().unwrap()).unwrap();
+        // What a release from before staked anchors wrote, read back.
+        let decoded: AttestationState = bincode::deserialize(&legacy).unwrap();
+        assert_eq!(decoded, s);
+        // Also when it ends a larger record.
+        let wrapped = bincode::serialize(&(7u64, s.legacy().unwrap())).unwrap();
+        let (n, decoded): (u64, AttestationState) = bincode::deserialize(&wrapped).unwrap();
+        assert_eq!((n, decoded), (7, s.clone()));
+
+        // With a bond, the new encoding roundtrips and differs.
+        s.add_bond(&key(1).public_key(), operator(40), 5).unwrap();
+        assert!(s.legacy().is_none());
+        let bytes = bincode::serialize(&s).unwrap();
+        assert_ne!(bytes, legacy);
+        assert_eq!(bincode::deserialize::<AttestationState>(&bytes).unwrap(), s);
+        // A damaged bond map is an error, never "no bonds".
+        assert!(bincode::deserialize::<AttestationState>(&bytes[..bytes.len() - 3]).is_err());
     }
 
     #[test]

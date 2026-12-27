@@ -279,7 +279,7 @@ impl Metrics {
             validators,
             staked,
             evidence,
-            reports,
+            (reports, anchor_bonds, retired_anchors),
             (protocol_now, next_upgrade),
         ) = {
             let chain = chain.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,7 +310,11 @@ impl Metrics {
                 validators,
                 chain.validators.total_stake(),
                 chain.pending_evidence().len(),
-                chain.validators.attestation.report_count(),
+                (
+                    chain.validators.attestation.report_count(),
+                    chain.validators.attestation.total_bonded(),
+                    chain.validators.attestation.retired_count(),
+                ),
                 (
                     crate::protocol::version_at(&chain.config, chain.height() + 1),
                     crate::protocol::next_upgrade(&chain.config, chain.height()),
@@ -432,6 +436,18 @@ impl Metrics {
             "nexora_attestation_reports",
             "Region anchor reports collected so far this epoch.",
             reports,
+        );
+        gauge(
+            &mut out,
+            "nexora_anchor_bonded_nxr",
+            "NXR bonded by region anchors, unbonding included, in NXR.",
+            anchor_bonds as f64 / 1e9,
+        );
+        gauge(
+            &mut out,
+            "nexora_anchors_retired",
+            "Region anchors retired for signing two reports for one epoch.",
+            retired_anchors,
         );
         gauge(
             &mut out,

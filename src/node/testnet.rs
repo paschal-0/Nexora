@@ -286,12 +286,18 @@ impl Testnet {
         } else {
             anchor.dir.join("anchor.key").display().to_string()
         };
-        vec![
+        let mut args = vec![
             "--key".into(),
             key,
             "--rpc".into(),
             format!("http://{}", anchor.rpc),
-        ]
+        ];
+        // Remote anchors keep it in the unit's state directory.
+        if !self.remote {
+            args.push("--state".into());
+            args.push(anchor.dir.join("anchor-reports.json").display().to_string());
+        }
+        args
     }
 
     /// Tab-separated `name host cluster peer_id address role`, one host per

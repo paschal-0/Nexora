@@ -32,6 +32,7 @@ use nexora::node::attest::{run_responder, AsnMap, ProbeConfig, ResponderConfig};
 use nexora::node::client::RpcClient;
 use nexora::node::format::{
     format_nxr, hex0x, load_private_key, parse_address, parse_nxr, parse_private_key,
+    parse_public_key,
 };
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
 use nexora::node::remote_signer::{self, RemoteSigner, RemoteSignerConfig, SignerConfig};
@@ -287,6 +288,11 @@ enum Command {
         /// Fee cap per gas, in base units; 0 takes the node's suggestion (nexora_suggestFee).
         #[arg(long, default_value_t = 0)]
         gas_price: u64,
+        /// Where the last signed report is recorded, so a restart never
+        /// signs a second, different report for an epoch (slashable for a
+        /// staked anchor). Keep it with the key; one per anchor.
+        #[arg(long, default_value = "anchor-reports.json")]
+        state: PathBuf,
     },
     /// Hold a validator key for a node started with --remote-signer: dial
     /// the node, check it is the node you trust, and sign what it asks,
@@ -358,6 +364,10 @@ enum Command {
     /// Manage validators: staking calls signed by the operator account.
     #[command(subcommand)]
     Validator(ValidatorCommand),
+    /// Staked region anchors (protocol v3): list them, bond for one, or
+    /// report one that signed two reports for an epoch.
+    #[command(subcommand)]
+    Anchors(AnchorsCommand),
     /// Build a genesis file: accounts, anchors and validators' gentx files.
     #[command(subcommand)]
     Genesis(GenesisCommand),
@@ -427,6 +437,49 @@ struct OperatorArgs {
     gas_price: u64,
     #[arg(long, default_value = DEFAULT_RPC)]
     rpc: String,
+}
+
+#[derive(Subcommand)]
+enum AnchorsCommand {
+    /// List the chain's region anchors and their bonds.
+    List {
+        #[arg(long, default_value = DEFAULT_RPC)]
+        rpc: String,
+    },
+    /// Bond NXR for an anchor. The first bond makes the sender the
+    /// anchor's operator, so it needs the anchor's key to consent.
+    Bond {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        /// The anchor's key (signs its consent; never leaves this machine):
+        /// a 32-byte hex seed, or a path to a file containing one.
+        #[arg(long)]
+        anchor_key: String,
+        /// Amount in NXR.
+        #[arg(long)]
+        amount: String,
+    },
+    /// Return an anchor's whole bond to its operator after the unbonding
+    /// period. Its reports stop counting at once if the chain requires a
+    /// bond.
+    Unbond {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        /// The anchor's public key (0x hex).
+        #[arg(long)]
+        anchor: String,
+    },
+    /// Prove an anchor signed two different reports for one epoch: its bond
+    /// is burned and it is retired. Each report is the hash of a transaction
+    /// that carried it, or the hex data of an `Attest` staking call.
+    ReportEquivocation {
+        #[command(flatten)]
+        operator: OperatorArgs,
+        #[arg(long)]
+        first: String,
+        #[arg(long)]
+        second: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -607,6 +660,7 @@ fn main() -> ExitCode {
                 nexora::node::explorer::serve(listen, &rpc, limits).await
             }
             Some(Command::Validator(command)) => validator(command).await,
+            Some(Command::Anchors(command)) => anchors(command).await,
             Some(Command::Genesis(command)) => genesis_command(command),
             Some(Command::Anchor {
                 key,
@@ -616,6 +670,7 @@ fn main() -> ExitCode {
                 timeout_ms,
                 asn_map,
                 gas_price,
+                state,
             }) => {
                 anchor(
                     &key,
@@ -627,6 +682,7 @@ fn main() -> ExitCode {
                     },
                     asn_map.as_deref(),
                     gas_price,
+                    state,
                 )
                 .await
             }
@@ -1534,6 +1590,123 @@ async fn validator(command: ValidatorCommand) -> Result<(), String> {
     Ok(())
 }
 
+async fn anchors(command: AnchorsCommand) -> Result<(), String> {
+    let (operator, call, value) = match command {
+        AnchorsCommand::List { rpc } => return list_anchors(&rpc).await,
+        AnchorsCommand::Bond {
+            operator,
+            anchor_key,
+            amount,
+        } => {
+            let op_key = read_key(&operator.key)?;
+            let anchor_key = read_key(&anchor_key)?;
+            let head: HeadJson = client(&operator.rpc)?
+                .request("nexora_head", rpc_params![])
+                .await
+                .map_err(|e| format!("RPC {}: {e}", operator.rpc))?;
+            let call = StakingCall::bond_anchor(
+                &head.chain_id,
+                &anchor_key,
+                Address::from_public_key(&op_key.public_key()),
+            );
+            (operator, call, parse_nxr(&amount)?)
+        }
+        AnchorsCommand::Unbond { operator, anchor } => {
+            let anchor = parse_public_key(&anchor)?;
+            (operator, StakingCall::UnbondAnchor { anchor }, 0)
+        }
+        AnchorsCommand::ReportEquivocation {
+            operator,
+            first,
+            second,
+        } => {
+            let first = fetch_report(&first, &operator.rpc).await?;
+            let second = fetch_report(&second, &operator.rpc).await?;
+            let head: HeadJson = client(&operator.rpc)?
+                .request("nexora_head", rpc_params![])
+                .await
+                .map_err(|e| format!("RPC {}: {e}", operator.rpc))?;
+            nexora::attestation::check_equivocation(&first, &second, &head.chain_id)?;
+            println!(
+                "anchor {} signed two reports for epoch {}",
+                Address::from_public_key(&first.anchor),
+                first.epoch
+            );
+            (operator, StakingCall::ReportAnchor { first, second }, 0)
+        }
+    };
+    let key = read_key(&operator.key)?;
+    let hash = submit(
+        &key,
+        staking_address(),
+        value,
+        call.encode(),
+        ClusterId::AFRICA,
+        operator.gas_price,
+        &operator.rpc,
+    )
+    .await?;
+    println!("staking call sent; tx hash: {hash}");
+    Ok(())
+}
+
+/// An anchor report: from the transaction with hash `source`, or from the
+/// hex data of an `Attest` staking call.
+async fn fetch_report(
+    source: &str,
+    url: &str,
+) -> Result<nexora::attestation::AnchorReport, String> {
+    let bytes = nexora::node::format::parse_hex_bytes(source)?;
+    let data = if bytes.len() == 32 {
+        let lookup: Option<rpc::TxLookupJson> = client(url)?
+            .request("nexora_getTransaction", rpc_params![source])
+            .await
+            .map_err(|e| format!("RPC {url}: {e}"))?;
+        let lookup = lookup.ok_or_else(|| format!("no transaction {source}"))?;
+        nexora::node::format::parse_hex_bytes(&lookup.transaction.data)?
+    } else {
+        bytes
+    };
+    match StakingCall::decode(&data)? {
+        StakingCall::Attest(report) => Ok(report),
+        _ => Err(format!("{source} is not an anchor report")),
+    }
+}
+
+async fn list_anchors(url: &str) -> Result<(), String> {
+    let anchors: Vec<rpc::AnchorJson> = client(url)?
+        .request("nexora_getAnchors", rpc_params![])
+        .await
+        .map_err(|e| format!("RPC {url}: {e}"))?;
+    println!(
+        "{:<16} {:<9} {:<44} {:>14} {:<8}",
+        "anchor", "cluster", "id", "bonded (NXR)", "status"
+    );
+    let nxr = |s: &str| s.parse::<u128>().map(format_nxr).unwrap_or(s.to_string());
+    for a in anchors {
+        let status = if a.retired { "retired" } else { "active" };
+        println!(
+            "{:<16} {:<9} {:<44} {:>14} {:<8}",
+            a.name,
+            a.cluster,
+            a.id,
+            nxr(&a.bonded),
+            status
+        );
+        if a.unbonding != "0" && !a.unbonding.is_empty() {
+            println!(
+                "    {} NXR unbonding, released at epoch {}",
+                nxr(&a.unbonding),
+                a.release_epoch
+            );
+        }
+        if let Some(operator) = a.operator {
+            println!("    operator {operator}");
+        }
+    }
+    Ok(())
+}
+
 async fn list_validators(url: &str) -> Result<(), String> {
     let validators: Vec<ValidatorJson> = client(url)?
         .request("nexora_getValidators", rpc_params![])
@@ -1581,6 +1754,7 @@ async fn anchor(
     probe: ProbeConfig,
     asn_map: Option<&Path>,
     gas_price: u64,
+    state_path: PathBuf,
 ) -> Result<(), String> {
     let asn_map = match asn_map {
         Some(path) => {
@@ -1602,6 +1776,7 @@ async fn anchor(
             probe,
             asn_map,
             gas_price,
+            state_path,
         },
         async {
             let _ = tokio::signal::ctrl_c().await;

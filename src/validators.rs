@@ -34,8 +34,26 @@ impl ValidatorSet {
 
     /// Hash of the whole set, as committed to by `BlockHeader::consensus_root`.
     /// Every map in it is ordered, so the encoding is canonical.
+    ///
+    /// While no anchor has bonded, the set commits to its pre-v3 encoding
+    /// (see [`crate::attestation::LegacyAttestationState`]), so blocks made
+    /// before staked anchors existed keep their `consensus_root`.
     pub fn commitment(&self) -> Hash {
-        Hash::compute(&bincode::serialize(self).expect("validator set serializes"))
+        #[derive(Serialize)]
+        struct Legacy<'a> {
+            validators: &'a BTreeMap<ValidatorId, ValidatorInfo>,
+            punished: &'a BTreeMap<Hash, u64>,
+            attestation: crate::attestation::LegacyAttestationState<'a>,
+        }
+        let bytes = match self.attestation.legacy() {
+            Some(attestation) => bincode::serialize(&Legacy {
+                validators: &self.validators,
+                punished: &self.punished,
+                attestation,
+            }),
+            None => bincode::serialize(self),
+        };
+        Hash::compute(&bytes.expect("validator set serializes"))
     }
 
     pub fn from_validators(validators: Vec<ValidatorInfo>) -> Self {
@@ -151,7 +169,8 @@ impl ValidatorSet {
     }
 
     /// Apply every change due at the start of `epoch`. Returns the stake to
-    /// refund, per operator, for validators whose unbonding completed.
+    /// refund, per operator, for validators whose unbonding completed, then
+    /// the anchor bonds released.
     pub fn apply_epoch_transition(
         &mut self,
         epoch: u64,
@@ -185,6 +204,7 @@ impl ValidatorSet {
                 }
             }
         }
+        refunds.extend(self.attestation.release_bonds(epoch));
         refunds
     }
 
@@ -405,7 +425,7 @@ mod tests {
                     })
                     .collect();
                 let r = AnchorReport::sign(a, CHAIN, epoch, observations);
-                set.attestation.submit(&r, CHAIN, epoch).unwrap();
+                set.attestation.submit(&r, CHAIN, epoch, 0).unwrap();
             }
         }
 

@@ -14,13 +14,20 @@
 //! attestation (`crate::attestation`) instead: `SetEndpoint` (by the
 //! operator) and `Attest`, which carries an anchor's signed report.
 //!
+//! From protocol v3 anchors are staked: `BondAnchor` and `UnbondAnchor`
+//! (by the anchor's operator, with the anchor's consent) and `ReportAnchor`,
+//! by which anyone proves an anchor signed two reports for one epoch. On a
+//! chain still below v3 these calls fail exactly as an older release would
+//! fail them, as unknown calls.
+//!
 //! A call that fails leaves state untouched and charges nothing, like any
 //! other failed transaction in this version.
 
-use crate::attestation::AnchorReport;
+use crate::attestation::{anchor_pop_message, AnchorReport};
 use crate::crypto::{Address, Hash, PrivateKey, PublicKey, Signature, VrfPublicKey};
 use crate::encoding::{domain, Decoder, Encoder};
 use crate::execution::TransactionReceipt;
+use crate::protocol::Feature;
 use crate::state::WorldState;
 use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
@@ -67,6 +74,23 @@ pub enum StakingCall {
     /// Publish a region anchor's signed report for the current epoch. Any
     /// account may relay it; the anchor's signature is what counts.
     Attest(AnchorReport),
+    /// Bond `value` for a region anchor (protocol v3). The sender becomes
+    /// the anchor's operator on its first bond, which the anchor's key must
+    /// consent to by signing [`anchor_pop_message`].
+    BondAnchor {
+        anchor: PublicKey,
+        proof_of_possession: Signature,
+    },
+    /// Return the anchor's bond to its operator after the unbonding period
+    /// (protocol v3). Slashable until then.
+    UnbondAnchor { anchor: PublicKey },
+    /// Prove an anchor signed two different reports for one epoch
+    /// (protocol v3): its bond is burned and it is retired. Anyone may send
+    /// it.
+    ReportAnchor {
+        first: AnchorReport,
+        second: AnchorReport,
+    },
 }
 
 /// Longest attestation endpoint accepted.
@@ -103,6 +127,38 @@ pub fn pop_message(
 }
 
 impl StakingCall {
+    /// The protocol version that introduced this call.
+    pub fn since(&self) -> u32 {
+        match self {
+            StakingCall::BondAnchor { .. }
+            | StakingCall::UnbondAnchor { .. }
+            | StakingCall::ReportAnchor { .. } => Feature::StakedAnchors.since(),
+            _ => 1,
+        }
+    }
+
+    fn tag(&self) -> u8 {
+        match self {
+            StakingCall::Register { .. } => 0,
+            StakingCall::AddStake { .. } => 1,
+            StakingCall::Unbond { .. } => 2,
+            StakingCall::Unjail { .. } => 3,
+            StakingCall::SetEndpoint { .. } => 4,
+            StakingCall::Attest(_) => 5,
+            StakingCall::BondAnchor { .. } => 6,
+            StakingCall::UnbondAnchor { .. } => 7,
+            StakingCall::ReportAnchor { .. } => 8,
+        }
+    }
+
+    /// The `BondAnchor` call by which `operator` bonds for `anchor_key`.
+    pub fn bond_anchor(chain_id: &str, anchor_key: &PrivateKey, operator: Address) -> Self {
+        StakingCall::BondAnchor {
+            anchor: anchor_key.public_key(),
+            proof_of_possession: anchor_key.sign(&anchor_pop_message(chain_id, &operator)),
+        }
+    }
+
     /// The `Register` call for `validator_key`, operated by `operator`.
     pub fn register(
         chain_id: &str,
@@ -154,6 +210,22 @@ impl StakingCall {
                 e.u8(5);
                 report.encode_into(&mut e);
             }
+            StakingCall::BondAnchor {
+                anchor,
+                proof_of_possession,
+            } => {
+                e.u8(6)
+                    .fixed(&anchor.to_bytes())
+                    .fixed(&proof_of_possession.to_bytes());
+            }
+            StakingCall::UnbondAnchor { anchor } => {
+                e.u8(7).fixed(&anchor.to_bytes());
+            }
+            StakingCall::ReportAnchor { first, second } => {
+                e.u8(8);
+                first.encode_into(&mut e);
+                second.encode_into(&mut e);
+            }
         }
         e.finish()
     }
@@ -162,6 +234,9 @@ impl StakingCall {
         let mut d = Decoder::new(data, domain::STAKING_CALL)?;
         let validator = |d: &mut Decoder| -> Result<ValidatorId, String> {
             Ok(ValidatorId(Address(d.fixed()?)))
+        };
+        let anchor_key = |d: &mut Decoder| -> Result<PublicKey, String> {
+            PublicKey::from_bytes(&d.fixed()?).map_err(|e| format!("invalid anchor key: {e}"))
         };
         let call = match d.u8()? {
             0 => StakingCall::Register {
@@ -186,6 +261,17 @@ impl StakingCall {
                     .map_err(|_| "endpoint is not UTF-8".to_string())?,
             },
             5 => StakingCall::Attest(AnchorReport::decode_from(&mut d)?),
+            6 => StakingCall::BondAnchor {
+                anchor: anchor_key(&mut d)?,
+                proof_of_possession: Signature::from_bytes(&d.fixed()?),
+            },
+            7 => StakingCall::UnbondAnchor {
+                anchor: anchor_key(&mut d)?,
+            },
+            8 => StakingCall::ReportAnchor {
+                first: AnchorReport::decode_from(&mut d)?,
+                second: AnchorReport::decode_from(&mut d)?,
+            },
             tag => return Err(format!("unknown staking call {tag}")),
         };
         d.finish()?;
@@ -199,6 +285,12 @@ pub struct StakingContext<'a> {
     pub epoch: u64,
     pub now_ms: u64,
     pub max_clusters: u8,
+    /// The protocol version of the block being executed.
+    pub version: u32,
+    /// `ChainConfig::anchor_min_bond`.
+    pub anchor_min_bond: u128,
+    /// `ChainConfig::unbonding_epochs()`.
+    pub unbonding_epochs: u64,
 }
 
 fn failed(tx_hash: Hash, error: String) -> TransactionReceipt {
@@ -210,14 +302,16 @@ fn failed(tx_hash: Hash, error: String) -> TransactionReceipt {
     }
 }
 
-/// Execute a transaction sent to [`staking_address`].
+/// Execute a transaction sent to [`staking_address`]. Returns its receipt
+/// and the NXR the call burned (a slashed anchor bond).
 pub fn execute(
     state: &mut WorldState,
     validators: &mut ValidatorSet,
     tx: &SignedTransaction,
     ctx: &StakingContext,
-) -> TransactionReceipt {
+) -> (TransactionReceipt, u128) {
     let tx_hash = tx.hash();
+    let failed = |tx_hash, error| (failed(tx_hash, error), 0);
     if !tx.is_valid() {
         return failed(tx_hash, "Invalid signature".into());
     }
@@ -242,22 +336,31 @@ pub fn execute(
         Ok(call) => call,
         Err(err) => return failed(tx_hash, format!("Bad staking call: {err}")),
     };
+    if call.since() > ctx.version {
+        // What a release from before the call existed says.
+        return failed(
+            tx_hash,
+            format!("Bad staking call: unknown staking call {}", call.tag()),
+        );
+    }
 
     // Apply to a copy, so a failed call changes nothing.
     let mut next = validators.clone();
-    if let Err(err) = apply(&mut next, &call, tx, ctx) {
-        return failed(tx_hash, err);
-    }
+    let burned = match apply(&mut next, &call, tx, ctx) {
+        Ok(burned) => burned,
+        Err(err) => return failed(tx_hash, err),
+    };
     *validators = next;
     sender.balance -= total;
     sender.nonce += 1;
     state.set_account(tx.from, sender);
-    TransactionReceipt {
+    let receipt = TransactionReceipt {
         tx_hash,
         success: true,
         gas_used: STAKING_GAS,
         error: None,
-    }
+    };
+    (receipt, burned)
 }
 
 fn operated_by(
@@ -279,7 +382,7 @@ fn apply(
     call: &StakingCall,
     tx: &SignedTransaction,
     ctx: &StakingContext,
-) -> Result<(), String> {
+) -> Result<u128, String> {
     let no_value = || {
         if tx.value == 0 {
             Ok(())
@@ -287,6 +390,7 @@ fn apply(
             Err("This call takes no value".to_string())
         }
     };
+    let done = |result: Result<(), String>| result.map(|()| 0);
     match call {
         StakingCall::Register {
             consensus_key,
@@ -316,24 +420,24 @@ fn apply(
                 tx.value,
                 ctx.now_ms,
             ))?;
-            Ok(())
+            Ok(0)
         }
         StakingCall::AddStake { validator } => {
             operated_by(validators, validator, &tx.from)?;
             if tx.value == 0 {
                 return Err("AddStake needs a value".to_string());
             }
-            validators.add_stake(*validator, tx.value)
+            done(validators.add_stake(*validator, tx.value))
         }
         StakingCall::Unbond { validator } => {
             no_value()?;
             operated_by(validators, validator, &tx.from)?;
-            validators.request_exit(*validator)
+            done(validators.request_exit(*validator))
         }
         StakingCall::Unjail { validator } => {
             no_value()?;
             operated_by(validators, validator, &tx.from)?;
-            validators.request_unjail(*validator, ctx.epoch)
+            done(validators.request_unjail(*validator, ctx.epoch))
         }
         StakingCall::SetEndpoint {
             validator,
@@ -343,13 +447,47 @@ fn apply(
             operated_by(validators, validator, &tx.from)?;
             check_endpoint(endpoint)?;
             validators.get_mut(validator)?.attest_endpoint = Some(endpoint.clone());
-            Ok(())
+            Ok(0)
         }
         StakingCall::Attest(report) => {
             no_value()?;
+            let min_bond = if Feature::StakedAnchors.since() <= ctx.version {
+                ctx.anchor_min_bond
+            } else {
+                0
+            };
+            done(
+                validators
+                    .attestation
+                    .submit(report, ctx.chain_id, ctx.epoch, min_bond),
+            )
+        }
+        StakingCall::BondAnchor {
+            anchor,
+            proof_of_possession,
+        } => {
+            if !anchor.verify(
+                &anchor_pop_message(ctx.chain_id, &tx.from),
+                proof_of_possession,
+            ) {
+                return Err("Anchor's proof of possession is invalid".to_string());
+            }
+            done(validators.attestation.add_bond(anchor, tx.from, tx.value))
+        }
+        StakingCall::UnbondAnchor { anchor } => {
+            no_value()?;
+            let release = ctx.epoch.saturating_add(ctx.unbonding_epochs);
+            done(
+                validators
+                    .attestation
+                    .start_unbond(anchor, tx.from, release),
+            )
+        }
+        StakingCall::ReportAnchor { first, second } => {
+            no_value()?;
             validators
                 .attestation
-                .submit(report, ctx.chain_id, ctx.epoch)
+                .punish_equivocation(first, second, ctx.chain_id)
         }
     }
 }
@@ -369,6 +507,9 @@ mod tests {
             epoch,
             now_ms: 1,
             max_clusters: 8,
+            version: crate::protocol::CURRENT,
+            anchor_min_bond: 0,
+            unbonding_epochs: 2,
         }
     }
 
@@ -412,7 +553,7 @@ mod tests {
                 .value(value)
                 .data(call.encode())
                 .sign(&self.operator);
-            let receipt = execute(&mut self.state, &mut self.validators, &tx, &ctx(epoch));
+            let (receipt, _) = execute(&mut self.state, &mut self.validators, &tx, &ctx(epoch));
             if receipt.success {
                 self.nonce += 1;
             }
@@ -454,6 +595,14 @@ mod tests {
                     asn: 37_100,
                 }],
             )),
+            StakingCall::bond_anchor(CHAIN, &key, Address([3; 20])),
+            StakingCall::UnbondAnchor {
+                anchor: key.public_key(),
+            },
+            StakingCall::ReportAnchor {
+                first: AnchorReport::sign(&key, CHAIN, 4, vec![]),
+                second: AnchorReport::sign(&key, CHAIN, 5, vec![]),
+            },
         ] {
             assert_eq!(StakingCall::decode(&call.encode()).unwrap(), call);
         }
@@ -461,6 +610,130 @@ mod tests {
         let mut long = StakingCall::Unbond { validator: id }.encode();
         long.push(0);
         assert!(StakingCall::decode(&long).is_err());
+    }
+
+    /// A Setup whose chain has one Africa anchor, `anchor` (seed 9).
+    fn with_anchor() -> (Setup, PrivateKey) {
+        let mut s = Setup::new();
+        let anchor = PrivateKey::from_bytes(&[9; 32]);
+        s.validators
+            .attestation
+            .add_anchor(crate::attestation::AnchorInfo {
+                public_key: anchor.public_key(),
+                cluster_id: ClusterId::AFRICA,
+                name: "lagos-1".into(),
+            })
+            .unwrap();
+        (s, anchor)
+    }
+
+    fn send_at(
+        s: &mut Setup,
+        call: &StakingCall,
+        value: u128,
+        ctx: &StakingContext,
+    ) -> (TransactionReceipt, u128) {
+        let tx = TransactionBuilder::new(s.nonce, ClusterId::EUROPE)
+            .chain_id(CHAIN)
+            .to(staking_address())
+            .value(value)
+            .data(call.encode())
+            .sign(&s.operator);
+        let out = execute(&mut s.state, &mut s.validators, &tx, ctx);
+        if out.0.success {
+            s.nonce += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn anchor_calls_fail_as_unknown_before_protocol_v3() {
+        let (mut s, anchor) = with_anchor();
+        let mut old = ctx(0);
+        old.version = 2;
+        let call = StakingCall::bond_anchor(CHAIN, &anchor, s.operator_addr());
+        let (receipt, _) = send_at(&mut s, &call, 10, &old);
+        assert!(!receipt.success);
+        assert_eq!(
+            receipt.error.as_deref(),
+            Some("Bad staking call: unknown staking call 6")
+        );
+        assert_eq!(receipt.gas_used, 0);
+        assert!(send_at(&mut s, &call, 10, &ctx(0)).0.success);
+    }
+
+    #[test]
+    fn an_anchor_is_bonded_with_its_consent_and_unbonded_by_its_operator() {
+        let (mut s, anchor) = with_anchor();
+        let balance = s.state.balance_of(&s.operator_addr());
+        // Consent signed for someone else does not let us bond.
+        let stolen = StakingCall::bond_anchor(CHAIN, &anchor, Address([5; 20]));
+        let (receipt, _) = send_at(&mut s, &stolen, 10, &ctx(0));
+        assert!(receipt.error.unwrap().contains("proof of possession"));
+
+        let bond = StakingCall::bond_anchor(CHAIN, &anchor, s.operator_addr());
+        let amount = Account::nxr_to_base(500);
+        assert!(send_at(&mut s, &bond, amount, &ctx(0)).0.success);
+        let held = s.validators.attestation.bond(&anchor.public_key()).unwrap();
+        assert_eq!(held.bonded, amount);
+        assert_eq!(held.operator, s.operator_addr());
+        // The bond leaves the operator's balance, like stake.
+        assert!(s.state.balance_of(&s.operator_addr()) <= balance - amount);
+
+        let unbond = StakingCall::UnbondAnchor {
+            anchor: anchor.public_key(),
+        };
+        assert!(!send_at(&mut s, &unbond, 1, &ctx(3)).0.success);
+        assert!(send_at(&mut s, &unbond, 0, &ctx(3)).0.success);
+        let held = s.validators.attestation.bond(&anchor.public_key()).unwrap();
+        // ctx() unbonds over two epochs.
+        assert_eq!(
+            (held.bonded, held.unbonding, held.release_epoch),
+            (0, amount, 5)
+        );
+        let refunds = s.validators.apply_epoch_transition(5, 2);
+        assert_eq!(refunds, vec![(s.operator_addr(), amount)]);
+    }
+
+    #[test]
+    fn anyone_can_prove_an_anchor_equivocated_and_its_bond_burns() {
+        let (mut s, anchor) = with_anchor();
+        let bond = StakingCall::bond_anchor(CHAIN, &anchor, s.operator_addr());
+        assert!(send_at(&mut s, &bond, 700, &ctx(0)).0.success);
+        let mut strict = ctx(2);
+        strict.anchor_min_bond = 700;
+        let report = |rtt: u32| {
+            AnchorReport::sign(
+                &anchor,
+                CHAIN,
+                2,
+                vec![crate::attestation::Observation {
+                    validator: ValidatorId::from_address(Address([8; 20])),
+                    median_rtt_us: rtt,
+                    samples: 10,
+                    asn: 0,
+                }],
+            )
+        };
+        assert!(
+            send_at(&mut s, &StakingCall::Attest(report(9_000)), 0, &strict)
+                .0
+                .success
+        );
+
+        let proof = StakingCall::ReportAnchor {
+            first: report(9_000),
+            second: report(200_000),
+        };
+        let (receipt, burned) = send_at(&mut s, &proof, 0, &strict);
+        assert!(receipt.success, "{:?}", receipt.error);
+        assert_eq!(burned, 700);
+        assert_eq!(s.validators.attestation.report_count(), 0);
+        let (again, burned) = send_at(&mut s, &proof, 0, &strict);
+        assert!(!again.success);
+        assert_eq!(burned, 0);
+        let (late, _) = send_at(&mut s, &StakingCall::Attest(report(1)), 0, &ctx(3));
+        assert!(late.error.unwrap().contains("retired"));
     }
 
     #[test]
@@ -486,7 +759,11 @@ mod tests {
             .to(staking_address())
             .data(set("x:1").encode())
             .sign(&s.validator);
-        assert!(!execute(&mut s.state, &mut s.validators, &tx, &ctx(0)).success);
+        assert!(
+            !execute(&mut s.state, &mut s.validators, &tx, &ctx(0))
+                .0
+                .success
+        );
     }
 
     #[test]

@@ -93,6 +93,10 @@ nexora genesis add-gentx gentx/*.json
 # Region anchors: at least 3 per attested cluster, run by you or by trusted
 # parties, on machines inside the region.
 nexora genesis add-anchor --public-key 0x… --cluster africa --name af-anchor-1
+# Optional: set "anchor_min_bond" (base units) in genesis.json's config so
+# only bonded anchors' reports count. Anchors start unbonded: each operator
+# runs `nexora anchors bond` in the first epoch, and until ⅔ of a cluster's
+# anchors have bonded that cluster gives no verdicts (no one is slashed).
 # Faucet, operator float, anchor fees and the reserve (see ECONOMICS.md).
 nexora genesis add-account --address 0x<faucet> --nxr 50000000
 nexora genesis add-account --address 0x<operator> --nxr 10000      # each operator

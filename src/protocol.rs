@@ -17,12 +17,13 @@
 //! |---|---|
 //! | 1 | Launch rules. |
 //! | 2 | The producer's `commit_inclusion_bps` share is paid in proportion to the stake its commit includes. |
+//! | 3 | Staked anchors: anchors bond NXR (`BondAnchor`, `UnbondAnchor`), reports need `anchor_min_bond`, and an anchor proven to have signed two reports for one epoch (`ReportAnchor`) loses its bond and is retired. |
 
 use crate::config::ChainConfig;
 use serde::{Deserialize, Serialize};
 
 /// The highest protocol version this release implements.
-pub const CURRENT: u32 = 2;
+pub const CURRENT: u32 = 3;
 
 /// A version that activates at a height: the block at `height` is the
 /// first made under it.
@@ -37,6 +38,8 @@ pub struct ProtocolUpgrade {
 pub enum Feature {
     /// Part of the producer's reward depends on the precommits it includes.
     CommitInclusionReward,
+    /// Anchors bond NXR and are slashed for equivocating reports.
+    StakedAnchors,
 }
 
 impl Feature {
@@ -44,6 +47,7 @@ impl Feature {
     pub fn since(self) -> u32 {
         match self {
             Feature::CommitInclusionReward => 2,
+            Feature::StakedAnchors => 3,
         }
     }
 

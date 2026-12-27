@@ -102,6 +102,13 @@ pub struct ChainConfig {
     #[serde(default = "default_commit_inclusion_bps")]
     pub commit_inclusion_bps: u128,
 
+    /// Least an anchor must have bonded for its reports to count, in base
+    /// units, from protocol v3 (see `crate::attestation::AnchorBond`); 0
+    /// requires no bond. Anchors must bond before the upgrade that turns
+    /// this on, or their clusters give no verdicts until they do.
+    #[serde(default)]
+    pub anchor_min_bond: u128,
+
     /// Protocol upgrades, by activation height (see `crate::protocol`).
     /// Not hashed anywhere, so it can be extended on a running chain.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -184,6 +191,7 @@ impl Default for ChainConfig {
             producer_reward_bps: default_producer_reward_bps(),
             cluster_reward_bps: default_cluster_reward_bps(),
             commit_inclusion_bps: default_commit_inclusion_bps(),
+            anchor_min_bond: 0,
             upgrades: Vec::new(),
         }
     }

@@ -186,6 +186,12 @@ pub fn summarize(genesis: &GenesisFile) -> Result<String, String> {
         nxr(staked)
     );
     out += &format!("anchors         {}\n", parts.anchors.len());
+    if config.anchor_min_bond > 0 {
+        out += &format!(
+            "  bond needed   {} per anchor from protocol v3\n",
+            nxr(config.anchor_min_bond)
+        );
+    }
     out += &format!(
         "block reward    {} (halving every {} blocks)\n",
         nxr(config.block_reward),
@@ -229,6 +235,16 @@ pub fn summarize(genesis: &GenesisFile) -> Result<String, String> {
                 v.cluster_id.name()
             ));
         }
+    }
+    let bonds_from_genesis =
+        config.anchor_min_bond > 0 && crate::protocol::Feature::StakedAnchors.active(&config, 1);
+    if bonds_from_genesis && !parts.anchors.is_empty() {
+        warnings.push(format!(
+            "anchors need {} bonded before their reports count, and start with none: \
+             attested clusters give no verdicts until enough anchors bond \
+             (nexora anchors bond)",
+            nxr(config.anchor_min_bond)
+        ));
     }
     if !warnings.is_empty() {
         out += "\nwarnings\n";

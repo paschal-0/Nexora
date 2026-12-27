@@ -183,8 +183,10 @@ async function validators() {
   view.innerHTML = `<h1>Validators</h1><div class="stats">
     ${Object.entries(clusters).map(([c, n]) => `<div class="stat"><span>${esc(c)}</span><b>${n} active</b></div>`).join('')}</div>
     <h2>All validators</h2>${validatorTable(list)}` +
-    (anchors.length ? `<h2>Region anchors</h2><table><tr><th>Name</th><th>Cluster</th><th>Id</th></tr>
-    ${anchors.map((a) => `<tr><td>${esc(a.name)}</td><td>${esc(a.cluster)}</td><td class="mono">${esc(a.id)}</td></tr>`).join('')}</table>` : '');
+    (anchors.length ? `<h2>Region anchors</h2><div class="scroll"><table><tr><th>Name</th><th>Cluster</th><th>Id</th><th>Bonded</th><th>Status</th></tr>
+    ${anchors.map((a) => `<tr><td>${esc(a.name)}</td><td>${esc(a.cluster)}</td><td class="mono">${esc(a.id)}</td>
+      <td>${nxr(a.bonded || '0')}${a.unbonding && a.unbonding !== '0' ? ` <span class="muted">(${nxr(a.unbonding)} unbonding)</span>` : ''}</td>
+      <td>${a.retired ? 'retired' : '<span class="ok">active</span>'}</td></tr>`).join('')}</table></div>` : '');
 }
 
 async function validator(id) {

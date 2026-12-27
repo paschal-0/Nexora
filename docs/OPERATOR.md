@@ -173,6 +173,8 @@ reachable by the anchors.
 | Add stake | `nexora validator add-stake --key operator.key --validator 0x… --amount 500` |
 | Leave | `nexora validator unbond --key operator.key --validator 0x…` (stake returns after 21 days) |
 | Back after jailing | `nexora validator unjail --key operator.key --validator 0x…` |
+| Bond an anchor you run (protocol v3) | `nexora anchors bond --key operator.key --anchor-key anchor.key --amount 5000` |
+| Report an anchor that signed two reports for one epoch | `nexora anchors report-equivocation --key any.key --first <tx hash or call hex> --second <…>` |
 | Upgrade | rerun `install.sh` (same flags; `--version vX.Y.Z` to pin a release) |
 | Stop / start | `sudo systemctl stop nexora` / `start` |
 

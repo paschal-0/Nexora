@@ -96,6 +96,9 @@ The yearly gross issuance of the first era is 10 NXR × 10,512,000 blocks =
 - **Slashing.** Double votes, double proposals and false activity proofs
   burn the offender's stake (see P5 in `ROADMAP.md`). A failed region claim
   burns 3% and jails the validator (P6).
+- **Equivocating anchors** (protocol v3). An anchor proven to have signed
+  two different reports for one epoch loses its whole bond, unbonding part
+  included, and is retired.
 - **Unknown producer.** Tips of a block whose producer is not in the set are
   burned rather than paid.
 
@@ -110,6 +113,10 @@ supply(h) = genesis balances + genesis stakes
           − total_burned(h)
 ```
 
+At any height the supply is held as account balances, validator stakes
+and anchor bonds (`nexora_staked_nxr` and `nexora_anchor_bonded_nxr` in
+the metrics).
+
 `chain::tests` checks this identity across blocks with fees, tips and
 rewards.
 
@@ -123,7 +130,7 @@ rewards.
 | Faucet account | 50,000,000 NXR | 100 NXR per claim covers 500,000 claims |
 | Each genesis validator's stake | 1,000 NXR (`MIN_STAKE`), bonded at genesis | from its gentx |
 | Each genesis validator's operator | 10,000 NXR | fees and extra stake |
-| Each region anchor | 1,000 NXR | fees for its epoch reports |
+| Each region anchor | 1,000 NXR | fees for its epoch reports, plus its bond if `anchor_min_bond` is set |
 | Coordinator reserve | 10,000,000 NXR | late validators and incentive payouts |
 
 Build it with `nexora genesis` (see `docs/TESTNET.md`).
@@ -142,4 +149,5 @@ decision and out of scope for the testnet.
 | `halving_interval_blocks` | 42,048,000 |
 | producer / cluster / burn | 70% / 20% / 10% |
 | `min_validator_stake` | 1,000 NXR |
-| unbonding period | 21 days |
+| unbonding period | 21 days (validators and anchor bonds) |
+| `anchor_min_bond` | 0 (no bond required); counts from protocol v3 |

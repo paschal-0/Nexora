@@ -11,12 +11,16 @@ After=network-online.target chrony.service
 User=nexora
 Group=nexora
 EnvironmentFile=/etc/nexora/anchor.env
+# The anchor records each signed report in its working directory
+# (anchor-reports.json) so a restart never signs a second one for an epoch.
+StateDirectory=nexora-anchor
+WorkingDirectory=/var/lib/nexora-anchor
 ExecStart=/usr/local/bin/nexora anchor $NEXORA_ANCHOR_ARGS
 Restart=always
 RestartSec=3
 KillSignal=SIGINT
 
-# Hardening: the anchor keeps no state; it only reads its key.
+# Hardening: the anchor reads its key and writes only its state directory.
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
