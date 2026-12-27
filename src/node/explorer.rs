@@ -4,16 +4,50 @@
 //! `POST /api/{method}` (a JSON array of parameters in the body), which this
 //! service forwards to a node's RPC. Only read methods are forwarded, so the
 //! node's RPC can stay private while the explorer faces the internet.
+//!
+//! The explorer reaches the node from its own address (usually loopback,
+//! which the node's RPC limits exempt), so it limits its own clients:
+//! [`ExplorerLimits::calls_per_second`] per client IP. Behind a reverse
+//! proxy, set `trust_proxy` so the client IP is read from
+//! `X-Forwarded-For`.
 
 use super::client::RpcClient;
-use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use super::faucet::client_ip;
+use super::rpc_limits::RateLimiter;
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
+
+/// How hard the explorer may be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExplorerLimits {
+    /// API calls per second per client IP (bursts of twice that); 0
+    /// disables. Loopback clients are exempt.
+    pub calls_per_second: u32,
+    /// Read the client IP from `X-Forwarded-For` (behind a reverse proxy).
+    pub trust_proxy: bool,
+}
+
+impl Default for ExplorerLimits {
+    fn default() -> Self {
+        ExplorerLimits {
+            calls_per_second: 20,
+            trust_proxy: false,
+        }
+    }
+}
+
+struct Explorer {
+    client: RpcClient,
+    limiter: RateLimiter,
+    trust_proxy: bool,
+}
 
 /// Methods the explorer may call, and how many parameters each takes.
 const READ_METHODS: &[(&str, usize)] = &[
@@ -57,10 +91,18 @@ fn check_request(method: &str, params: Value) -> Result<Vec<Value>, String> {
 }
 
 async fn api(
-    State(client): State<Arc<RpcClient>>,
+    State(explorer): State<Arc<Explorer>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(method): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
+    let ip = client_ip(&headers, peer, explorer.trust_proxy);
+    if !explorer.limiter.take(ip, 1, Instant::now()) {
+        let error = json!({ "error": "too many requests; slow down" });
+        return (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response();
+    }
+    let client = &explorer.client;
     let params = body.map(|Json(v)| v).unwrap_or(Value::Null);
     let params = match check_request(&method, params) {
         Ok(params) => params,
@@ -82,33 +124,85 @@ async fn page() -> Response {
         .into_response()
 }
 
-pub fn router(rpc: &str) -> Result<Router, String> {
-    let client = Arc::new(RpcClient::new(rpc)?);
+pub fn router(rpc: &str, limits: ExplorerLimits) -> Result<Router, String> {
+    let explorer = Arc::new(Explorer {
+        client: RpcClient::new(rpc)?,
+        limiter: RateLimiter::new(limits.calls_per_second, true),
+        trust_proxy: limits.trust_proxy,
+    });
     Ok(Router::new()
         .route("/", get(page))
         .route("/api/{method}", post(api))
-        .with_state(client))
+        .with_state(explorer))
 }
 
 /// Serve the explorer on `listen` until the process ends.
-pub async fn serve(listen: SocketAddr, rpc: &str) -> Result<(), String> {
+pub async fn serve(listen: SocketAddr, rpc: &str, limits: ExplorerLimits) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
-    serve_on(listener, rpc).await
+    serve_on(listener, rpc, limits).await
 }
 
 /// Serve the explorer on an already bound listener.
-pub async fn serve_on(listener: tokio::net::TcpListener, rpc: &str) -> Result<(), String> {
-    let app = router(rpc)?;
+pub async fn serve_on(
+    listener: tokio::net::TcpListener,
+    rpc: &str,
+    limits: ExplorerLimits,
+) -> Result<(), String> {
+    let app = router(rpc, limits)?;
     let listen = listener.local_addr().map_err(|e| e.to_string())?;
     log::info!("explorer for {rpc} on http://{listen}");
-    axum::serve(listener, app).await.map_err(|e| e.to_string())
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_client_past_its_rate_is_turned_away() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let limits = ExplorerLimits {
+            calls_per_second: 1,
+            trust_proxy: false,
+        };
+        // A method the explorer refuses: an allowed call is answered at
+        // once (400), so the test does not depend on a node or on timing.
+        let app = router("http://127.0.0.1:9", limits).unwrap();
+        let call = |from: [u8; 4]| {
+            let mut request = axum::http::Request::post("/api/nexora_sendTransaction")
+                .body(Body::empty())
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((from, 40_000))));
+            app.clone().oneshot(request)
+        };
+        let client = [203, 0, 113, 7];
+        for _ in 0..2 {
+            assert_eq!(
+                call(client).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            call(client).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Others are not affected.
+        assert_eq!(
+            call([203, 0, 113, 8]).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 
     #[test]
     fn only_read_methods_with_small_params_pass() {

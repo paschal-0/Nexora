@@ -20,6 +20,7 @@ pub mod network;
 pub mod pruner;
 pub mod remote_signer;
 pub mod rpc;
+pub mod rpc_limits;
 mod runtime;
 pub mod signguard;
 pub mod snapshots;

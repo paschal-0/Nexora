@@ -29,6 +29,8 @@ rocksdb = { version = "0.22", default-features = false, optional = true }
 redb = "5"
 clap = { version = "4", features = ["derive"] }
 jsonrpsee = { version = "0.26", features = ["server", "http-client"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+hyper = { version = "1", default-features = false, features = ["http1"] }
 # Faucet and block explorer web services.
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "query"] }
 

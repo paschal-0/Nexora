@@ -36,6 +36,7 @@ use nexora::node::format::{
 use nexora::node::network::{load_or_create_identity, NetworkConfig, NetworkService};
 use nexora::node::remote_signer::{self, RemoteSigner, RemoteSignerConfig, SignerConfig};
 use nexora::node::rpc::{HeadJson, ValidatorJson};
+use nexora::node::rpc_limits::RpcLimits;
 use nexora::node::signguard::{SignGuard, DEFAULT_CHECK_BLOCKS};
 use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
@@ -109,6 +110,24 @@ struct RunArgs {
     /// JSON-RPC listen address.
     #[arg(long, default_value = "127.0.0.1:8545")]
     rpc_addr: SocketAddr,
+
+    /// Open RPC connections allowed in total.
+    #[arg(long, default_value_t = 100)]
+    rpc_max_connections: u32,
+
+    /// Open RPC connections allowed per client IP (loopback is exempt).
+    #[arg(long, default_value_t = 16)]
+    rpc_max_connections_per_ip: u32,
+
+    /// RPC calls per second per client IP, with bursts of twice that; 0
+    /// disables. Every call in a batch and every WebSocket message counts.
+    /// Loopback is exempt. Behind a reverse proxy, limit there and pass 0.
+    #[arg(long, default_value_t = 50)]
+    rpc_rate_limit: u32,
+
+    /// Most calls in one JSON-RPC batch.
+    #[arg(long, default_value_t = 32)]
+    rpc_max_batch: u32,
 
     /// Peer-to-peer listen address.
     #[arg(long, default_value = "/ip4/0.0.0.0/tcp/30333")]
@@ -309,6 +328,13 @@ enum Command {
         rpc: String,
         #[arg(long, default_value = "0.0.0.0:8081")]
         listen: SocketAddr,
+        /// API calls per second per client IP, with bursts of twice that;
+        /// 0 disables. Loopback is exempt.
+        #[arg(long, default_value_t = 20)]
+        rate_limit: u32,
+        /// Read the client IP from X-Forwarded-For (behind a reverse proxy).
+        #[arg(long)]
+        trust_proxy: bool,
     },
     /// Manage validators: staking calls signed by the operator account.
     #[command(subcommand)]
@@ -543,8 +569,17 @@ fn main() -> ExitCode {
                 };
                 nexora::node::faucet::serve(listen, config).await
             }
-            Some(Command::Explorer { rpc, listen }) => {
-                nexora::node::explorer::serve(listen, &rpc).await
+            Some(Command::Explorer {
+                rpc,
+                listen,
+                rate_limit,
+                trust_proxy,
+            }) => {
+                let limits = nexora::node::explorer::ExplorerLimits {
+                    calls_per_second: rate_limit,
+                    trust_proxy,
+                };
+                nexora::node::explorer::serve(listen, &rpc, limits).await
             }
             Some(Command::Validator(command)) => validator(command).await,
             Some(Command::Genesis(command)) => genesis_command(command),
@@ -833,9 +868,21 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
             args.snapshot_interval,
         ));
     }
-    let (rpc_handle, rpc_addr) = rpc::start(args.rpc_addr, chain, Some(gossip_tx), snapshot_cache)
-        .await
-        .map_err(|e| format!("cannot start RPC on {}: {e}", args.rpc_addr))?;
+    let (rpc_handle, rpc_addr) = rpc::start_with_limits(
+        args.rpc_addr,
+        chain,
+        Some(gossip_tx),
+        snapshot_cache,
+        RpcLimits {
+            max_connections: args.rpc_max_connections,
+            max_connections_per_ip: args.rpc_max_connections_per_ip,
+            calls_per_second: args.rpc_rate_limit,
+            max_batch: args.rpc_max_batch,
+            ..RpcLimits::default()
+        },
+    )
+    .await
+    .map_err(|e| format!("cannot start RPC on {}: {e}", args.rpc_addr))?;
     log::info!("JSON-RPC listening on http://{rpc_addr}");
 
     let node_name = if args.node_name.is_empty() {

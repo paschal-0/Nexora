@@ -36,6 +36,7 @@ use super::format::{
     parse_signature,
 };
 use super::network::TxGossip;
+use super::rpc_limits::{ClientIp, ConnectionCounter, RateLimit, RateLimiter, RpcLimits};
 use super::snapshots::SnapshotCache;
 use super::SharedChain;
 use crate::chain::Blockchain;
@@ -46,8 +47,13 @@ use crate::types::cluster::ClusterId;
 use crate::types::transaction::SignedTransaction;
 use crate::types::validator::{PendingChange, ValidatorInfo, ValidatorStatus};
 use jsonrpsee::core::SubscriptionResult;
-use jsonrpsee::server::{PendingSubscriptionSink, Server, ServerHandle};
+use jsonrpsee::server::middleware::rpc::RpcServiceBuilder;
+use jsonrpsee::server::{
+    serve_with_graceful_shutdown, stop_channel, BatchRequestConfig, PendingSubscriptionSink,
+    Server, ServerConfig, ServerHandle,
+};
 use jsonrpsee::types::ErrorObjectOwned;
+use jsonrpsee::Methods;
 use jsonrpsee::RpcModule;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -994,9 +1000,13 @@ where
     module
 }
 
-/// Start the RPC server (HTTP and WebSocket) on `addr`. Returns the handle (dropping it does not
-/// stop the server; call `stop()`) and the bound address, which differs from
-/// `addr` when binding port 0.
+type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+type HyperRequest = jsonrpsee::server::HttpRequest<hyper::body::Incoming>;
+type HyperResponse = jsonrpsee::server::HttpResponse;
+type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+/// Start the RPC server (HTTP and WebSocket) on `addr` with the default
+/// [`RpcLimits`]. See [`start_with_limits`].
 pub async fn start<S>(
     addr: SocketAddr,
     chain: SharedChain<S>,
@@ -1006,12 +1016,92 @@ pub async fn start<S>(
 where
     S: Storage + Send + 'static,
 {
+    start_with_limits(addr, chain, gossip, snapshots, RpcLimits::default()).await
+}
+
+/// Start the RPC server (HTTP and WebSocket) on `addr`, enforcing `limits`
+/// (see [`super::rpc_limits`]). Returns the handle (dropping it does not
+/// stop the server; call `stop()`) and the bound address, which differs
+/// from `addr` when binding port 0.
+pub async fn start_with_limits<S>(
+    addr: SocketAddr,
+    chain: SharedChain<S>,
+    gossip: Option<TxGossip>,
+    snapshots: SnapshotCache,
+    limits: RpcLimits,
+) -> std::io::Result<(ServerHandle, SocketAddr)>
+where
+    S: Storage + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+
     // A snapshot chunk is 1 MiB, 2 MiB as hex: under the 10 MiB default
-    // response limit.
-    let server = Server::builder().build(addr).await?;
-    let local_addr = server.local_addr()?;
+    // response limit. Requests are small (a transaction is under 1 KiB).
+    let config = ServerConfig::builder()
+        .max_connections(limits.max_connections)
+        .max_request_body_size(limits.max_request_bytes)
+        .set_batch_request_config(BatchRequestConfig::Limit(limits.max_batch))
+        .max_subscriptions_per_connection(limits.max_subscriptions)
+        .build();
+    let limiter = Arc::new(RateLimiter::new(
+        limits.calls_per_second,
+        limits.exempt_loopback,
+    ));
+    let middleware =
+        RpcServiceBuilder::new().layer_fn(move |service| RateLimit::new(service, limiter.clone()));
+    let builder = Server::builder()
+        .set_config(config)
+        .set_rpc_middleware(middleware)
+        .to_service_builder();
+
     let events = ChainEvents::new();
-    let handle = server.start(rpc_module(chain.clone(), gossip, snapshots, events.clone()));
+    let methods: Methods = rpc_module(chain.clone(), gossip, snapshots, events.clone()).into();
+    let (stop, handle) = stop_channel();
+    let connections = Arc::new(ConnectionCounter::new(
+        limits.max_connections,
+        limits.max_connections_per_ip,
+        limits.exempt_loopback,
+    ));
+
+    tokio::spawn(async move {
+        loop {
+            let (socket, remote) = tokio::select! {
+                accepted = listener.accept() => match accepted {
+                    Ok(accepted) => accepted,
+                    Err(err) => {
+                        log::debug!("RPC accept failed: {err}");
+                        continue;
+                    }
+                },
+                _ = stop.clone().shutdown() => break,
+            };
+            let client = remote.ip();
+            // Refused connections are closed at once: an idle socket must
+            // not hold a slot.
+            let Some(permit) = connections.admit(client) else {
+                log::debug!("RPC connection from {client} refused: too many open");
+                continue;
+            };
+            let stopped = stop.clone().shutdown();
+            let builder = builder.clone();
+            let methods = methods.clone();
+            let stop = stop.clone();
+            // Held by the connection's service, so released when hyper
+            // drops it at the end of the connection.
+            let permit = Arc::new(permit);
+            let service = tower::service_fn(move |mut request: HyperRequest| {
+                let _held = &permit;
+                request.extensions_mut().insert(ClientIp(client));
+                let mut service = builder.clone().build(methods.clone(), stop.clone());
+                let response: BoxFuture<Result<HyperResponse, BoxError>> =
+                    Box::pin(async move { tower::Service::call(&mut service, request).await });
+                response
+            });
+            tokio::spawn(serve_with_graceful_shutdown(socket, service, stopped));
+        }
+    });
+
     let stopped = handle.clone();
     tokio::spawn(events.publish(chain, async move { stopped.stopped().await }));
     Ok((handle, local_addr))

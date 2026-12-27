@@ -1571,7 +1571,9 @@ async fn faucet_and_explorer_serve_the_chain() {
     // The explorer forwards reads and refuses everything else.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let explorer_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { explorer::serve_on(listener, &rpc_url).await });
+    tokio::spawn(async move {
+        explorer::serve_on(listener, &rpc_url, explorer::ExplorerLimits::default()).await
+    });
     let (status, page) = http(explorer_addr, "GET", "/", "").await;
     assert_eq!(status, 200);
     assert!(page.contains("Nexora explorer"));
@@ -1592,4 +1594,70 @@ async fn faucet_and_explorer_serve_the_chain() {
     assert_eq!(lookup["result"]["transaction"]["to"], a.to_hex());
     let (status, _) = http(explorer_addr, "POST", "/api/nexora_sendTransaction", "[{}]").await;
     assert_eq!(status, 400);
+}
+
+/// A public RPC endpoint refuses calls past a client's rate, oversized
+/// batches, and connections past the per-IP cap, and keeps serving
+/// everyone else.
+#[tokio::test]
+async fn rpc_limits_hold_off_a_greedy_client() {
+    use nexora::node::rpc_limits::{RpcLimits, LIMIT_EXCEEDED};
+    use tokio::io::AsyncReadExt;
+
+    let chain = shared(
+        Blockchain::new(
+            ChainConfig::dev(),
+            dev::genesis(GENESIS_MS).into_parts().unwrap().1,
+        )
+        .unwrap(),
+    );
+    let limits = RpcLimits {
+        calls_per_second: 5,
+        max_batch: 3,
+        max_connections_per_ip: 2,
+        exempt_loopback: false,
+        ..RpcLimits::default()
+    };
+    let (handle, addr) = rpc::start_with_limits(
+        "127.0.0.1:0".parse().unwrap(),
+        chain,
+        None,
+        SnapshotCache::new(),
+        limits,
+    )
+    .await
+    .unwrap();
+    let head = r#"{"jsonrpc":"2.0","id":1,"method":"nexora_head","params":[]}"#;
+
+    // A burst of twice the rate, then refusals.
+    for i in 0..10 {
+        let (status, body) = http(addr, "POST", "/", head).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"result\""), "call {i}: {body}");
+    }
+    let (_, body) = http(addr, "POST", "/", head).await;
+    assert!(body.contains(&LIMIT_EXCEEDED.to_string()), "{body}");
+
+    // Batches longer than the limit are refused whole.
+    tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+    let batch = format!("[{head},{head},{head},{head}]");
+    let (_, body) = http(addr, "POST", "/", &batch).await;
+    assert!(!body.contains("\"result\""), "{body}");
+
+    // Two idle connections fill this client's share; a third is closed.
+    let _idle: Vec<_> =
+        futures::future::join_all((0..2).map(|_| tokio::net::TcpStream::connect(addr)))
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(2), third.read(&mut buf))
+        .await
+        .expect("the refused connection was left open");
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+    handle.stop().unwrap();
 }

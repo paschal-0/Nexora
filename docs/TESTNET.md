@@ -128,14 +128,26 @@ nexora --genesis genesis.json --data-dir /var/lib/nexora --peer … --rpc-addr 1
 # Faucet: 100 NXR per address and IP per 24 h, at most 500 claims an hour
 nexora faucet --key faucet.key --listen 127.0.0.1:8080 --trust-proxy
 
-# Block explorer: forwards only read methods to the node
-nexora explorer --listen 127.0.0.1:8081
+# Block explorer: forwards only read methods to the node, 20 calls/s per client
+nexora explorer --listen 127.0.0.1:8081 --trust-proxy
 ```
 
 Put a TLS reverse proxy (Caddy, nginx) in front of both. `--trust-proxy`
-makes the faucet read the client IP from `X-Forwarded-For`; use it only
-behind a proxy that sets that header. The faucet sends from its own
-account. Refill that account from the reserve when it runs low.
+makes the faucet and the explorer read the client IP from
+`X-Forwarded-For`. Use it only behind a proxy that sets that header. The
+faucet sends from its own account. Refill that account from the reserve
+when it runs low.
+
+**A public RPC endpoint** (for wallets) is a full node with `--rpc-addr
+0.0.0.0:8545`. Its built-in limits are on by default: 50 calls per second
+per client IP with bursts of 100, where every call in a batch and every
+WebSocket message counts. Also 16 open connections per IP and 100 in
+total, batches of at most 32, and 1 MiB requests (`--rpc-rate-limit`,
+`--rpc-max-connections-per-ip`, `--rpc-max-connections`,
+`--rpc-max-batch`). Loopback clients are exempt, which is why the faucet
+and the explorer limit their own clients. Behind a reverse proxy every call
+comes from the proxy's address, so rate-limit at the proxy and pass
+`--rpc-rate-limit 0`.
 
 ### During the run
 
