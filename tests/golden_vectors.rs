@@ -461,6 +461,9 @@ fn compute_vectors() -> BTreeMap<String, String> {
     // selection together.
     let mut config = ChainConfig::dev();
     config.chain_id = CHAIN_ID.to_string();
+    // Pinned to protocol v1: a chain started under v1 must replay exactly
+    // as it was made, whatever later versions change (`crate::protocol`).
+    config.version = 1;
     let genesis = GenesisConfig::new(CHAIN_ID, 1_000)
         .with_account(addr(1), Account::nxr_to_base(10_000))
         .with_validator_key(&key(10), ClusterId::AFRICA, ValidatorInfo::MIN_STAKE)

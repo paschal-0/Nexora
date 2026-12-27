@@ -32,6 +32,7 @@ pub mod fuzzing;
 pub mod genesis;
 pub mod mempool;
 pub mod node;
+pub mod protocol;
 pub mod signer;
 pub mod smt;
 pub mod snapshot;

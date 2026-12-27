@@ -160,6 +160,7 @@ pub fn add_gentxs(genesis: &mut GenesisFile, gentxs: &[Gentx]) -> Result<(), Str
 pub fn summarize(genesis: &GenesisFile) -> Result<String, String> {
     let (config, parts) = genesis.clone().into_parts()?;
     crate::economics::check(&config)?;
+    crate::protocol::check_schedule(&config)?;
     let mut out = String::new();
     let nxr = |base: u128| format!("{} NXR", super::format::format_nxr(base));
     let supply: u128 = parts.accounts.iter().map(|a| a.balance).sum();
@@ -167,6 +168,13 @@ pub fn summarize(genesis: &GenesisFile) -> Result<String, String> {
     out += &format!("chain id        {}\n", config.chain_id);
     out += &format!("genesis time    {} ms\n", parts.timestamp);
     out += &format!("slot            {} ms\n", config.slot_duration_ms);
+    out += &format!("protocol        v{}\n", config.version);
+    for upgrade in &config.upgrades {
+        out += &format!(
+            "  upgrade       v{} at height {}\n",
+            upgrade.version, upgrade.height
+        );
+    }
     out += &format!(
         "accounts        {} holding {}\n",
         parts.accounts.len(),

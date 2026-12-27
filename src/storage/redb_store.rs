@@ -260,12 +260,11 @@ impl RedbStorage {
 }
 
 impl Storage for RedbStorage {
+    /// Whether a chain was ever written here. Deliberately not whether it
+    /// still decodes: a store that fails to load must fail loudly when the
+    /// chain opens, not look empty and be bootstrapped over.
     fn is_initialized(&self) -> bool {
-        self.canonical_tip().ok().flatten().is_some()
-            && self.load_metadata().is_ok()
-            && self.load_state().is_ok()
-            && self.load_validators().is_ok()
-            && self.load_activity_scorer().is_ok()
+        !matches!(self.canonical_tip(), Ok(None))
     }
 
     fn put_block(&mut self, block: Block) -> StorageResult<()> {
@@ -679,5 +678,50 @@ mod tests {
         let path = dir.path().join("nested/deeper/chain.redb");
         RedbStorage::open(&path).unwrap();
         assert!(path.exists());
+    }
+
+    /// A chain whose config carries fields the stored format never saw
+    /// (here an upgrade schedule) reopens, and a store that no longer
+    /// decodes is reported as initialized so it fails loudly on open
+    /// instead of being bootstrapped over.
+    #[test]
+    fn test_redb_chain_reopens_whatever_its_config_and_never_looks_empty() {
+        use crate::chain::Blockchain;
+        use crate::config::ChainConfig;
+        use crate::crypto::keys::PrivateKey;
+        use crate::genesis::GenesisConfig;
+        use crate::protocol::ProtocolUpgrade;
+        use crate::types::cluster::ClusterId;
+        use crate::types::validator::ValidatorInfo;
+
+        let (_dir, path) = fresh();
+        let config = ChainConfig::dev();
+        let key = PrivateKey::from_bytes(&[7; 32]);
+        let genesis = GenesisConfig::new(config.chain_id.clone(), 1_000).with_validator_key(
+            &key,
+            ClusterId::AFRICA,
+            ValidatorInfo::MIN_STAKE,
+        );
+        let storage = RedbStorage::open(&path).unwrap();
+        Blockchain::bootstrap(config.clone(), genesis, storage).unwrap();
+
+        // Reopened twice: as it was, then after adopting an upgrade.
+        let mut upgraded = config.clone();
+        upgraded.upgrades = vec![ProtocolUpgrade {
+            version: crate::protocol::CURRENT + 1,
+            height: 100,
+        }];
+        for config in [config, upgraded] {
+            let storage = RedbStorage::open(&path).unwrap();
+            assert!(storage.is_initialized());
+            let chain = Blockchain::open(config, storage).unwrap();
+            assert_eq!(chain.height(), 0);
+        }
+
+        let storage = RedbStorage::open(&path).unwrap();
+        storage.write_singleton(KEY_SCORER, &[1u8, 2, 3]).unwrap();
+        assert!(storage.is_initialized());
+        let err = Blockchain::open(ChainConfig::dev(), storage).err().unwrap();
+        assert!(err.contains("activity_scorer"), "{err}");
     }
 }

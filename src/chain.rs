@@ -54,6 +54,7 @@ use crate::encoding::{domain, Encoder};
 use crate::execution::{ExecutionEngine, TransactionReceipt};
 use crate::genesis::GenesisConfig;
 use crate::mempool::Mempool;
+use crate::protocol::{self, Feature};
 use crate::signer::{LocalSigner, SignRequest, Signer};
 use crate::snapshot::{self, Snapshot};
 use crate::staking::{self, staking_address, StakingContext};
@@ -164,6 +165,7 @@ impl<S: Storage> Blockchain<S> {
             return Err("Slot duration and slots per epoch must be non-zero".to_string());
         }
         economics::check(&config)?;
+        protocol::check_schedule(&config)?;
         if storage.is_initialized() {
             return Err("Storage is already initialized".to_string());
         }
@@ -233,6 +235,7 @@ impl<S: Storage> Blockchain<S> {
         if storage.is_initialized() {
             return Err("Storage is already initialized".to_string());
         }
+        protocol::check_schedule(&config)?;
         snapshot.verify(&config.chain_id, trusted)?;
         let genesis_block = Self::genesis_parts(&config, genesis)?.block;
         if snapshot.block.header.timestamp <= genesis_block.header.timestamp {
@@ -370,6 +373,7 @@ impl<S: Storage> Blockchain<S> {
         if metadata.chain_id != config.chain_id {
             return Err("Stored chain_id does not match config chain_id".to_string());
         }
+        protocol::check_schedule(&config)?;
 
         let (tip_height, tip_hash) = storage
             .canonical_tip()
@@ -400,12 +404,16 @@ impl<S: Storage> Blockchain<S> {
 
         Ok(Blockchain {
             mempool: Mempool::new(config.max_txs_per_block * 10),
-            config,
+            config: config.clone(),
             state,
             validators: storage.load_validators().map_err(|err| err.to_string())?,
-            scorer: storage
-                .load_activity_scorer()
-                .map_err(|err| err.to_string())?,
+            scorer: {
+                let mut scorer = storage
+                    .load_activity_scorer()
+                    .map_err(|err| err.to_string())?;
+                scorer.set_config(config.clone());
+                scorer
+            },
             storage,
             tip_block,
             genesis_timestamp,
@@ -853,6 +861,7 @@ impl<S: Storage> Blockchain<S> {
         if slot <= self.tip().header.slot {
             return Err("Slot is not after the tip's slot".to_string());
         }
+        protocol::check_supported(&self.config, height)?;
         if self.height() > 0 && self.tip_commit.is_none() {
             return Err("Tip has no commit yet; collect precommits first".to_string());
         }
@@ -901,7 +910,7 @@ impl<S: Storage> Blockchain<S> {
         let consensus_root = self.consensus_root_after(&execution, &beacon);
 
         let mut header = BlockHeader {
-            version: self.config.version,
+            version: protocol::version_at(&self.config, height),
             chain_id: self.config.chain_id.clone(),
             height,
             slot,
@@ -1015,8 +1024,12 @@ impl<S: Storage> Blockchain<S> {
         if header.chain_id != self.config.chain_id {
             return Err("Block chain_id does not match this chain".to_string());
         }
-        if header.version != self.config.version {
-            return Err("Block version is not supported".to_string());
+        protocol::check_supported(&self.config, header.height)?;
+        if header.version != protocol::version_at(&self.config, header.height) {
+            return Err(format!(
+                "Block version {} is not the protocol version in force at height {}",
+                header.version, header.height
+            ));
         }
         if header.height != self.height() + 1 {
             return Err("Block height is not the next height".to_string());
@@ -1379,8 +1392,12 @@ impl<S: Storage> Blockchain<S> {
         // rounding remainder, and the peer share when there are no peers,
         // is burned too.
         let reward_pool = economics::block_reward(&self.config, height);
-        let producer_reward =
-            economics::producer_reward(&self.config, reward_pool, self.commit_power(commit));
+        let commit_power = if Feature::CommitInclusionReward.active(&self.config, height) {
+            self.commit_power(commit)
+        } else {
+            None
+        };
+        let producer_reward = economics::producer_reward(&self.config, reward_pool, commit_power);
         let mut paid = 0u128;
         if let Some(v) = validators.get(&producer) {
             Self::credit(&mut state, v.operator, producer_reward + tips);
@@ -2568,6 +2585,65 @@ mod tests {
         net.advance(3); // one of four equal voters left out
         let partial = net.chain.total_burned() - before;
         assert_eq!(partial, full + bonus / 4);
+    }
+
+    #[test]
+    fn an_upgrade_switches_header_version_and_rules_at_its_height() {
+        let mut config = ChainConfig::dev();
+        config.version = 1;
+        config.upgrades = vec![crate::protocol::ProtocolUpgrade {
+            version: 2,
+            height: 4,
+        }];
+        let mut net = Net::with_config(&[ClusterId::AFRICA; 4], config);
+        net.offline
+            .push(ValidatorId::of(&net.validators[3].public_key()));
+        let reward = economics::block_reward(&net.chain.config, 2);
+        let bonus = reward * net.chain.config.commit_inclusion_bps / 10_000;
+
+        net.advance(1);
+        let mut burned = Vec::new();
+        for slot in 2..=5 {
+            let before = net.chain.total_burned();
+            let block = net.advance(slot);
+            let expected = if slot < 4 { 1 } else { 2 };
+            assert_eq!(block.header.version, expected, "block {slot}");
+            burned.push(net.chain.total_burned() - before);
+        }
+        // v1 pays the full producer share whatever the commit holds; from
+        // v2 on, the voter left out costs a quarter of the inclusion part.
+        assert_eq!(burned[0], burned[1]);
+        assert_eq!(burned[2], burned[0] + bonus / 4);
+        assert_eq!(burned[3], burned[2]);
+
+        // A block made under the old version after the upgrade is refused.
+        net.finalize_tip();
+        let slot = 6;
+        let producer = net.producer_key(slot).clone();
+        let mut stale = net.produce(slot);
+        stale.header.version = 1;
+        resign(&mut stale, &producer);
+        let err = net.chain.validate_block(&stale).unwrap_err();
+        assert!(err.contains("version"), "{err}");
+    }
+
+    #[test]
+    fn a_release_stops_at_a_version_it_does_not_implement() {
+        let mut config = ChainConfig::dev();
+        config.upgrades = vec![crate::protocol::ProtocolUpgrade {
+            version: crate::protocol::CURRENT + 1,
+            height: 3,
+        }];
+        let mut net = Net::with_config(&[ClusterId::AFRICA], config);
+        net.advance(1);
+        net.advance(2);
+        net.finalize_tip();
+        let err = net
+            .chain
+            .produce_next_block(net.producer_key(3), net.chain.slot_start(3))
+            .unwrap_err();
+        assert!(err.contains("upgrade nexora"), "{err}");
+        assert_eq!(net.chain.height(), 2);
     }
 
     #[test]

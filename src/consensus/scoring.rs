@@ -33,6 +33,10 @@ pub struct EpochActivity {
 /// Computes activity scores for regional clusters based on transaction data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityScorer {
+    /// Not stored: whoever loads a scorer gives it the chain's config
+    /// ([`Self::set_config`]), so adding a config field never makes stored
+    /// scorers or snapshots unreadable.
+    #[serde(skip)]
     config: ChainConfig,
 
     /// Raw scores of the last `history_window` closed epochs, per cluster.
@@ -73,7 +77,7 @@ impl ActivityScorer {
         Hash::compute(&bincode::serialize(&state).expect("scorer serializes"))
     }
 
-    /// Replace the config (after restoring a scorer received from a peer).
+    /// Set the config: after loading a scorer from storage or a snapshot.
     pub fn set_config(&mut self, config: ChainConfig) {
         self.config = config;
     }

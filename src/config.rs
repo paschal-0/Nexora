@@ -8,7 +8,8 @@ pub struct ChainConfig {
     /// Unique chain identifier (e.g., "nexora-mainnet-1").
     pub chain_id: String,
 
-    /// Protocol version.
+    /// Protocol version at genesis; later versions follow `upgrades`
+    /// (see `crate::protocol`).
     pub version: u32,
 
     /// Slot duration in milliseconds.
@@ -100,6 +101,11 @@ pub struct ChainConfig {
     /// counts against it as downtime, costs the producer this much.
     #[serde(default = "default_commit_inclusion_bps")]
     pub commit_inclusion_bps: u128,
+
+    /// Protocol upgrades, by activation height (see `crate::protocol`).
+    /// Not hashed anywhere, so it can be extended on a running chain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrades: Vec<crate::protocol::ProtocolUpgrade>,
 }
 
 fn default_min_base_fee() -> u64 {
@@ -151,7 +157,7 @@ impl Default for ChainConfig {
     fn default() -> Self {
         ChainConfig {
             chain_id: "nexora-testnet-1".to_string(),
-            version: 1,
+            version: crate::protocol::CURRENT,
             // 3s, not 2s: a Tendermint-style commit needs three sequential
             // message delays, and worst-case inter-region RTT is ~300ms.
             // Retune from measured devnet latency (ROADMAP §5).
@@ -178,6 +184,7 @@ impl Default for ChainConfig {
             producer_reward_bps: default_producer_reward_bps(),
             cluster_reward_bps: default_cluster_reward_bps(),
             commit_inclusion_bps: default_commit_inclusion_bps(),
+            upgrades: Vec::new(),
         }
     }
 }

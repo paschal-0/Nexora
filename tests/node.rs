@@ -644,6 +644,54 @@ fn commits_carry_every_precommit_not_just_the_first_quorum() {
     assert!(net.nodes[0].metrics().late_precommits() > 0);
 }
 
+/// A scheduled upgrade switches the network to v2 at its height. A node
+/// still on the old schedule stops there instead of following blocks
+/// under rules it does not know, and catches up once it adopts it.
+#[test]
+fn an_upgrade_activates_and_a_node_without_it_stops_at_the_height() {
+    let (keys, genesis, mut config) = validators(4);
+    config.version = 1;
+    let upgrade = nexora::protocol::ProtocolUpgrade {
+        version: 2,
+        height: 5,
+    };
+    let nodes = keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let mut config = config.clone();
+            if i < 3 {
+                config.upgrades = vec![upgrade];
+            }
+            let chain = Blockchain::new(config, genesis.clone()).unwrap();
+            driver(shared(chain), Some(key))
+        })
+        .collect();
+    let mut net = LocalNet::new(nodes);
+    net.run_for(10_000);
+
+    assert!(net.height(0) >= 8, "upgraded nodes at {}", net.height(0));
+    assert_eq!(net.height(3), 4, "the stale node went past the upgrade");
+    {
+        let chain = net.chain(0);
+        let chain = chain.lock().unwrap();
+        for h in 1..=chain.height() {
+            let version = chain.block_by_height(h).unwrap().unwrap().header.version;
+            assert_eq!(version, if h < 5 { 1 } else { 2 }, "block {h}");
+        }
+    }
+
+    // The operator restarts it with the new genesis file.
+    net.chain(3).lock().unwrap().config.upgrades = vec![upgrade];
+    net.run_for(5_000);
+    assert!(
+        net.height(3) + 1 >= net.height(0),
+        "still at {}",
+        net.height(3)
+    );
+    net.assert_agreement();
+}
+
 #[test]
 fn equivocating_validator_is_slashed_automatically() {
     let (keys, _, _) = validators(4);

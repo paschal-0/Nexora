@@ -199,6 +199,9 @@ impl<S: Storage + Send + 'static> ProposerSchedule for PoraSchedule<S> {
 /// How often a refused signature is retried while its round lasts.
 const SIGN_RETRY_MS: u64 = 250;
 
+/// How often a node that needs upgrading says so.
+const UPGRADE_WARN_MS: u64 = 30_000;
+
 /// Logs and counts what the signer refuses (the machine just sits those
 /// steps out).
 struct Reporting {
@@ -309,6 +312,8 @@ pub struct Driver<S: Storage, P> {
     /// When to retry what the signer refused (a proposal block, or the
     /// machine's unsigned step); `None` when nothing waits or at once.
     retry_at: Option<u64>,
+    /// When we last said this release cannot follow the chain's protocol.
+    upgrade_warned_at: Option<u64>,
 }
 
 impl<S, P> Driver<S, P>
@@ -383,6 +388,7 @@ where
             guard_status,
             value_wanted: None,
             retry_at: None,
+            upgrade_warned_at: None,
         }
     }
 
@@ -415,6 +421,25 @@ where
             self.step(now, Event::RetrySigning);
         }
         self.retry_at = self.signing_pending().then_some(now + SIGN_RETRY_MS);
+    }
+
+    /// Every 30 s while the next block needs a protocol version this
+    /// release does not implement: the node cannot go on until upgraded.
+    fn warn_if_upgrade_needed(&mut self, now: u64) {
+        if self
+            .upgrade_warned_at
+            .is_some_and(|at| now < at + UPGRADE_WARN_MS)
+        {
+            return;
+        }
+        let unsupported = {
+            let chain = self.lock();
+            crate::protocol::check_supported(&chain.config, chain.height() + 1).err()
+        };
+        if let Some(err) = unsupported {
+            log::error!("{err}");
+            self.upgrade_warned_at = Some(now);
+        }
     }
 
     /// Whether our signing is held back by the double-sign guard.
@@ -519,6 +544,7 @@ where
             self.next_gossip = now + self.config.gossip_interval_ms;
         }
         self.retry_signing(now);
+        self.warn_if_upgrade_needed(now);
         self.maybe_sync(now);
     }
 

@@ -103,6 +103,15 @@ pub struct HeadJson {
     /// first block, and from stores that cannot tell.
     #[serde(default)]
     pub earliest_block: Option<u64>,
+    /// Protocol version in force for the next block.
+    #[serde(default)]
+    pub protocol_version: u32,
+    /// Highest protocol version the answering node implements.
+    #[serde(default)]
+    pub protocol_supported: u32,
+    /// The next scheduled protocol upgrade, if any.
+    #[serde(default)]
+    pub next_upgrade: Option<crate::protocol::ProtocolUpgrade>,
 }
 
 /// A transaction found by hash: included in a block, or still pending.
@@ -603,6 +612,9 @@ fn head_json<S: Storage>(chain: &Blockchain<S>) -> HeadJson {
         block_reward: crate::economics::block_reward(&chain.config, tip.header.height + 1)
             .to_string(),
         earliest_block: chain.earliest_block().ok().flatten(),
+        protocol_version: crate::protocol::version_at(&chain.config, tip.header.height + 1),
+        protocol_supported: crate::protocol::CURRENT,
+        next_upgrade: crate::protocol::next_upgrade(&chain.config, tip.header.height),
     }
 }
 

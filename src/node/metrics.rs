@@ -280,6 +280,7 @@ impl Metrics {
             staked,
             evidence,
             reports,
+            (protocol_now, next_upgrade),
         ) = {
             let chain = chain.lock().unwrap_or_else(|e| e.into_inner());
             let mut validators: BTreeMap<String, [u64; 5]> = BTreeMap::new();
@@ -310,6 +311,10 @@ impl Metrics {
                 chain.validators.total_stake(),
                 chain.pending_evidence().len(),
                 chain.validators.attestation.report_count(),
+                (
+                    crate::protocol::version_at(&chain.config, chain.height() + 1),
+                    crate::protocol::next_upgrade(&chain.config, chain.height()),
+                ),
             )
         };
         let m = self.with(|m| m.clone());
@@ -330,6 +335,30 @@ impl Metrics {
             "nexora_height",
             "Height of the chain tip.",
             height,
+        );
+        gauge(
+            &mut out,
+            "nexora_protocol_version",
+            "Protocol version in force for the next block.",
+            u64::from(protocol_now),
+        );
+        gauge(
+            &mut out,
+            "nexora_protocol_version_supported",
+            "Highest protocol version this release implements.",
+            u64::from(crate::protocol::CURRENT),
+        );
+        gauge(
+            &mut out,
+            "nexora_protocol_next_version",
+            "Version of the next scheduled upgrade (0 when none).",
+            next_upgrade.map_or(0, |u| u64::from(u.version)),
+        );
+        gauge(
+            &mut out,
+            "nexora_protocol_next_upgrade_height",
+            "Height the next scheduled upgrade activates at (0 when none).",
+            next_upgrade.map_or(0, |u| u.height),
         );
         gauge(
             &mut out,

@@ -142,5 +142,25 @@ account. Refill that account from the reserve when it runs low.
 - Watch the dashboards in `deploy/monitoring/`. Point Prometheus at the
   validators that agree to expose metrics.
 - Announce upgrades with a deadline. Operators rerun `install.sh`.
+- **Rule changes are protocol upgrades.** Releases that only fix bugs or
+  add features roll out whenever operators like. A release that changes
+  what makes a block valid needs an activation height:
+  1. Tag the release, with `protocol::CURRENT` raised to the new version.
+     `nexora --version` prints it ("0.2.0 (protocol v3)"), and `nexora
+     status` shows a running node's as "node implements up to v3".
+  2. Pick a height at least a week of blocks ahead (`nexora status` gives
+     the current height), and run
+     `nexora genesis add-upgrade --genesis genesis.json --version N --height H`.
+  3. Publish the new `genesis.json` and its SHA-256 with the release.
+     Operators rerun `install.sh --genesis-url … --genesis-sha256 … --version vX.Y.Z`.
+     Their node adopts the schedule on restart and refuses a file that
+     rewrites an upgrade the chain has already passed.
+  4. Track readiness: the `UpgradeRequired` alert lists nodes that would
+     stop, and validators that expose metrics report
+     `nexora_protocol_version_supported`. Activation needs more than ⅔ of
+     the stake upgraded, or the chain halts at the height until it is.
+     A node left behind stops at the height (alert `UpgradeMissed`), and
+     catches up once upgraded. It never follows the chain under the old
+     rules.
 - Keep a public incident log: every halt, slash and upgrade, with its cause.
 - Count external operators every week against the exit criterion.

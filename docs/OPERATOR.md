@@ -176,6 +176,17 @@ reachable by the anchors.
 | Upgrade | rerun `install.sh` (same flags; `--version vX.Y.Z` to pin a release) |
 | Stop / start | `sudo systemctl stop nexora` / `start` |
 
+**Protocol upgrades:** most releases can be installed whenever you like.
+A release that changes the consensus rules comes with a new `genesis.json`
+that schedules the change at a block height. Rerun `install.sh` with the
+announced `--version`, `--genesis-url` and `--genesis-sha256` before that
+height. The node adopts the schedule when it restarts. `nexora status`
+shows the version in force and the next upgrade, and warns when your
+release does not implement it. A node that has not been upgraded by the
+activation height stops there, logging `upgrade nexora to follow the
+chain` every 30 seconds, and misses blocks (downtime) until you upgrade it.
+It does not fork off.
+
 **What gets you slashed:**
 
 - **Double signing.** Two votes or two proposals in the same round burn your

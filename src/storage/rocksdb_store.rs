@@ -130,12 +130,10 @@ impl RocksDbStorage {
 }
 
 impl Storage for RocksDbStorage {
+    /// Whether a chain was ever written here, not whether it still decodes
+    /// (see `RedbStorage::is_initialized`).
     fn is_initialized(&self) -> bool {
-        self.canonical_tip().ok().flatten().is_some()
-            && self.load_metadata().is_ok()
-            && self.load_state().is_ok()
-            && self.load_validators().is_ok()
-            && self.load_activity_scorer().is_ok()
+        !matches!(self.canonical_tip(), Ok(None))
     }
 
     fn put_block(&mut self, block: Block) -> StorageResult<()> {

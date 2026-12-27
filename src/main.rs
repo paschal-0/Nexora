@@ -41,6 +41,7 @@ use nexora::node::snapshots::{self, SnapshotCache};
 use nexora::node::{
     dev, metrics, now_ms, rpc, testnet, Driver, DriverConfig, GenesisFile, NodeInfo, SharedChain,
 };
+use nexora::protocol;
 use nexora::signer::{LocalSigner, Signer};
 use nexora::staking::{staking_address, StakingCall};
 use nexora::storage::{RedbStorage, Storage};
@@ -53,10 +54,19 @@ use std::sync::{Arc, Mutex};
 
 const DEFAULT_RPC: &str = "http://127.0.0.1:8545";
 
+/// The release and the highest protocol version it implements.
+static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{} (protocol v{})",
+        env!("CARGO_PKG_VERSION"),
+        protocol::CURRENT
+    )
+});
+
 #[derive(Parser)]
 #[command(
     name = "nexora",
-    version,
+    version = VERSION.as_str(),
     about = "Nexora — Proof of Regional Activity blockchain node"
 )]
 struct Cli {
@@ -608,6 +618,45 @@ fn main() -> ExitCode {
     }
 }
 
+/// The protocol versions a chain moves through, for logs.
+fn describe_schedule(config: &nexora::config::ChainConfig) -> String {
+    let mut out = format!("v{} at genesis", config.version);
+    for upgrade in &config.upgrades {
+        out += &format!(", v{} at height {}", upgrade.version, upgrade.height);
+    }
+    out
+}
+
+/// Say which protocol version is in force and what comes next, and warn
+/// early when this release cannot follow a scheduled upgrade.
+fn report_protocol(config: &nexora::config::ChainConfig, height: u64) {
+    let version = protocol::version_at(config, height + 1);
+    log::info!(
+        "protocol v{version} (this release implements up to v{}; schedule: {})",
+        protocol::CURRENT,
+        describe_schedule(config)
+    );
+    if let Err(err) = protocol::check_supported(config, height + 1) {
+        log::error!("{err}");
+        return;
+    }
+    if let Some(next) = protocol::next_upgrade(config, height) {
+        if next.version > protocol::CURRENT {
+            log::warn!(
+                "protocol v{} activates at height {} and this release does not implement it: upgrade nexora before then, or this node stops there",
+                next.version,
+                next.height
+            );
+        } else {
+            log::info!(
+                "protocol v{} activates at height {}",
+                next.version,
+                next.height
+            );
+        }
+    }
+}
+
 async fn run_node(args: RunArgs) -> Result<(), String> {
     if args.prune_blocks > 0 {
         nexora::node::pruner::check_keep(args.prune_blocks, args.snapshot_interval)?;
@@ -620,7 +669,8 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
     let storage = RedbStorage::open(data_dir.join("chain.redb")).map_err(|e| e.to_string())?;
 
     let chain = if storage.is_initialized() {
-        let genesis = GenesisFile::load(&genesis_copy)?;
+        let mut genesis = GenesisFile::load(&genesis_copy)?;
+        let mut offered = None;
         if let Some(path) = &args.genesis {
             let given = GenesisFile::load(path)?;
             if given.config.chain_id != genesis.config.chain_id {
@@ -632,8 +682,23 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
                     genesis.config.chain_id
                 ));
             }
+            offered = Some((path.clone(), given.config.upgrades));
         }
-        let chain = Blockchain::open(genesis.config, storage)?;
+        let mut chain = Blockchain::open(genesis.config.clone(), storage)?;
+        if let Some((path, upgrades)) = offered {
+            let adopted = protocol::adopt_schedule(&chain.config, &upgrades, chain.height())
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            if let Some(upgrades) = adopted {
+                genesis.config.upgrades = upgrades.clone();
+                genesis.save(&genesis_copy)?;
+                chain.config.upgrades = upgrades;
+                log::info!(
+                    "adopted the upgrade schedule from {}: {}",
+                    path.display(),
+                    describe_schedule(&chain.config)
+                );
+            }
+        }
         log::info!(
             "opened chain '{}' at height {} from {}",
             chain.config.chain_id,
@@ -677,6 +742,7 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         genesis.save(&genesis_copy)?;
         chain
     };
+    report_protocol(&chain.config, chain.height());
 
     let key = match (&args.validator_key, args.dev) {
         (Some(path), _) => Some(load_private_key(path)?),
@@ -965,6 +1031,25 @@ async fn status(url: &str) -> Result<(), String> {
     if let Some(earliest) = head.earliest_block.filter(|h| *h > 1) {
         println!("blocks    : from {earliest} (older ones pruned or skipped by a snapshot)");
     }
+    if head.protocol_version > 0 {
+        println!(
+            "protocol  : v{} (node implements up to v{})",
+            head.protocol_version, head.protocol_supported
+        );
+    }
+    if let Some(next) = head.next_upgrade {
+        let note = if next.version > head.protocol_supported {
+            " (this node must be upgraded before then)"
+        } else {
+            ""
+        };
+        println!(
+            "upgrade   : v{} at height {}, in {} blocks{note}",
+            next.version,
+            next.height,
+            next.height.saturating_sub(head.height)
+        );
+    }
     Ok(())
 }
 
@@ -1055,6 +1140,17 @@ enum GenesisCommand {
         /// gentx.json files.
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Schedule a protocol upgrade: the block at --height is the first made
+    /// under --version. Publish the file; nodes restarted with it adopt the
+    /// schedule, and nodes whose release lacks the version stop there.
+    AddUpgrade {
+        #[arg(long, default_value = "genesis.json")]
+        genesis: PathBuf,
+        #[arg(long)]
+        version: u32,
+        #[arg(long)]
+        height: u64,
     },
     /// Check a genesis file boots, and summarize it.
     Check {
@@ -1153,6 +1249,33 @@ fn genesis_command(command: GenesisCommand) -> Result<(), String> {
                     println!("  {peer}");
                 }
             }
+            Ok(())
+        }
+        GenesisCommand::AddUpgrade {
+            genesis,
+            version,
+            height,
+        } => {
+            let mut file = GenesisFile::load(&genesis)?;
+            file.config
+                .upgrades
+                .push(protocol::ProtocolUpgrade { version, height });
+            protocol::check_schedule(&file.config)?;
+            file.save(&genesis)?;
+            println!(
+                "scheduled protocol v{version} at height {height} ({})",
+                describe_schedule(&file.config)
+            );
+            if version > protocol::CURRENT {
+                println!(
+                    "note: this release implements up to v{}; nodes need a release with v{version} before height {height}",
+                    protocol::CURRENT
+                );
+            }
+            println!(
+                "publish {}; each node adopts it when restarted with --genesis",
+                genesis.display()
+            );
             Ok(())
         }
         GenesisCommand::Check { genesis } => {

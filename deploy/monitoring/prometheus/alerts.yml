@@ -83,3 +83,20 @@ groups:
         labels: { severity: warning }
         annotations:
           summary: "no region anchor reports this epoch"
+
+      - alert: UpgradeRequired
+        # A scheduled protocol upgrade this node's release does not
+        # implement: it stops at the activation height unless upgraded.
+        expr: nexora_protocol_next_version > nexora_protocol_version_supported
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.node }} must be upgraded for protocol v{{ $value }} before it activates"
+
+      - alert: UpgradeMissed
+        # The protocol in force is newer than this node implements: it has stopped.
+        expr: nexora_protocol_version > nexora_protocol_version_supported
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.node }} cannot follow protocol v{{ $value }}: upgrade it now"
