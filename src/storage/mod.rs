@@ -614,6 +614,95 @@ pub(crate) mod conformance {
         );
     }
 
+    /// Blocks 1..=3, each with a transfer from `alice` to `bob` and one
+    /// `alice` sends to herself.
+    fn indexed_blocks(alice: &PrivateKey, bob: Address) -> Vec<Block> {
+        (1..=3u64)
+            .map(|height| {
+                let mut block = genesis_block();
+                block.header.height = height;
+                block.header.timestamp = 1_000 + height;
+                block.transactions = vec![
+                    crate::types::transaction::TransactionBuilder::new(
+                        height * 2,
+                        ClusterId::AFRICA,
+                    )
+                    .to(bob)
+                    .value(1)
+                    .sign(alice),
+                    crate::types::transaction::TransactionBuilder::new(
+                        height * 2 + 1,
+                        ClusterId::AFRICA,
+                    )
+                    .to(Address::from_public_key(&alice.public_key()))
+                    .sign(alice),
+                ];
+                block
+            })
+            .collect()
+    }
+
+    /// Transaction lookup, address history with paging, and pruning keep
+    /// their indexes in step.
+    pub fn indexes_and_prunes<S: Storage>(mut storage: S) {
+        let alice_key = PrivateKey::from_bytes(&[9; 32]);
+        let alice = Address::from_public_key(&alice_key.public_key());
+        let bob = Address::from_public_key(&PrivateKey::from_bytes(&[10; 32]).public_key());
+        storage.put_block(genesis_block()).unwrap();
+        let blocks = indexed_blocks(&alice_key, bob);
+        for block in &blocks {
+            storage.put_block(block.clone()).unwrap();
+        }
+        assert_eq!(storage.earliest_block().unwrap(), Some(1));
+
+        let transfer = blocks[1].transactions[0].hash();
+        assert_eq!(
+            storage.get_tx_location(transfer).unwrap(),
+            Some(TxLocation {
+                block_hash: blocks[1].hash(),
+                index: 0
+            })
+        );
+        assert_eq!(storage.get_tx_location(Hash::compute(b"no")).unwrap(), None);
+
+        let positions = |found: Vec<AddressTx>| -> Vec<(u64, u32)> {
+            found.iter().map(|tx| (tx.height, tx.index)).collect()
+        };
+        // A transaction to oneself is listed once.
+        assert_eq!(
+            positions(storage.address_transactions(alice, None, 10).unwrap()),
+            vec![(3, 1), (3, 0), (2, 1), (2, 0), (1, 1), (1, 0)]
+        );
+        assert_eq!(
+            positions(storage.address_transactions(bob, None, 2).unwrap()),
+            vec![(3, 0), (2, 0)]
+        );
+        let page = storage.address_transactions(bob, Some((2, 0)), 2).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].tx_hash, blocks[0].transactions[0].hash());
+        assert!(storage
+            .address_transactions(Address::ZERO, None, 10)
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(storage.prune_blocks(1, 10).unwrap(), 0);
+        assert_eq!(storage.prune_blocks(3, 1).unwrap(), 1);
+        assert_eq!(storage.earliest_block().unwrap(), Some(2));
+        assert_eq!(storage.prune_blocks(3, 10).unwrap(), 1);
+        assert_eq!(storage.earliest_block().unwrap(), Some(3));
+        assert!(storage.get_block_by_height(0).unwrap().is_some());
+        assert!(storage.get_block_by_height(2).unwrap().is_none());
+        assert_eq!(storage.get_tx_location(transfer).unwrap(), None);
+        assert_eq!(
+            positions(storage.address_transactions(alice, None, 10).unwrap()),
+            vec![(3, 1), (3, 0)]
+        );
+        assert_eq!(
+            positions(storage.address_transactions(bob, None, 10).unwrap()),
+            vec![(3, 0)]
+        );
+    }
+
     pub fn rejects_inconsistent_snapshot<S: Storage>(mut storage: S) {
         let (block, state, validators, scorer, mut metadata) = snapshot_parts();
         metadata.state_root = Hash::compute(b"wrong");
@@ -652,5 +741,10 @@ mod tests {
     #[test]
     fn test_memory_rejects_inconsistent_snapshot() {
         conformance::rejects_inconsistent_snapshot(InMemoryStorage::new());
+    }
+
+    #[test]
+    fn test_memory_indexes_and_prunes() {
+        conformance::indexes_and_prunes(InMemoryStorage::new());
     }
 }

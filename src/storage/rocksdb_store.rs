@@ -3,14 +3,16 @@
 //! Needs a C++ toolchain and libclang to build. The default backend is
 //! [`super::RedbStorage`], which is pure Rust.
 
-use super::{ChainMetadata, Storage, StorageError, StorageResult};
+use super::{
+    transaction_parties, AddressTx, ChainMetadata, Storage, StorageError, StorageResult, TxLocation,
+};
 use crate::consensus::ActivityScorer;
-use crate::crypto::Hash;
+use crate::crypto::{Address, Hash};
 use crate::execution::TransactionReceipt;
 use crate::state::WorldState;
 use crate::types::block::Block;
 use crate::validators::ValidatorSet;
-use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch, DB};
+use rocksdb::{ColumnFamilyDescriptor, Direction, IteratorMode, Options, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +30,10 @@ const CF_RECEIPTS: &str = "receipts";
 const CF_STATE: &str = "state";
 const CF_VALIDATORS: &str = "validators";
 const CF_SCORER: &str = "activity_scorer";
+/// Transaction hash → block hash ‖ index (u32 BE).
+const CF_TX_INDEX: &str = "tx_index";
+/// `address ‖ height ‖ index` (big-endian) → transaction hash.
+const CF_ADDRESS_TXS: &str = "address_txs";
 const KEY_CANONICAL_TIP: &[u8] = b"canonical_tip";
 const KEY_METADATA: &[u8] = b"metadata";
 const KEY_CURRENT: &[u8] = b"current";
@@ -53,6 +59,8 @@ impl RocksDbStorage {
             CF_STATE,
             CF_VALIDATORS,
             CF_SCORER,
+            CF_TX_INDEX,
+            CF_ADDRESS_TXS,
         ]
         .into_iter()
         .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
@@ -68,7 +76,7 @@ impl RocksDbStorage {
         &self.path
     }
 
-    fn cf(&self, name: &str) -> StorageResult<Arc<rocksdb::BoundColumnFamily<'_>>> {
+    fn cf(&self, name: &str) -> StorageResult<&rocksdb::ColumnFamily> {
         self.db
             .cf_handle(name)
             .ok_or_else(|| StorageError::Corrupt(format!("missing column family {name}")))
@@ -85,6 +93,46 @@ impl RocksDbStorage {
 
     fn height_key(height: u64) -> [u8; 8] {
         height.to_be_bytes()
+    }
+
+    /// `address ‖ height ‖ index`, big-endian, so one address's entries are
+    /// contiguous and in chain order (the redb layout).
+    fn address_key(address: &Address, height: u64, index: u32) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        key[..20].copy_from_slice(&address.0);
+        key[20..28].copy_from_slice(&height.to_be_bytes());
+        key[28..].copy_from_slice(&index.to_be_bytes());
+        key
+    }
+
+    fn decode_hash(bytes: &[u8], label: &str) -> StorageResult<Hash> {
+        let bytes: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| StorageError::Corrupt(format!("{label} must be 32 bytes")))?;
+        Ok(Hash(bytes))
+    }
+
+    /// Add `block`'s transaction and address-history entries to `batch`.
+    fn index_transactions(
+        &self,
+        batch: &mut WriteBatch,
+        block: &Block,
+        block_hash: Hash,
+    ) -> StorageResult<()> {
+        let tx_cf = self.cf(CF_TX_INDEX)?;
+        let history_cf = self.cf(CF_ADDRESS_TXS)?;
+        let height = block.header.height;
+        for (index, tx) in block.transactions.iter().enumerate() {
+            let tx_hash = tx.hash();
+            let mut location = block_hash.as_bytes().to_vec();
+            location.extend_from_slice(&(index as u32).to_be_bytes());
+            batch.put_cf(&tx_cf, tx_hash.as_bytes(), location);
+            for party in transaction_parties(tx) {
+                let key = Self::address_key(&party, height, index as u32);
+                batch.put_cf(&history_cf, key, tx_hash.as_bytes());
+            }
+        }
+        Ok(())
     }
 
     fn encode_tip(height: u64, hash: Hash) -> Vec<u8> {
@@ -153,8 +201,124 @@ impl Storage for RocksDbStorage {
         let mut batch = WriteBatch::default();
         batch.put_cf(&height_cf, Self::height_key(height), hash.as_bytes());
         batch.put_cf(&block_cf, hash.as_bytes(), Self::serialize(&block)?);
+        self.index_transactions(&mut batch, &block, hash)?;
         self.db.write(batch)?;
         Ok(())
+    }
+
+    fn get_tx_location(&self, tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
+        let tx_cf = self.cf(CF_TX_INDEX)?;
+        let Some(bytes) = self.db.get_cf(&tx_cf, tx_hash.as_bytes())? else {
+            return Ok(None);
+        };
+        if bytes.len() != 36 {
+            return Err(StorageError::Corrupt("bad tx index entry".into()));
+        }
+        Ok(Some(TxLocation {
+            block_hash: Self::decode_hash(&bytes[..32], "tx index block hash")?,
+            index: u32::from_be_bytes(bytes[32..].try_into().expect("4 bytes")),
+        }))
+    }
+
+    fn earliest_block(&self) -> StorageResult<Option<u64>> {
+        let height_cf = self.cf(CF_BLOCK_HEIGHTS)?;
+        let start = Self::height_key(1);
+        let mode = IteratorMode::From(&start, Direction::Forward);
+        match self.db.iterator_cf(&height_cf, mode).next() {
+            Some(entry) => {
+                let (key, _) = entry?;
+                let key: [u8; 8] = key[..]
+                    .try_into()
+                    .map_err(|_| StorageError::Corrupt("bad block height key".into()))?;
+                Ok(Some(u64::from_be_bytes(key)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn prune_blocks(&mut self, below: u64, max: usize) -> StorageResult<usize> {
+        if below <= 1 || max == 0 {
+            return Ok(0);
+        }
+        let height_cf = self.cf(CF_BLOCK_HEIGHTS)?;
+        let block_cf = self.cf(CF_BLOCKS)?;
+        let receipts_cf = self.cf(CF_RECEIPTS)?;
+        let tx_cf = self.cf(CF_TX_INDEX)?;
+        let history_cf = self.cf(CF_ADDRESS_TXS)?;
+
+        let start = Self::height_key(1);
+        let mut doomed = Vec::new();
+        for entry in self
+            .db
+            .iterator_cf(&height_cf, IteratorMode::From(&start, Direction::Forward))
+        {
+            let (key, value) = entry?;
+            let key: [u8; 8] = key[..]
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("bad block height key".into()))?;
+            let height = u64::from_be_bytes(key);
+            if height >= below || doomed.len() == max {
+                break;
+            }
+            doomed.push((height, Self::decode_hash(&value, "block height index")?));
+        }
+
+        let mut batch = WriteBatch::default();
+        for (height, hash) in &doomed {
+            if let Some(bytes) = self.db.get_cf(&block_cf, hash.as_bytes())? {
+                let block: Block = Self::deserialize(&bytes, "block")?;
+                for (index, tx) in block.transactions.iter().enumerate() {
+                    batch.delete_cf(&tx_cf, tx.hash().as_bytes());
+                    for party in transaction_parties(tx) {
+                        let key = Self::address_key(&party, *height, index as u32);
+                        batch.delete_cf(&history_cf, key);
+                    }
+                }
+            }
+            batch.delete_cf(&block_cf, hash.as_bytes());
+            batch.delete_cf(&receipts_cf, hash.as_bytes());
+            batch.delete_cf(&height_cf, Self::height_key(*height));
+        }
+        self.db.write(batch)?;
+        Ok(doomed.len())
+    }
+
+    fn address_transactions(
+        &self,
+        address: Address,
+        before: Option<(u64, u32)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AddressTx>> {
+        let history_cf = self.cf(CF_ADDRESS_TXS)?;
+        // No position is (MAX, MAX): a block never holds 2^32 transactions.
+        let (height, index) = before.unwrap_or((u64::MAX, u32::MAX));
+        let end = Self::address_key(&address, height, index);
+        let mut found = Vec::new();
+        // Seeks to the last key at or before `end`; `end` itself is excluded.
+        for entry in self
+            .db
+            .iterator_cf(&history_cf, IteratorMode::From(&end, Direction::Reverse))
+        {
+            if found.len() == limit {
+                break;
+            }
+            let (key, value) = entry?;
+            if key.len() != 32 {
+                return Err(StorageError::Corrupt("bad address index entry".into()));
+            }
+            if key[..20] != address.0 {
+                break;
+            }
+            if key[..] == end[..] {
+                continue;
+            }
+            found.push(AddressTx {
+                height: u64::from_be_bytes(key[20..28].try_into().expect("8 bytes")),
+                index: u32::from_be_bytes(key[28..].try_into().expect("4 bytes")),
+                tx_hash: Self::decode_hash(&value, "address index entry")?,
+            });
+        }
+        Ok(found)
     }
 
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>> {
@@ -319,6 +483,7 @@ impl Storage for RocksDbStorage {
         batch.put_cf(&height_cf, Self::height_key(height), hash.as_bytes());
         batch.put_cf(&block_cf, hash.as_bytes(), Self::serialize(&block)?);
         batch.put_cf(&receipts_cf, hash.as_bytes(), Self::serialize(&receipts)?);
+        self.index_transactions(&mut batch, &block, hash)?;
         batch.put_cf(
             &metadata_cf,
             KEY_CANONICAL_TIP,
@@ -369,5 +534,11 @@ mod tests {
     fn test_rocksdb_rejects_inconsistent_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         conformance::rejects_inconsistent_snapshot(RocksDbStorage::open(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn test_rocksdb_indexes_and_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        conformance::indexes_and_prunes(RocksDbStorage::open(dir.path()).unwrap());
     }
 }

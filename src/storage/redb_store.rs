@@ -636,6 +636,12 @@ mod tests {
     }
 
     #[test]
+    fn test_redb_indexes_and_prunes() {
+        let (_dir, path) = fresh();
+        conformance::indexes_and_prunes(RedbStorage::open(&path).unwrap());
+    }
+
+    #[test]
     fn test_redb_writes_account_diffs_across_reopen() {
         use crate::crypto::Address;
         let (_dir, path) = fresh();
