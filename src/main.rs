@@ -46,7 +46,7 @@ use nexora::node::{
 use nexora::protocol;
 use nexora::signer::{LocalSigner, Signer};
 use nexora::staking::{staking_address, StakingCall};
-use nexora::storage::{RedbStorage, Storage};
+use nexora::storage::{Backend, RedbStorage, Storage};
 use nexora::types::cluster::ClusterId;
 use nexora::types::validator::ValidatorId;
 use std::net::SocketAddr;
@@ -93,6 +93,12 @@ struct RunArgs {
     /// Where the chain database lives [default: .nexora, or .nexora-dev with --dev].
     #[arg(long)]
     data_dir: Option<PathBuf>,
+
+    /// Storage backend for a new data directory: redb [default] or rocksdb
+    /// (needs a build with --features rocksdb-storage). An existing
+    /// directory keeps the backend it was made with.
+    #[arg(long, value_parser = parse_backend)]
+    storage: Option<Backend>,
 
     /// File holding this node's validator key (32-byte hex seed).
     #[arg(long)]
@@ -888,9 +894,41 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         .data_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(if args.dev { ".nexora-dev" } else { ".nexora" }));
-    let genesis_copy = data_dir.join("genesis.json");
-    let storage = RedbStorage::open(data_dir.join("chain.redb")).map_err(|e| e.to_string())?;
+    let backend = Backend::choose(&data_dir, args.storage)?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+    let path = backend.path(&data_dir);
+    let opened = |e: nexora::storage::StorageError| format!("{}: {e}", path.display());
+    log::info!("storage: {} at {}", backend.name(), path.display());
+    match backend {
+        Backend::Redb => run_on(args, data_dir, RedbStorage::open(&path).map_err(opened)?).await,
+        #[cfg(feature = "rocksdb-storage")]
+        Backend::RocksDb => {
+            let storage = nexora::storage::RocksDbStorage::open(&path).map_err(opened)?;
+            run_on(args, data_dir, storage).await
+        }
+        #[cfg(not(feature = "rocksdb-storage"))]
+        Backend::RocksDb => unreachable!("Backend::choose refuses unavailable backends"),
+    }
+}
 
+fn parse_backend(value: &str) -> Result<Backend, String> {
+    match value {
+        "redb" => Ok(Backend::Redb),
+        "rocksdb" => Ok(Backend::RocksDb),
+        other => Err(format!(
+            "unknown storage '{other}' (expected redb or rocksdb)"
+        )),
+    }
+}
+
+/// Run the node on an opened store.
+async fn run_on<S: Storage + Send + 'static>(
+    args: RunArgs,
+    data_dir: PathBuf,
+    storage: S,
+) -> Result<(), String> {
+    let genesis_copy = data_dir.join("genesis.json");
     let chain = if storage.is_initialized() {
         let mut genesis = GenesisFile::load(&genesis_copy)?;
         let mut offered = None;

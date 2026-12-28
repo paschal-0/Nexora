@@ -29,6 +29,81 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 
+/// A durable backend a node's data directory can hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// `chain.redb`, the default.
+    Redb,
+    /// `chain.rocksdb/`, with the `rocksdb-storage` feature.
+    RocksDb,
+}
+
+impl Backend {
+    /// Where this backend keeps its database in `data_dir`.
+    pub fn path(self, data_dir: &std::path::Path) -> std::path::PathBuf {
+        data_dir.join(match self {
+            Backend::Redb => "chain.redb",
+            Backend::RocksDb => "chain.rocksdb",
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Redb => "redb",
+            Backend::RocksDb => "rocksdb",
+        }
+    }
+
+    /// Whether this build can open the backend.
+    pub fn available(self) -> bool {
+        match self {
+            Backend::Redb => true,
+            Backend::RocksDb => cfg!(feature = "rocksdb-storage"),
+        }
+    }
+
+    /// The backend for `data_dir`: the one it already holds, which
+    /// `requested` must not contradict, or for a new directory `requested`
+    /// (redb when none).
+    pub fn choose(
+        data_dir: &std::path::Path,
+        requested: Option<Backend>,
+    ) -> Result<Backend, String> {
+        let present: Vec<Backend> = [Backend::Redb, Backend::RocksDb]
+            .into_iter()
+            .filter(|backend| backend.path(data_dir).exists())
+            .collect();
+        let backend = match (present.as_slice(), requested) {
+            ([], requested) => requested.unwrap_or(Backend::Redb),
+            ([held], None) => *held,
+            ([held], Some(requested)) if *held == requested => requested,
+            ([held], Some(requested)) => {
+                return Err(format!(
+                    "{} holds a {} chain; it cannot be opened with --storage {}",
+                    data_dir.display(),
+                    held.name(),
+                    requested.name()
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "{} holds both {} and {}; remove the one not in use",
+                    data_dir.display(),
+                    Backend::Redb.path(data_dir).display(),
+                    Backend::RocksDb.path(data_dir).display()
+                ))
+            }
+        };
+        if !backend.available() {
+            return Err(format!(
+                "{} needs RocksDB, which this build lacks; rebuild with --features rocksdb-storage",
+                data_dir.display()
+            ));
+        }
+        Ok(backend)
+    }
+}
+
 /// Chain-level state stored alongside each committed block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChainMetadata {
@@ -703,6 +778,50 @@ pub(crate) mod conformance {
         );
     }
 
+    /// Saved states write only the accounts that changed, and whatever
+    /// was written reads back after reopening; `open` opens the same store
+    /// afresh each time.
+    pub fn account_diffs_survive_reopen<S: Storage>(open: impl Fn() -> S) {
+        let addr = |i: u8| Address([i; 20]);
+        let mut state = WorldState::new();
+        for i in 1..=50u8 {
+            state.set_account(addr(i), Account::new(u128::from(i) * 1_000));
+        }
+        let mut storage = open();
+        storage.save_state(state.clone()).unwrap();
+
+        // Change a few accounts, empty one (which removes it) and add one.
+        state.set_account(addr(3), Account::new(7));
+        state.set_account(addr(4), Account::new(0));
+        state.set_account(addr(99), Account::new(1));
+        storage.save_state(state.clone()).unwrap();
+        drop(storage);
+
+        let mut reopened = open();
+        let loaded = reopened.load_state().unwrap();
+        assert_eq!(loaded.state_root(), state.state_root());
+        assert_eq!(loaded.account_count(), 50);
+        assert!(!loaded.exists(&addr(4)));
+        assert_eq!(loaded.balance_of(&addr(3)), 7);
+
+        // A store opened on existing data diffs against what is on disk.
+        state.set_account(addr(5), Account::new(0));
+        reopened.save_state(state.clone()).unwrap();
+        drop(reopened);
+        let again = open().load_state().unwrap();
+        assert_eq!(again.state_root(), state.state_root());
+        assert_eq!(again.account_count(), 49);
+
+        // A store that never loaded diffs against what is on disk too.
+        let mut fresh = open();
+        state.set_account(addr(6), Account::new(0));
+        fresh.save_state(state.clone()).unwrap();
+        drop(fresh);
+        let last = open().load_state().unwrap();
+        assert_eq!(last.state_root(), state.state_root());
+        assert_eq!(last.account_count(), 48);
+    }
+
     pub fn rejects_inconsistent_snapshot<S: Storage>(mut storage: S) {
         let (block, state, validators, scorer, mut metadata) = snapshot_parts();
         metadata.state_root = Hash::compute(b"wrong");
@@ -741,6 +860,44 @@ mod tests {
     #[test]
     fn test_memory_rejects_inconsistent_snapshot() {
         conformance::rejects_inconsistent_snapshot(InMemoryStorage::new());
+    }
+
+    #[test]
+    fn a_data_directory_keeps_the_backend_it_was_made_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        assert_eq!(Backend::choose(path, None), Ok(Backend::Redb));
+        assert_eq!(
+            Backend::choose(path, Some(Backend::Redb)),
+            Ok(Backend::Redb)
+        );
+        assert_eq!(
+            Backend::choose(path, Some(Backend::RocksDb)).is_ok(),
+            cfg!(feature = "rocksdb-storage")
+        );
+
+        std::fs::write(Backend::Redb.path(path), b"").unwrap();
+        assert_eq!(Backend::choose(path, None), Ok(Backend::Redb));
+        let err = Backend::choose(path, Some(Backend::RocksDb)).unwrap_err();
+        assert!(err.contains("holds a redb chain"), "{err}");
+
+        std::fs::create_dir(Backend::RocksDb.path(path)).unwrap();
+        let err = Backend::choose(path, None).unwrap_err();
+        assert!(err.contains("holds both"), "{err}");
+
+        std::fs::remove_file(Backend::Redb.path(path)).unwrap();
+        let held = Backend::choose(path, None);
+        if cfg!(feature = "rocksdb-storage") {
+            assert_eq!(held, Ok(Backend::RocksDb));
+        } else {
+            let err = held.unwrap_err();
+            assert!(
+                err.contains("rebuild with --features rocksdb-storage"),
+                "{err}"
+            );
+        }
+        let err = Backend::choose(path, Some(Backend::Redb)).unwrap_err();
+        assert!(err.contains("holds a rocksdb chain"), "{err}");
     }
 
     #[test]

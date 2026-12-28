@@ -643,39 +643,8 @@ mod tests {
 
     #[test]
     fn test_redb_writes_account_diffs_across_reopen() {
-        use crate::crypto::Address;
         let (_dir, path) = fresh();
-        let addr = |i: u8| Address([i; 20]);
-
-        let mut state = WorldState::new();
-        for i in 1..=50u8 {
-            state.set_account(addr(i), Account::new(u128::from(i) * 1_000));
-        }
-        let mut storage = RedbStorage::open(&path).unwrap();
-        storage.save_state(state.clone()).unwrap();
-
-        // Change a few accounts, empty one (which removes it) and add one.
-        state.set_account(addr(3), Account::new(7));
-        state.set_account(addr(4), Account::new(0));
-        state.set_account(addr(99), Account::new(1));
-        storage.save_state(state.clone()).unwrap();
-        drop(storage);
-
-        let reopened = RedbStorage::open(&path).unwrap();
-        let loaded = reopened.load_state().unwrap();
-        assert_eq!(loaded.state_root(), state.state_root());
-        assert_eq!(loaded.account_count(), 50);
-        assert!(!loaded.exists(&addr(4)));
-        assert_eq!(loaded.balance_of(&addr(3)), 7);
-
-        // A store opened on existing data diffs against what is on disk.
-        let mut reopened = reopened;
-        state.set_account(addr(5), Account::new(0));
-        reopened.save_state(state.clone()).unwrap();
-        drop(reopened);
-        let again = RedbStorage::open(&path).unwrap().load_state().unwrap();
-        assert_eq!(again.state_root(), state.state_root());
-        assert_eq!(again.account_count(), 49);
+        conformance::account_diffs_survive_reopen(|| RedbStorage::open(&path).unwrap());
     }
 
     #[test]

@@ -10,12 +10,14 @@ use crate::consensus::ActivityScorer;
 use crate::crypto::{Address, Hash};
 use crate::execution::TransactionReceipt;
 use crate::state::WorldState;
+use crate::types::account::Account;
 use crate::types::block::Block;
 use crate::validators::ValidatorSet;
 use rocksdb::{ColumnFamilyDescriptor, Direction, IteratorMode, Options, WriteBatch, DB};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 impl From<rocksdb::Error> for StorageError {
     fn from(value: rocksdb::Error) -> Self {
@@ -27,7 +29,8 @@ const CF_BLOCKS: &str = "blocks";
 const CF_BLOCK_HEIGHTS: &str = "block_heights";
 const CF_METADATA: &str = "metadata";
 const CF_RECEIPTS: &str = "receipts";
-const CF_STATE: &str = "state";
+/// Address → account, one entry per non-empty account.
+const CF_ACCOUNTS: &str = "accounts";
 const CF_VALIDATORS: &str = "validators";
 const CF_SCORER: &str = "activity_scorer";
 /// Transaction hash → block hash ‖ index (u32 BE).
@@ -38,11 +41,22 @@ const KEY_CANONICAL_TIP: &[u8] = b"canonical_tip";
 const KEY_METADATA: &[u8] = b"metadata";
 const KEY_CURRENT: &[u8] = b"current";
 
-/// Durable RocksDB-backed storage.
-#[derive(Debug, Clone)]
+/// Durable RocksDB-backed storage. Cheap to clone: clones share one
+/// database.
+#[derive(Clone)]
 pub struct RocksDbStorage {
     db: Arc<DB>,
     path: PathBuf,
+    /// The state as last committed, to diff the next commit against.
+    committed: Arc<Mutex<Option<WorldState>>>,
+}
+
+impl fmt::Debug for RocksDbStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RocksDbStorage")
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 impl RocksDbStorage {
@@ -56,7 +70,7 @@ impl RocksDbStorage {
             CF_BLOCK_HEIGHTS,
             CF_METADATA,
             CF_RECEIPTS,
-            CF_STATE,
+            CF_ACCOUNTS,
             CF_VALIDATORS,
             CF_SCORER,
             CF_TX_INDEX,
@@ -69,6 +83,7 @@ impl RocksDbStorage {
         Ok(RocksDbStorage {
             db: Arc::new(db),
             path: path.as_ref().to_path_buf(),
+            committed: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -89,6 +104,31 @@ impl RocksDbStorage {
     fn deserialize<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> StorageResult<T> {
         bincode::deserialize(bytes)
             .map_err(|err| StorageError::Corrupt(format!("failed to decode {label}: {err}")))
+    }
+
+    fn remember(&self, state: WorldState) {
+        *self.committed.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    }
+
+    /// Add to `batch` what turns the stored accounts into `state`.
+    fn write_state(&self, batch: &mut WriteBatch, state: &WorldState) -> StorageResult<()> {
+        let committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let base = match committed {
+            Some(base) => base,
+            None => self.load_state()?,
+        };
+        let accounts_cf = self.cf(CF_ACCOUNTS)?;
+        for (address, account) in state.diff(&base) {
+            match account {
+                Some(account) => batch.put_cf(accounts_cf, address.0, Self::serialize(&account)?),
+                None => batch.delete_cf(accounts_cf, address.0),
+            }
+        }
+        Ok(())
     }
 
     fn height_key(height: u64) -> [u8; 8] {
@@ -411,11 +451,29 @@ impl Storage for RocksDbStorage {
     }
 
     fn save_state(&mut self, state: WorldState) -> StorageResult<()> {
-        self.write_current(CF_STATE, &state)
+        let mut batch = WriteBatch::default();
+        self.write_state(&mut batch, &state)?;
+        self.db.write(batch)?;
+        self.remember(state);
+        Ok(())
     }
 
     fn load_state(&self) -> StorageResult<WorldState> {
-        self.read_current(CF_STATE, "world state")
+        let accounts_cf = self.cf(CF_ACCOUNTS)?;
+        let mut accounts = Vec::new();
+        for entry in self.db.iterator_cf(accounts_cf, IteratorMode::Start) {
+            let (key, value) = entry?;
+            let address: [u8; 20] = key[..]
+                .try_into()
+                .map_err(|_| StorageError::Corrupt("bad account key".into()))?;
+            accounts.push((
+                Address(address),
+                Self::deserialize::<Account>(&value, "account")?,
+            ));
+        }
+        let state = WorldState::from_accounts(accounts);
+        self.remember(state.clone());
+        Ok(state)
     }
 
     fn save_validators(&mut self, validators: ValidatorSet) -> StorageResult<()> {
@@ -475,7 +533,6 @@ impl Storage for RocksDbStorage {
         let block_cf = self.cf(CF_BLOCKS)?;
         let receipts_cf = self.cf(CF_RECEIPTS)?;
         let metadata_cf = self.cf(CF_METADATA)?;
-        let state_cf = self.cf(CF_STATE)?;
         let validators_cf = self.cf(CF_VALIDATORS)?;
         let scorer_cf = self.cf(CF_SCORER)?;
 
@@ -490,10 +547,11 @@ impl Storage for RocksDbStorage {
             Self::encode_tip(height, hash),
         );
         batch.put_cf(&metadata_cf, KEY_METADATA, Self::serialize(&metadata)?);
-        batch.put_cf(&state_cf, KEY_CURRENT, Self::serialize(&state)?);
+        self.write_state(&mut batch, &state)?;
         batch.put_cf(&validators_cf, KEY_CURRENT, Self::serialize(&validators)?);
         batch.put_cf(&scorer_cf, KEY_CURRENT, Self::serialize(&scorer)?);
         self.db.write(batch)?;
+        self.remember(state);
         Ok(())
     }
 }
@@ -534,6 +592,12 @@ mod tests {
     fn test_rocksdb_rejects_inconsistent_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         conformance::rejects_inconsistent_snapshot(RocksDbStorage::open(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn test_rocksdb_writes_account_diffs_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        conformance::account_diffs_survive_reopen(|| RocksDbStorage::open(dir.path()).unwrap());
     }
 
     #[test]
