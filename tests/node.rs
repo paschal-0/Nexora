@@ -1792,3 +1792,218 @@ async fn a_light_client_follows_a_node_over_rpc() {
 
     handle.stop().unwrap();
 }
+
+/// Keeps a stream of transfers from the dev faucet going to `accounts`
+/// genesis holders, spread over the whole set.
+struct TransferLoad {
+    faucet: PrivateKey,
+    nonce: u64,
+    next: u64,
+    accounts: u64,
+    per_block: usize,
+}
+
+impl TransferLoad {
+    /// Grow the single-validator `net` to `height`, offering `per_block`
+    /// transfers before each slot.
+    fn grow_to<S: Storage + Send + 'static>(&mut self, net: &mut LocalNet<S>, height: u64) {
+        let chain = net.chain(0);
+        while net.height(0) < height {
+            let slot = {
+                let mut c = chain.lock().unwrap();
+                let gas_price = c.next_base_fee() * 2 + 1;
+                for _ in 0..self.per_block {
+                    let tx = TransactionBuilder::new(self.nonce, ClusterId::AFRICA)
+                        .chain_id(c.config.chain_id.clone())
+                        .to(genesis_holder(self.next % self.accounts))
+                        .value(1)
+                        .gas_price(gas_price)
+                        .sign(&self.faucet);
+                    if c.add_transaction(tx).is_err() {
+                        break; // the pool holds enough of ours for now
+                    }
+                    self.nonce += 1;
+                    self.next += 7_919;
+                }
+                c.config.slot_duration_ms
+            };
+            net.run_for(slot);
+        }
+    }
+}
+
+fn genesis_holder(i: u64) -> Address {
+    let hash = Hash::compute(&i.to_be_bytes());
+    let mut address = [0u8; 20];
+    address.copy_from_slice(&hash.as_bytes()[..20]);
+    Address(address)
+}
+
+/// How long a fresh node takes to join a chain with many accounts from a
+/// snapshot (P7 exit: under 30 minutes): download and verify the snapshot
+/// over real HTTP, restore it into redb, restart on it, then sync the
+/// blocks made since through the driver's sync path, commits verified.
+///
+/// Ignored by default. Run in release, sized by environment variables:
+///
+/// ```text
+/// NEXORA_SYNC_ACCOUNTS=1000000 NEXORA_SYNC_BLOCKS=1000 NEXORA_SYNC_TXS=50 \
+///   cargo test --release --test node -- --ignored --nocapture snapshot_sync_at_scale
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn snapshot_sync_at_scale() {
+    use nexora::genesis::GenesisAccount;
+    use nexora::node::SyncRequest;
+    use std::time::Instant;
+
+    let setting = |name: &str, default: u64| -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let accounts = setting("NEXORA_SYNC_ACCOUNTS", 100_000);
+    let blocks = setting("NEXORA_SYNC_BLOCKS", 1_000);
+    let per_block = setting("NEXORA_SYNC_TXS", 50) as usize;
+    let report = |label: &str, started: Instant, detail: String| {
+        let seconds = started.elapsed().as_secs_f64();
+        println!("{label:<40} {seconds:>9.2} s  {detail}");
+        seconds
+    };
+    println!(
+        "\nsnapshot sync: {accounts} accounts, {blocks} blocks to catch up, \
+         up to {per_block} transfers per block\n"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (config, mut genesis) = dev::genesis(GENESIS_MS).into_parts().unwrap();
+    genesis
+        .accounts
+        .extend((0..accounts).map(|i| GenesisAccount {
+            address: genesis_holder(i),
+            balance: 1_000 + u128::from(i),
+        }));
+
+    // The serving node (not part of the measurement).
+    let started = Instant::now();
+    let storage = RedbStorage::open(dir.path().join("source.redb")).unwrap();
+    let chain = Blockchain::bootstrap(config.clone(), genesis.clone(), storage).unwrap();
+    report("setup: genesis", started, format!("{accounts} accounts"));
+    let mut net = LocalNet::new(vec![driver(shared(chain), Some(dev::validator_key()))]);
+    let mut load = TransferLoad {
+        faucet: dev::faucet_key(),
+        nonce: 0,
+        next: 0,
+        accounts: accounts.max(1),
+        per_block,
+    };
+    let started = Instant::now();
+    load.grow_to(&mut net, 10);
+    report("setup: first 10 blocks", started, String::new());
+
+    let source = net.chain(0);
+    let started = Instant::now();
+    let (height, trusted, snapshot) = {
+        let chain = source.lock().unwrap();
+        (chain.height(), chain.tip().hash(), chain.snapshot())
+    };
+    let encoded = nexora::snapshot::EncodedSnapshot::new(&snapshot);
+    drop(snapshot);
+    report(
+        "server: take and encode the snapshot",
+        started,
+        format!(
+            "height {height}, {:.1} MB, {} chunks",
+            encoded.bytes.len() as f64 / 1e6,
+            encoded.chunk_count()
+        ),
+    );
+    let cache = SnapshotCache::new();
+    cache.insert(encoded);
+
+    let started = Instant::now();
+    load.grow_to(&mut net, height + blocks);
+    let tip = net.height(0);
+    let included = load.nonce;
+    report(
+        "setup: blocks made since the snapshot",
+        started,
+        format!("tip {tip}, {included} transfers offered in all"),
+    );
+
+    let (handle, addr) = rpc::start("127.0.0.1:0".parse().unwrap(), source.clone(), None, cache)
+        .await
+        .unwrap();
+    let client = RpcClient::new(&format!("http://{addr}")).unwrap();
+
+    // ── The fresh node ──────────────────────────────────────────────────
+    let started = Instant::now();
+    let fetched = snapshots::fetch(&client, &config.chain_id, height, trusted)
+        .await
+        .unwrap();
+    let fetch = report(
+        "fresh: download, decode, verify",
+        started,
+        "over HTTP on loopback".to_string(),
+    );
+    handle.stop().unwrap();
+
+    let observer_path = dir.path().join("observer.redb");
+    let started = Instant::now();
+    let restored = Blockchain::restore(
+        config.clone(),
+        genesis,
+        RedbStorage::open(&observer_path).unwrap(),
+        fetched,
+        trusted,
+    )
+    .unwrap();
+    let restore = report("fresh: restore into redb", started, String::new());
+    drop(restored);
+
+    let started = Instant::now();
+    let reopened = Blockchain::open(config, RedbStorage::open(&observer_path).unwrap()).unwrap();
+    let reopen = report(
+        "fresh: restart on the restored store",
+        started,
+        String::new(),
+    );
+    assert_eq!(reopened.height(), height);
+
+    let observer = shared(reopened);
+    let mut syncing = driver(observer.clone(), None);
+    let started = Instant::now();
+    loop {
+        let from = observer.lock().unwrap().height() + 1;
+        if from > tip {
+            break;
+        }
+        let response = net.nodes[0].handle_sync_request(&SyncRequest {
+            from_height: from,
+            max_blocks: u32::MAX,
+        });
+        syncing.handle_sync_response(net.now, response);
+        assert!(
+            observer.lock().unwrap().height() >= from,
+            "sync stalled at {from}"
+        );
+    }
+    let catch_up = report(
+        "fresh: sync the blocks since",
+        started,
+        format!(
+            "{} blocks, {:.0} blocks/s",
+            tip - height,
+            (tip - height) as f64 / started.elapsed().as_secs_f64()
+        ),
+    );
+
+    let root = |chain: &SharedChain<RedbStorage>| chain.lock().unwrap().state.state_root();
+    assert_eq!(root(&observer), root(&source));
+    println!(
+        "\nfresh node joined in {:.1} s (download {fetch:.1} + restore {restore:.1} \
+         + sync {catch_up:.1}); a restart on it takes {reopen:.1} s\n",
+        fetch + restore + catch_up
+    );
+}
