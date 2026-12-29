@@ -64,6 +64,10 @@ jobs:
   rocksdb:
     name: Test (RocksDB storage)
     runs-on: ubuntu-latest
+    env:
+      # RocksDB 8.10 uses uint64_t and friends without including <cstdint>,
+      # which GCC 13 and later no longer pull in through other headers.
+      CXXFLAGS: -include cstdint
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

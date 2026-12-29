@@ -1,6 +1,7 @@
 //! Node-level tests: the consensus driver on real chains, multi-validator
-//! networks over an in-memory network, restart durability on redb, block
-//! sync, and the JSON-RPC API over real HTTP.
+//! networks over an in-memory network, restart durability on redb (and on
+//! RocksDB with `--features rocksdb-storage`), block sync, and the JSON-RPC
+//! API over real HTTP.
 
 use jsonrpsee::core::client::ClientT;
 use jsonrpsee::http_client::HttpClientBuilder;
@@ -34,8 +35,17 @@ use std::sync::{Arc, Mutex};
 const GENESIS_MS: u64 = 1_700_000_000_000;
 
 fn dev_chain(path: &Path) -> Blockchain<RedbStorage> {
+    dev_chain_on(RedbStorage::open(path).unwrap())
+}
+
+fn dev_chain_on<S: Storage>(storage: S) -> Blockchain<S> {
     let (config, genesis) = dev::genesis(GENESIS_MS).into_parts().unwrap();
-    Blockchain::bootstrap(config, genesis, RedbStorage::open(path).unwrap()).unwrap()
+    Blockchain::bootstrap(config, genesis, storage).unwrap()
+}
+
+#[cfg(feature = "rocksdb-storage")]
+fn open_rocksdb(path: &Path) -> nexora::storage::RocksDbStorage {
+    nexora::storage::RocksDbStorage::open(path).unwrap()
 }
 
 fn shared<S: Storage>(chain: Blockchain<S>) -> SharedChain<S> {
@@ -295,15 +305,27 @@ fn dev_node_finalizes_on_its_own_at_the_block_time() {
 fn dev_node_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chain.redb");
+    survives_restart(|| RedbStorage::open(&path).unwrap());
+}
+
+#[cfg(feature = "rocksdb-storage")]
+#[test]
+fn dev_node_survives_restart_on_rocksdb() {
+    let dir = tempfile::tempdir().unwrap();
+    survives_restart(|| open_rocksdb(dir.path()));
+}
+
+/// `open` opens the same store afresh each time.
+fn survives_restart<S: Storage + Send + 'static>(open: impl Fn() -> S) {
     let (tip_hash, now) = {
-        let chain = shared(dev_chain(&path));
+        let chain = shared(dev_chain_on(open()));
         let mut net = LocalNet::new(vec![driver(chain, Some(dev::validator_key()))]);
         net.run_for(5_000);
         let hash = net.chain(0).lock().unwrap().tip().hash();
         (hash, net.now)
     };
 
-    let reopened = Blockchain::open(ChainConfig::dev(), RedbStorage::open(&path).unwrap()).unwrap();
+    let reopened = Blockchain::open(ChainConfig::dev(), open()).unwrap();
     let height = reopened.height();
     assert!(height >= 9);
     assert_eq!(reopened.tip().hash(), tip_hash);
@@ -318,7 +340,7 @@ fn dev_node_survives_restart() {
     // Restarted with a clock behind the chain (e.g. badly set): it must not
     // stall on its own decided blocks.
     drop(net);
-    let reopened = Blockchain::open(ChainConfig::dev(), RedbStorage::open(&path).unwrap()).unwrap();
+    let reopened = Blockchain::open(ChainConfig::dev(), open()).unwrap();
     let height = reopened.height();
     let restarted = driver(shared(reopened), Some(dev::validator_key()));
     let mut net = LocalNet::starting_at(vec![restarted], GENESIS_MS + 1);
@@ -876,9 +898,21 @@ fn sync_passes_over_peers_that_pruned_what_we_need() {
 fn a_pruned_chain_reopens_and_continues() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("chain.redb");
+    pruned_chain_reopens(|| RedbStorage::open(&path).unwrap());
+}
+
+#[cfg(feature = "rocksdb-storage")]
+#[test]
+fn a_pruned_chain_reopens_and_continues_on_rocksdb() {
+    let dir = tempfile::tempdir().unwrap();
+    pruned_chain_reopens(|| open_rocksdb(dir.path()));
+}
+
+/// `open` opens the same store afresh each time.
+fn pruned_chain_reopens<S: Storage + Send + 'static>(open: impl Fn() -> S) {
     let faucet = dev::faucet_key();
     let to = Address::from_public_key(&PrivateKey::from_bytes(&[9; 32]).public_key());
-    let transfer = |chain: &SharedChain<RedbStorage>, nonce| {
+    let transfer = |chain: &SharedChain<S>, nonce| {
         let mut chain = chain.lock().unwrap();
         let tx = TransactionBuilder::new(nonce, ClusterId::AFRICA)
             .chain_id(chain.config.chain_id.clone())
@@ -889,7 +923,7 @@ fn a_pruned_chain_reopens_and_continues() {
     };
 
     let (old_tx, new_tx, height, now) = {
-        let chain = shared(dev_chain(&path));
+        let chain = shared(dev_chain_on(open()));
         let mut net = LocalNet::new(vec![driver(chain.clone(), Some(dev::validator_key()))]);
         let old_tx = transfer(&chain, 0);
         net.run_for(5_000);
@@ -910,7 +944,7 @@ fn a_pruned_chain_reopens_and_continues() {
         (old_tx, new_tx, c.height(), net.now)
     };
 
-    let reopened = Blockchain::open(ChainConfig::dev(), RedbStorage::open(&path).unwrap()).unwrap();
+    let reopened = Blockchain::open(ChainConfig::dev(), open()).unwrap();
     assert_eq!(reopened.height(), height);
     assert_eq!(reopened.earliest_block().unwrap(), Some(height - 4));
     assert!(reopened.transaction_by_hash(old_tx).unwrap().is_none());
