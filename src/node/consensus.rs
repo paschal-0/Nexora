@@ -852,15 +852,10 @@ where
         let height = block.header.height;
         let txs = block.transactions.len();
         let round = commit.round;
-        // `apply_block` checks the parent commit inside `block`; the block's
-        // own commit is checked by `record_commit`. A block whose commit
-        // fails is still the valid next block, but we only take it decided.
-        if let Err(err) =
-            crate::consensus::verify_commit(&commit, &chain.config.chain_id, &chain.validators)
-        {
-            log::warn!("refusing block {height}: bad commit: {err}");
-            return false;
-        }
+        // `apply_committed_block` checks the parent commit inside `block`
+        // and the block's own commit, and stores both in one write. A block
+        // whose commit fails is still the valid next block, but we only take
+        // it decided.
         // Fully validated, but not against our clock: a block with a quorum
         // commit is decided, and refusing it because our clock disagrees
         // would stall us for good. Clock drift is checked when voting
@@ -878,18 +873,14 @@ where
             parent_timestamp_ms: chain.tip().header.timestamp,
             live,
         };
-        if let Err(err) = chain.apply_block(block) {
-            log::warn!("refusing block {height}: {err}");
-            return false;
-        }
         let seen = self.me.map(|me| Observation::Finalized {
             height: commit.height,
             round: commit.round,
             block_hash: commit.block_hash,
             signed_by_us: commit.signatures.iter().any(|s| s.validator == me),
         });
-        if let Err(err) = chain.record_commit(commit) {
-            log::error!("block {height} applied but its commit was refused: {err}");
+        if let Err(err) = chain.apply_committed_block(block, commit) {
+            log::warn!("refusing block {height}: {err}");
             return false;
         }
         drop(chain);

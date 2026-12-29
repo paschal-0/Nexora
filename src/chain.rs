@@ -1004,15 +1004,41 @@ impl<S: Storage> Blockchain<S> {
     }
 
     pub fn apply_block(&mut self, block: Block) -> Result<(), String> {
+        self.apply(block, None)
+    }
+
+    /// Apply `block` together with the BFT `commit` that decided it, in one
+    /// durable write: the same result as [`Self::apply_block`] followed by
+    /// [`Self::record_commit`], at half the disk syncs. Nothing changes if
+    /// either the block or the commit is refused.
+    pub fn apply_committed_block(
+        &mut self,
+        block: Block,
+        commit: CommitInfo,
+    ) -> Result<(), String> {
+        if commit.height != block.header.height || commit.block_hash != block.hash() {
+            return Err("Commit is not for this block".to_string());
+        }
+        self.apply(block, Some(commit))
+    }
+
+    fn apply(&mut self, block: Block, commit: Option<CommitInfo>) -> Result<(), String> {
+        // The block's voters are the set as it stood before the block, the
+        // same set `record_commit` would check against once it is the tip.
+        let tip_voters = self.validators.clone();
+        if let Some(commit) = &commit {
+            verify_commit(commit, &self.config.chain_id, &tip_voters)?;
+        }
         let ValidatedBlock { execution, beacon } = self.check_block(&block)?;
         let height = block.header.height;
-        let finalized_height = if block.last_commit.is_some() {
+        let finalized_height = if commit.is_some() {
+            height
+        } else if block.last_commit.is_some() {
             height - 1
         } else {
             self.finalized_height
         };
         let total_burned = self.total_burned + execution.burned;
-        let tip_voters = self.validators.clone();
 
         // Persist first, so a storage failure leaves memory untouched.
         let metadata = ChainMetadata {
@@ -1023,7 +1049,7 @@ impl<S: Storage> Blockchain<S> {
             beacon: beacon.clone(),
             total_burned,
             finalized_height,
-            tip_commit: None,
+            tip_commit: commit.clone(),
             tip_voters: tip_voters.clone(),
         };
         self.storage
@@ -1044,7 +1070,7 @@ impl<S: Storage> Blockchain<S> {
         self.beacon = beacon;
         self.total_burned = total_burned;
         self.finalized_height = finalized_height;
-        self.tip_commit = None;
+        self.tip_commit = commit;
         for tx in &block.transactions {
             self.mempool.remove(&tx.hash());
         }
@@ -1648,6 +1674,35 @@ mod tests {
             self.chain.record_commit(commit.unwrap()).unwrap();
         }
 
+        /// Every online validator's precommit for `block`, which is not
+        /// applied yet: signed by the set that will vote on it.
+        fn commit_for(&self, block: &Block) -> CommitInfo {
+            let chain_id = self.chain.config.chain_id.clone();
+            let height = block.header.height;
+            let voters = self.chain.validators.clone();
+            let mut round = FinalityRound::new(chain_id.clone(), height, 0, &voters);
+            let mut commit = None;
+            for validator in &self.validators {
+                let id = ValidatorId::of(&validator.public_key());
+                if self.offline.contains(&id) || !voters.get(&id).is_some_and(|v| v.is_eligible()) {
+                    continue;
+                }
+                let vote = Vote::sign(
+                    validator,
+                    &chain_id,
+                    VoteType::Precommit,
+                    height,
+                    0,
+                    block.hash(),
+                    5,
+                );
+                if let Some(c) = round.submit_vote(vote).unwrap() {
+                    commit = Some(c);
+                }
+            }
+            commit.unwrap()
+        }
+
         fn produce(&self, slot: u64) -> Block {
             self.chain
                 .produce_next_block(self.producer_key(slot), self.chain.slot_start(slot))
@@ -1889,6 +1944,70 @@ mod tests {
         };
         assert!(net.chain.record_commit(commit).is_err());
         assert_eq!(net.chain.finalized_height(), 0);
+    }
+
+    #[test]
+    fn test_committed_block_lands_in_one_write() {
+        // Two identical chains: one takes the block and then its commit,
+        // the other takes both at once. They must end in the same place.
+        let mut apart = Net::single();
+        let mut together = Net::single();
+        let recipient = addr_of(&key(9));
+        apart.transfer(0, ClusterId::AFRICA, recipient, 10);
+        together.transfer(0, ClusterId::AFRICA, recipient, 10);
+
+        let block = apart.advance(1);
+        apart.finalize_tip();
+        assert_eq!(together.produce(1).hash(), block.hash());
+        let commit = together.commit_for(&block);
+        together
+            .chain
+            .apply_committed_block(block.clone(), commit)
+            .unwrap();
+
+        assert_eq!(together.chain.finalized_height(), 1);
+        assert_eq!(together.chain.tip_commit(), apart.chain.tip_commit());
+        assert_eq!(together.chain.metadata(), apart.chain.metadata());
+        let reopened = Blockchain::open(
+            together.chain.config.clone(),
+            together.chain.storage().clone(),
+        )
+        .unwrap();
+        assert_eq!(reopened.metadata(), apart.chain.metadata());
+        assert_eq!(reopened.state.state_root(), apart.chain.state.state_root());
+
+        // The tip is final, so the next block builds on it with no
+        // separate `record_commit`.
+        assert!(together.chain.tip_commit().is_some());
+        together.advance(2);
+        assert_eq!(together.chain.height(), 2);
+    }
+
+    #[test]
+    fn test_committed_block_refuses_a_bad_commit_untouched() {
+        let mut net = Net::single();
+        let block = net.produce(1);
+        let good = net.commit_for(&block);
+
+        let mut forged = good.clone();
+        forged.signatures[0].signature = Signature::zero();
+        assert!(net
+            .chain
+            .apply_committed_block(block.clone(), forged)
+            .is_err());
+
+        let mut elsewhere = good.clone();
+        elsewhere.block_hash = Hash::compute(b"another block");
+        assert!(net
+            .chain
+            .apply_committed_block(block.clone(), elsewhere)
+            .unwrap_err()
+            .contains("not for this block"));
+
+        assert_eq!(net.chain.height(), 0);
+        assert!(net.chain.storage().get_block_by_height(1).unwrap().is_none());
+        net.chain.apply_committed_block(block, good).unwrap();
+        assert_eq!(net.chain.finalized_height(), 1);
     }
 
     #[test]
