@@ -198,6 +198,7 @@ impl<S: Storage> Blockchain<S> {
                 metadata,
             )
             .map_err(|err| err.to_string())?;
+        let state = storage.committed_state(state);
 
         Ok(Blockchain {
             mempool: Mempool::new(config.max_txs_per_block * 10),
@@ -278,6 +279,7 @@ impl<S: Storage> Blockchain<S> {
                 metadata,
             )
             .map_err(|err| err.to_string())?;
+        let state = storage.committed_state(state);
 
         Ok(Blockchain {
             mempool: Mempool::new(config.max_txs_per_block * 10),
@@ -1063,7 +1065,7 @@ impl<S: Storage> Blockchain<S> {
             )
             .map_err(|err| err.to_string())?;
 
-        self.state = execution.state;
+        self.state = self.storage.committed_state(execution.state);
         self.scorer = execution.scorer;
         self.validators = execution.validators;
         self.tip_voters = tip_voters;
@@ -2005,7 +2007,12 @@ mod tests {
             .contains("not for this block"));
 
         assert_eq!(net.chain.height(), 0);
-        assert!(net.chain.storage().get_block_by_height(1).unwrap().is_none());
+        assert!(net
+            .chain
+            .storage()
+            .get_block_by_height(1)
+            .unwrap()
+            .is_none());
         net.chain.apply_committed_block(block, good).unwrap();
         assert_eq!(net.chain.finalized_height(), 1);
     }

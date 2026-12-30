@@ -2,15 +2,27 @@
 //!
 //! Each account sits at `state_key(address)` with value hash
 //! `H(address, account.state_hash())`; the state root is the tree's root. An
-//! update costs O(log n) hashing, and cloning the state is O(1) (the tree is
-//! persistent), so executing a block on a copy, keeping snapshots, and
-//! persisting only what changed ([`WorldState::diff`]) are all cheap.
+//! update costs O(log n) hashing, and cloning the state is O(1), so
+//! executing a block on a copy, keeping snapshots, and persisting only what
+//! changed are all cheap.
+//!
+//! A state is held one of two ways, with the same roots and proofs:
+//!
+//! - **in memory**: the whole tree (genesis, snapshots, tests, and
+//!   [`crate::storage::InMemoryStorage`]);
+//! - **on disk** ([`disk`]): the accounts stay in a durable store, and memory
+//!   holds a fixed-size top of the tree plus the changes since the last
+//!   commit. Durable stores hand these out, so a node's memory does not grow
+//!   with the number of accounts.
+
+pub mod disk;
 
 use crate::crypto::{Address, Hash};
 use crate::encoding::{domain, Encoder};
 use crate::smt::{Smt, SmtProof};
 use crate::types::account::Account;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
 
 /// Where `address` lives in the state tree.
 pub fn state_key(address: &Address) -> Hash {
@@ -27,15 +39,59 @@ pub fn account_leaf_hash(address: &Address, account: &Account) -> Hash {
 }
 
 /// The world state.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct WorldState {
-    tree: Smt<(Address, Account)>,
+    repr: Repr,
+}
+
+#[derive(Clone)]
+enum Repr {
+    Memory(Smt<(Address, Account)>),
+    Disk(disk::DiskState),
+}
+
+impl Default for WorldState {
+    fn default() -> Self {
+        WorldState {
+            repr: Repr::Memory(Smt::new()),
+        }
+    }
+}
+
+impl fmt::Debug for WorldState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorldState")
+            .field("on_disk", &self.as_disk().is_some())
+            .field("accounts", &self.account_count())
+            .field("root", &self.state_root())
+            .finish()
+    }
 }
 
 impl WorldState {
     /// Create an empty world state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn from_disk(state: disk::DiskState) -> Self {
+        WorldState {
+            repr: Repr::Disk(state),
+        }
+    }
+
+    pub(crate) fn as_disk(&self) -> Option<&disk::DiskState> {
+        match &self.repr {
+            Repr::Disk(state) => Some(state),
+            Repr::Memory(_) => None,
+        }
+    }
+
+    pub(crate) fn as_memory(&self) -> Option<&Smt<(Address, Account)>> {
+        match &self.repr {
+            Repr::Memory(tree) => Some(tree),
+            Repr::Disk(_) => None,
+        }
     }
 
     /// Create a world state with pre-funded genesis accounts.
@@ -47,7 +103,7 @@ impl WorldState {
         state
     }
 
-    /// Build a state from a list of accounts (e.g. loaded from disk).
+    /// Build an in-memory state from a list of accounts.
     pub fn from_accounts(accounts: impl IntoIterator<Item = (Address, Account)>) -> Self {
         // Empty accounts are not stored; a later entry for an address
         // replaces an earlier one, as with repeated `set_account`.
@@ -64,26 +120,35 @@ impl WorldState {
             })
             .collect();
         WorldState {
-            tree: Smt::from_entries(entries),
+            repr: Repr::Memory(Smt::from_entries(entries)),
         }
     }
 
     /// Get an account by address (returns empty account if not found).
     pub fn get_account(&self, address: &Address) -> Account {
-        self.tree
-            .get(&state_key(address))
-            .map(|(_, account)| account.clone())
-            .unwrap_or_else(Account::empty)
+        let key = state_key(address);
+        match &self.repr {
+            Repr::Memory(tree) => tree.get(&key).map(|(_, account)| account.clone()),
+            Repr::Disk(state) => state.get(&key).map(|(_, account)| account),
+        }
+        .unwrap_or_else(Account::empty)
     }
 
     /// Set an account state. Removes the account if it's empty.
     pub fn set_account(&mut self, address: Address, account: Account) {
         let key = state_key(&address);
-        if account.is_empty() {
-            self.tree.remove(&key);
-        } else {
-            let value_hash = account_leaf_hash(&address, &account);
-            self.tree.insert(key, (address, account), value_hash);
+        match &mut self.repr {
+            Repr::Memory(tree) => {
+                if account.is_empty() {
+                    tree.remove(&key);
+                } else {
+                    let value_hash = account_leaf_hash(&address, &account);
+                    tree.insert(key, (address, account), value_hash);
+                }
+            }
+            Repr::Disk(state) => {
+                state.set(key, (!account.is_empty()).then_some((address, account)));
+            }
         }
     }
 
@@ -99,50 +164,78 @@ impl WorldState {
 
     /// The state root: the root of the account tree (`ZERO` when empty).
     pub fn state_root(&self) -> Hash {
-        self.tree.root()
+        match &self.repr {
+            Repr::Memory(tree) => tree.root(),
+            Repr::Disk(state) => state.root(),
+        }
     }
 
     /// A proof of `address`'s account (or its absence) against the root.
     pub fn proof(&self, address: &Address) -> SmtProof {
-        self.tree.proof(&state_key(address))
+        let key = state_key(address);
+        match &self.repr {
+            Repr::Memory(tree) => tree.proof(&key),
+            Repr::Disk(state) => state.proof(&key),
+        }
     }
 
     /// Total number of accounts in the state.
     pub fn account_count(&self) -> usize {
-        self.tree.len()
+        match &self.repr {
+            Repr::Memory(tree) => tree.len(),
+            Repr::Disk(state) => state.count(),
+        }
     }
 
     /// Check whether an address exists in the state.
     pub fn exists(&self, address: &Address) -> bool {
-        self.tree.get(&state_key(address)).is_some()
+        !self.get_account(address).is_empty()
     }
 
-    /// Every non-empty account, sorted by address.
+    /// Every non-empty account, sorted by address. On disk this reads them
+    /// all.
     pub fn accounts(&self) -> Vec<(Address, Account)> {
-        let mut accounts: Vec<(Address, Account)> = self
-            .tree
-            .entries()
-            .into_iter()
-            .map(|(_, (address, account))| (*address, account.clone()))
-            .collect();
+        let mut accounts: Vec<(Address, Account)> = match &self.repr {
+            Repr::Memory(tree) => tree
+                .entries()
+                .into_iter()
+                .map(|(_, (address, account))| (*address, account.clone()))
+                .collect(),
+            Repr::Disk(state) => state.entries().into_iter().map(|(_, e)| e).collect(),
+        };
         accounts.sort_by_key(|(address, _)| address.0);
         accounts
     }
 
     /// Accounts that differ from `old`: the new account, or `None` if it was
-    /// removed. Costs time proportional to the changes, not the state.
+    /// removed. Between in-memory states this costs time proportional to
+    /// the changes; otherwise it compares every account.
     pub fn diff(&self, old: &WorldState) -> Vec<(Address, Option<Account>)> {
-        self.tree
-            .diff(&old.tree)
-            .into_iter()
-            .map(|(key, value)| match value {
-                Some((address, account)) => (*address, Some(account.clone())),
-                None => {
-                    let (address, _) = old.tree.get(&key).expect("removed key was in old");
-                    (*address, None)
-                }
-            })
-            .collect()
+        if let (Repr::Memory(new), Repr::Memory(old)) = (&self.repr, &old.repr) {
+            return new
+                .diff(old)
+                .into_iter()
+                .map(|(key, value)| match value {
+                    Some((address, account)) => (*address, Some(account.clone())),
+                    None => {
+                        let (address, _) = old.get(&key).expect("removed key was in old");
+                        (*address, None)
+                    }
+                })
+                .collect();
+        }
+        let before: std::collections::BTreeMap<Address, Account> =
+            old.accounts().into_iter().collect();
+        let mut after: std::collections::BTreeMap<Address, Account> =
+            self.accounts().into_iter().collect();
+        let mut changes: Vec<(Address, Option<Account>)> = before
+            .keys()
+            .filter(|address| !after.contains_key(address))
+            .map(|address| (*address, None))
+            .collect();
+        after.retain(|address, account| before.get(address) != Some(account));
+        changes.extend(after.into_iter().map(|(a, account)| (a, Some(account))));
+        changes
     }
 }
 
@@ -150,7 +243,7 @@ impl WorldState {
 /// commit to.
 impl PartialEq for WorldState {
     fn eq(&self, other: &Self) -> bool {
-        self.tree.len() == other.tree.len() && self.state_root() == other.state_root()
+        self.account_count() == other.account_count() && self.state_root() == other.state_root()
     }
 }
 

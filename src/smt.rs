@@ -25,7 +25,7 @@ use crate::crypto::Hash;
 use crate::encoding::{domain, Encoder};
 use std::sync::Arc;
 
-fn bit(key: &Hash, depth: usize) -> bool {
+pub(crate) fn bit(key: &Hash, depth: usize) -> bool {
     (key.0[depth / 8] >> (7 - depth % 8)) & 1 == 1
 }
 
@@ -35,7 +35,7 @@ pub fn leaf_hash(key: &Hash, value_hash: &Hash) -> Hash {
     e.digest()
 }
 
-fn branch_hash(left: &Hash, right: &Hash) -> Hash {
+pub(crate) fn branch_hash(left: &Hash, right: &Hash) -> Hash {
     let mut e = Encoder::new(domain::SMT_BRANCH);
     e.hash(left).hash(right);
     e.digest()
@@ -361,6 +361,13 @@ impl<V: Clone> Smt<V> {
                 Self::collect(right, f);
             }
         }
+    }
+
+    /// Visit every entry in key order: key, value and value hash.
+    pub fn for_each(&self, f: &mut dyn FnMut(&Hash, &V, &Hash)) {
+        Self::collect_refs(&self.root, &mut |key, value, value_hash| {
+            f(&key, value, &value_hash)
+        });
     }
 
     fn collect_refs<'a>(link: &'a Link<V>, f: &mut dyn FnMut(Hash, &'a V, Hash)) {

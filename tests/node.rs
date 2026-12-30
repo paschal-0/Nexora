@@ -308,6 +308,50 @@ fn dev_node_survives_restart() {
     survives_restart(|| RedbStorage::open(&path).unwrap());
 }
 
+/// On a durable store the state is read from disk. A snapshot taken at
+/// one height still encodes that height after later blocks overwrite the
+/// accounts it holds, as the snapshotter encodes off the chain lock.
+#[test]
+fn a_snapshot_of_disk_state_outlives_later_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chain.redb");
+    let chain = shared(dev_chain_on(RedbStorage::open(&path).unwrap()));
+    let mut net = LocalNet::new(vec![driver(chain, Some(dev::validator_key()))]);
+    let mut load = TransferLoad {
+        faucet: dev::faucet_key(),
+        nonce: 0,
+        next: 0,
+        accounts: 20,
+        per_block: 5,
+    };
+    load.grow_to(&mut net, 4);
+    let snapshot = net.chain(0).lock().unwrap().snapshot();
+    let taken_at = snapshot.height();
+
+    load.grow_to(&mut net, taken_at + 6);
+    let (later_root, trusted) = {
+        let shared = net.chain(0);
+        let chain = shared.lock().unwrap();
+        let block = chain
+            .storage()
+            .get_block_by_height(taken_at)
+            .unwrap()
+            .unwrap();
+        (chain.tip().header.state_root, block.hash())
+    };
+    assert_ne!(
+        later_root, snapshot.block.header.state_root,
+        "the state moved on"
+    );
+
+    let encoded = nexora::snapshot::EncodedSnapshot::new(&snapshot);
+    let decoded = nexora::snapshot::Snapshot::decode(&encoded.bytes).unwrap();
+    decoded
+        .verify(&ChainConfig::dev().chain_id, trusted)
+        .unwrap();
+    assert_eq!(decoded.state.accounts(), snapshot.state.accounts());
+}
+
 #[cfg(feature = "rocksdb-storage")]
 #[test]
 fn dev_node_survives_restart_on_rocksdb() {

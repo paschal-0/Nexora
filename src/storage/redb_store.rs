@@ -9,14 +9,17 @@
 //! | `blocks`        | block hash     | bincode `Block`          |
 //! | `block_heights` | height (`u64`) | block hash               |
 //! | `receipts`      | block hash     | bincode `Vec<Receipt>`   |
-//! | `accounts`      | address        | bincode `Account`        |
+//! | `state_accounts`| state key      | bincode `(Address, Account)` |
+//! | `state_buckets` | bucket (`u16`) | bincode bucket summary   |
 //! | `tx_index`      | tx hash        | block hash ‖ index (u32) |
 //! | `address_txs`   | address ‖ height (u64) ‖ index (u32), big-endian | tx hash |
 //! | `singletons`    | name           | tip, metadata, validators, … |
 //!
-//! Accounts get a table of their own so that a block writes only the
-//! accounts it changed: the store remembers the state it last committed
-//! (an O(1) clone of the persistent tree) and diffs against it.
+//! The world state stays on disk ([`crate::state::disk`]): accounts are
+//! keyed by state key so a bucket of them is one range read, and a block
+//! writes only the accounts it changed and their buckets' summaries. Stores
+//! from before keyed accounts by address in an `accounts` table; opening one
+//! moves them over.
 //!
 //! bincode is fine here: this is local storage, never hashed by consensus.
 
@@ -27,6 +30,7 @@ use crate::consensus::ActivityScorer;
 use crate::crypto::Address;
 use crate::crypto::Hash;
 use crate::execution::TransactionReceipt;
+use crate::state::disk::{bucket_range, AccountSource, Entry, Plan, StateStore, Summary};
 use crate::state::WorldState;
 use crate::types::account::Account;
 use crate::types::block::Block;
@@ -41,7 +45,10 @@ const BLOCKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("blocks");
 const HEIGHTS: TableDefinition<u64, &[u8]> = TableDefinition::new("block_heights");
 const RECEIPTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("receipts");
 const SINGLETONS: TableDefinition<&str, &[u8]> = TableDefinition::new("singletons");
-const ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
+const STATE_ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("state_accounts");
+const STATE_BUCKETS: TableDefinition<u16, &[u8]> = TableDefinition::new("state_buckets");
+/// Address → account, as stores kept accounts before; moved on open.
+const LEGACY_ACCOUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("accounts");
 const TX_INDEX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tx_index");
 const ADDRESS_TXS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("address_txs");
 
@@ -69,8 +76,70 @@ fn db_err(err: impl fmt::Display) -> StorageError {
 pub struct RedbStorage {
     db: Arc<Database>,
     path: PathBuf,
-    /// The state as last committed, to diff the next commit against.
-    committed: Arc<std::sync::Mutex<Option<WorldState>>>,
+    /// The committed world state, read from disk.
+    state: Arc<StateStore>,
+}
+
+/// Reads committed accounts for [`StateStore`], one read transaction a call.
+struct RedbAccounts {
+    db: Arc<Database>,
+}
+
+fn decode_entry(bytes: &[u8]) -> StorageResult<Entry> {
+    bincode::deserialize(bytes).map_err(|err| StorageError::Corrupt(format!("bad account: {err}")))
+}
+
+fn decode_key(bytes: &[u8]) -> StorageResult<Hash> {
+    Ok(Hash(bytes.try_into().map_err(|_| {
+        StorageError::Corrupt("bad state key".into())
+    })?))
+}
+
+impl AccountSource for RedbAccounts {
+    fn account(&self, key: &Hash) -> StorageResult<Option<Entry>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(STATE_ACCOUNTS).map_err(db_err)?;
+        let found = table.get(key.as_bytes().as_slice()).map_err(db_err)?;
+        found.map(|v| decode_entry(v.value())).transpose()
+    }
+
+    fn bucket(&self, bucket: u16) -> StorageResult<Vec<(Hash, Entry)>> {
+        let (low, high) = bucket_range(bucket);
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(STATE_ACCOUNTS).map_err(db_err)?;
+        let mut found = Vec::new();
+        for entry in table
+            .range(low.as_bytes().as_slice()..=high.as_bytes().as_slice())
+            .map_err(db_err)?
+        {
+            let (key, value) = entry.map_err(db_err)?;
+            found.push((decode_key(key.value())?, decode_entry(value.value())?));
+        }
+        Ok(found)
+    }
+
+    fn for_each(&self, f: &mut dyn FnMut(Hash, Entry)) -> StorageResult<()> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(STATE_ACCOUNTS).map_err(db_err)?;
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            f(decode_key(key.value())?, decode_entry(value.value())?);
+        }
+        Ok(())
+    }
+
+    fn summaries(&self) -> StorageResult<Vec<(u16, Summary)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(STATE_BUCKETS).map_err(db_err)?;
+        let mut found = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (bucket, value) = entry.map_err(db_err)?;
+            let summary = bincode::deserialize(value.value())
+                .map_err(|err| StorageError::Corrupt(format!("bad bucket summary: {err}")))?;
+            found.push((bucket.value(), summary));
+        }
+        Ok(found)
+    }
 }
 
 impl fmt::Debug for RedbStorage {
@@ -98,41 +167,61 @@ impl RedbStorage {
         txn.open_table(HEIGHTS).map_err(db_err)?;
         txn.open_table(RECEIPTS).map_err(db_err)?;
         txn.open_table(SINGLETONS).map_err(db_err)?;
-        txn.open_table(ACCOUNTS).map_err(db_err)?;
+        txn.open_table(STATE_ACCOUNTS).map_err(db_err)?;
+        txn.open_table(STATE_BUCKETS).map_err(db_err)?;
         txn.open_table(TX_INDEX).map_err(db_err)?;
         txn.open_table(ADDRESS_TXS).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
 
-        Ok(RedbStorage {
-            db: Arc::new(db),
-            path,
-            committed: Arc::new(std::sync::Mutex::new(None)),
-        })
+        let db = Arc::new(db);
+        let state = StateStore::open(RedbAccounts { db: db.clone() })?;
+        let storage = RedbStorage { db, path, state };
+        storage.move_legacy_accounts()?;
+        Ok(storage)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    fn remember(&self, state: WorldState) {
-        *self.committed.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
-    }
-
-    /// What must be written to turn the stored accounts into `state`.
-    fn state_changes(
-        &self,
-        state: &WorldState,
-    ) -> StorageResult<Vec<(crate::crypto::Address, Option<Account>)>> {
-        let committed = self
-            .committed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let base = match committed {
-            Some(base) => base,
-            None => self.load_state()?,
+    /// Move accounts kept by address (stores from before state keys) into
+    /// the state tables, in one transaction.
+    fn move_legacy_accounts(&self) -> StorageResult<()> {
+        let accounts = {
+            let txn = self.db.begin_read().map_err(db_err)?;
+            let table = match txn.open_table(LEGACY_ACCOUNTS) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(err) => return Err(db_err(err)),
+            };
+            let mut accounts = Vec::new();
+            for entry in table.iter().map_err(db_err)? {
+                let (key, value) = entry.map_err(db_err)?;
+                let address: [u8; 20] = key
+                    .value()
+                    .try_into()
+                    .map_err(|_| StorageError::Corrupt("bad account key".into()))?;
+                accounts.push((
+                    Address(address),
+                    Self::decode::<Account>(value.value(), "account")?,
+                ));
+            }
+            accounts
         };
-        Ok(state.diff(&base))
+        let drop_legacy = |state: Option<&Plan>| {
+            let txn = self.db.begin_write().map_err(db_err)?;
+            if let Some(plan) = state {
+                Self::write_state(&txn, plan)?;
+            }
+            txn.delete_table(LEGACY_ACCOUNTS).map_err(db_err)?;
+            txn.commit().map_err(db_err)
+        };
+        // Accounts already under state keys win; there is nothing to move.
+        if accounts.is_empty() || self.state.view().account_count() > 0 {
+            return drop_legacy(None);
+        }
+        let plan = self.state.plan(&WorldState::from_accounts(accounts))?;
+        self.state.commit(plan, |plan| drop_legacy(Some(plan)))
     }
 
     fn index_transactions(
@@ -160,20 +249,34 @@ impl RedbStorage {
         Ok(())
     }
 
-    fn write_accounts(
-        txn: &redb::WriteTransaction,
-        changes: &[(crate::crypto::Address, Option<Account>)],
-    ) -> StorageResult<()> {
-        let mut table = txn.open_table(ACCOUNTS).map_err(db_err)?;
-        for (address, account) in changes {
-            let key = address.0.as_slice();
-            match account {
-                Some(account) => {
-                    let bytes = Self::encode(account)?;
-                    table.insert(key, bytes.as_slice()).map_err(db_err)?;
+    fn write_state(txn: &redb::WriteTransaction, plan: &Plan) -> StorageResult<()> {
+        if plan.clear {
+            txn.delete_table(STATE_ACCOUNTS).map_err(db_err)?;
+            txn.delete_table(STATE_BUCKETS).map_err(db_err)?;
+        }
+        let mut accounts = txn.open_table(STATE_ACCOUNTS).map_err(db_err)?;
+        plan.for_each_write(&mut |key, entry| {
+            let key = key.as_bytes().as_slice();
+            match entry {
+                Some(entry) => {
+                    let bytes = Self::encode(entry)?;
+                    accounts.insert(key, bytes.as_slice()).map_err(db_err)?;
                 }
                 None => {
-                    table.remove(key).map_err(db_err)?;
+                    accounts.remove(key).map_err(db_err)?;
+                }
+            }
+            Ok(())
+        })?;
+        let mut buckets = txn.open_table(STATE_BUCKETS).map_err(db_err)?;
+        for (bucket, summary) in &plan.summaries {
+            match summary {
+                Some(summary) => {
+                    let bytes = Self::encode(summary)?;
+                    buckets.insert(*bucket, bytes.as_slice()).map_err(db_err)?;
+                }
+                None => {
+                    buckets.remove(*bucket).map_err(db_err)?;
                 }
             }
         }
@@ -486,32 +589,20 @@ impl Storage for RedbStorage {
     }
 
     fn save_state(&mut self, state: WorldState) -> StorageResult<()> {
-        let txn = self.db.begin_write().map_err(db_err)?;
-        let changes = self.state_changes(&state)?;
-        Self::write_accounts(&txn, &changes)?;
-        txn.commit().map_err(db_err)?;
-        self.remember(state);
-        Ok(())
+        let plan = self.state.plan(&state)?;
+        self.state.commit(plan, |plan| {
+            let txn = self.db.begin_write().map_err(db_err)?;
+            Self::write_state(&txn, plan)?;
+            txn.commit().map_err(db_err)
+        })
     }
 
     fn load_state(&self) -> StorageResult<WorldState> {
-        let txn = self.db.begin_read().map_err(db_err)?;
-        let table = txn.open_table(ACCOUNTS).map_err(db_err)?;
-        let mut accounts = Vec::new();
-        for entry in table.iter().map_err(db_err)? {
-            let (key, value) = entry.map_err(db_err)?;
-            let address: [u8; 20] = key
-                .value()
-                .try_into()
-                .map_err(|_| StorageError::Corrupt("bad account key".into()))?;
-            accounts.push((
-                crate::crypto::Address(address),
-                Self::decode::<Account>(value.value(), "account")?,
-            ));
-        }
-        let state = WorldState::from_accounts(accounts);
-        self.remember(state.clone());
-        Ok(state)
+        Ok(self.state.view())
+    }
+
+    fn committed_state(&self, _committed: WorldState) -> WorldState {
+        self.state.view()
     }
 
     fn save_validators(&mut self, validators: ValidatorSet) -> StorageResult<()> {
@@ -561,33 +652,32 @@ impl Storage for RedbStorage {
             (KEY_VALIDATORS, Self::encode(&validators)?),
             (KEY_SCORER, Self::encode(&scorer)?),
         ];
-        let changes = self.state_changes(&state)?;
-
-        let txn = self.db.begin_write().map_err(db_err)?;
-        Self::write_accounts(&txn, &changes)?;
-        Self::index_transactions(&txn, &block, hash)?;
-        {
-            let key = hash.as_bytes().as_slice();
-            txn.open_table(HEIGHTS)
-                .map_err(db_err)?
-                .insert(height, key)
-                .map_err(db_err)?;
-            txn.open_table(BLOCKS)
-                .map_err(db_err)?
-                .insert(key, block_bytes.as_slice())
-                .map_err(db_err)?;
-            txn.open_table(RECEIPTS)
-                .map_err(db_err)?
-                .insert(key, receipts_bytes.as_slice())
-                .map_err(db_err)?;
-            let mut table = txn.open_table(SINGLETONS).map_err(db_err)?;
-            for (name, bytes) in &singletons {
-                table.insert(*name, bytes.as_slice()).map_err(db_err)?;
+        let plan = self.state.plan(&state)?;
+        self.state.commit(plan, |plan| {
+            let txn = self.db.begin_write().map_err(db_err)?;
+            Self::write_state(&txn, plan)?;
+            Self::index_transactions(&txn, &block, hash)?;
+            {
+                let key = hash.as_bytes().as_slice();
+                txn.open_table(HEIGHTS)
+                    .map_err(db_err)?
+                    .insert(height, key)
+                    .map_err(db_err)?;
+                txn.open_table(BLOCKS)
+                    .map_err(db_err)?
+                    .insert(key, block_bytes.as_slice())
+                    .map_err(db_err)?;
+                txn.open_table(RECEIPTS)
+                    .map_err(db_err)?
+                    .insert(key, receipts_bytes.as_slice())
+                    .map_err(db_err)?;
+                let mut table = txn.open_table(SINGLETONS).map_err(db_err)?;
+                for (name, bytes) in &singletons {
+                    table.insert(*name, bytes.as_slice()).map_err(db_err)?;
+                }
             }
-        }
-        txn.commit().map_err(db_err)?;
-        self.remember(state);
-        Ok(())
+            txn.commit().map_err(db_err)
+        })
     }
 }
 
@@ -645,6 +735,45 @@ mod tests {
     fn test_redb_writes_account_diffs_across_reopen() {
         let (_dir, path) = fresh();
         conformance::account_diffs_survive_reopen(|| RedbStorage::open(&path).unwrap());
+    }
+
+    /// A store from before state keys, with accounts kept by address,
+    /// moves them over when opened, and reads them from disk after.
+    #[test]
+    fn test_redb_moves_accounts_kept_by_address() {
+        let (_dir, path) = fresh();
+        let mut expected = WorldState::new();
+        {
+            let db = Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(LEGACY_ACCOUNTS).unwrap();
+                for i in 1..=20u8 {
+                    let account = Account::new(u128::from(i) * 10);
+                    let bytes = bincode::serialize(&account).unwrap();
+                    table.insert([i; 20].as_slice(), bytes.as_slice()).unwrap();
+                    expected.set_account(Address([i; 20]), account);
+                }
+            }
+            txn.commit().unwrap();
+        }
+
+        let storage = RedbStorage::open(&path).unwrap();
+        let state = storage.load_state().unwrap();
+        assert!(state.as_disk().is_some());
+        assert_eq!(state.state_root(), expected.state_root());
+        assert_eq!(state.accounts(), expected.accounts());
+        drop((state, storage));
+
+        let db = Database::open(&path).unwrap();
+        let txn = db.begin_read().unwrap();
+        assert!(matches!(
+            txn.open_table(LEGACY_ACCOUNTS),
+            Err(redb::TableError::TableDoesNotExist(_))
+        ));
+        drop((txn, db));
+        let reopened = RedbStorage::open(&path).unwrap().load_state().unwrap();
+        assert_eq!(reopened.state_root(), expected.state_root());
     }
 
     #[test]

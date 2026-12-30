@@ -243,7 +243,16 @@ pub trait Storage: Clone {
     fn canonical_tip(&self) -> StorageResult<Option<(u64, Hash)>>;
 
     fn save_state(&mut self, state: WorldState) -> StorageResult<()>;
+    /// The committed state. A state a durable store hands out reads its
+    /// accounts from disk, so it keeps the store open while it lives.
     fn load_state(&self) -> StorageResult<WorldState>;
+
+    /// The state to carry on from once `committed` is stored. Stores that
+    /// keep the state on disk hand back a view of what they wrote, so memory
+    /// holds only changes made after; others keep `committed` as it is.
+    fn committed_state(&self, committed: WorldState) -> WorldState {
+        committed
+    }
 
     fn save_validators(&mut self, validators: ValidatorSet) -> StorageResult<()>;
     fn load_validators(&self) -> StorageResult<ValidatorSet>;
@@ -803,6 +812,8 @@ pub(crate) mod conformance {
         assert_eq!(loaded.account_count(), 50);
         assert!(!loaded.exists(&addr(4)));
         assert_eq!(loaded.balance_of(&addr(3)), 7);
+        // A state read from disk keeps its store open.
+        drop(loaded);
 
         // A store opened on existing data diffs against what is on disk.
         state.set_account(addr(5), Account::new(0));
@@ -811,6 +822,7 @@ pub(crate) mod conformance {
         let again = open().load_state().unwrap();
         assert_eq!(again.state_root(), state.state_root());
         assert_eq!(again.account_count(), 49);
+        drop(again);
 
         // A store that never loaded diffs against what is on disk too.
         let mut fresh = open();
