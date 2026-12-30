@@ -56,10 +56,11 @@ use crate::genesis::GenesisConfig;
 use crate::mempool::Mempool;
 use crate::protocol::{self, Feature};
 use crate::signer::{LocalSigner, SignRequest, Signer};
-use crate::snapshot::{self, Snapshot};
+use crate::snapshot::{self, Snapshot, SnapshotStream, SnapshotTail};
 use crate::staking::{self, staking_address, StakingContext};
 use crate::state::WorldState;
 use crate::storage::{ChainMetadata, InMemoryStorage, Storage};
+use crate::types::account::Account;
 use crate::types::activity::ActivityProof;
 use crate::types::block::{
     commit_hash, evidence_root, Block, BlockHeader, CommitInfo, CommitSignature, Evidence, VrfProof,
@@ -113,7 +114,8 @@ struct BlockExecution {
 
 /// Everything `apply_block` needs, computed once during validation.
 struct GenesisParts {
-    state: WorldState,
+    /// The genesis accounts as the state holds them, in address order.
+    accounts: Vec<(Address, Account)>,
     validators: ValidatorSet,
     scorer: ActivityScorer,
     block: Block,
@@ -170,12 +172,16 @@ impl<S: Storage> Blockchain<S> {
             return Err("Storage is already initialized".to_string());
         }
         let GenesisParts {
-            state,
+            accounts,
             validators,
             scorer,
             block: genesis_block,
             beacon,
         } = Self::genesis_parts(&config, genesis)?;
+        // Written in batches by durable stores: a large genesis is never
+        // held as a tree.
+        let state = storage.import_state(&mut accounts.into_iter().map(Ok))?;
+        debug_assert_eq!(state.state_root(), genesis_block.header.state_root);
 
         let metadata = ChainMetadata {
             chain_id: config.chain_id.clone(),
@@ -226,7 +232,7 @@ impl<S: Storage> Blockchain<S> {
     pub fn restore(
         config: ChainConfig,
         genesis: GenesisConfig,
-        mut storage: S,
+        storage: S,
         snapshot: Snapshot,
         trusted: Hash,
     ) -> Result<Self, String> {
@@ -247,11 +253,82 @@ impl<S: Storage> Blockchain<S> {
             block,
             state,
             validators,
-            mut scorer,
+            scorer,
             beacon,
             total_burned,
             voters,
         } = snapshot;
+        let tail = SnapshotTail {
+            validators,
+            scorer,
+            beacon,
+            total_burned,
+            voters,
+        };
+        Self::restored(config, storage, genesis_block, block, state, tail)
+    }
+
+    /// [`Self::restore`] from a snapshot as downloaded, without decoding it
+    /// into memory: the accounts go to the store in batches as they are
+    /// read, and only their leaf hashes are kept to check the root. The
+    /// snapshot block is checked against `trusted` before any account is
+    /// read. If the snapshot turns out bad the imported accounts are wiped
+    /// and the store stays uninitialized.
+    pub fn restore_encoded(
+        config: ChainConfig,
+        genesis: GenesisConfig,
+        mut storage: S,
+        bytes: &[u8],
+        trusted: Hash,
+    ) -> Result<Self, String> {
+        if config.chain_id != genesis.chain_id {
+            return Err("Config chain_id does not match genesis chain_id".to_string());
+        }
+        if storage.is_initialized() {
+            return Err("Storage is already initialized".to_string());
+        }
+        protocol::check_schedule(&config)?;
+        let mut stream = SnapshotStream::open(bytes, &config.chain_id, trusted)?;
+        let genesis_block = Self::genesis_parts(&config, genesis)?.block;
+        if stream.block.header.timestamp <= genesis_block.header.timestamp {
+            return Err("Snapshot block is not after genesis".to_string());
+        }
+
+        let imported = storage.import_state(&mut stream).and_then(|state| {
+            let (block, tail) = stream.finish()?;
+            snapshot::verify_state_root(&block, state.state_root())?;
+            Ok((block, state, tail))
+        });
+        match imported {
+            Ok((block, state, tail)) => {
+                Self::restored(config, storage, genesis_block, block, state, tail)
+            }
+            Err(err) => {
+                // Leave nothing of a bad snapshot behind.
+                if let Err(wipe) = storage.save_state(WorldState::new()) {
+                    log::warn!("could not wipe the accounts of a bad snapshot: {wipe}");
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Store a verified snapshot's chain on top of the genesis block.
+    fn restored(
+        config: ChainConfig,
+        mut storage: S,
+        genesis_block: Block,
+        block: Block,
+        state: WorldState,
+        tail: SnapshotTail,
+    ) -> Result<Self, String> {
+        let SnapshotTail {
+            validators,
+            mut scorer,
+            beacon,
+            total_burned,
+            voters,
+        } = tail;
         scorer.set_config(config.clone());
         // The checkpoint is trusted, so it counts as final.
         let height = block.header.height;
@@ -315,13 +392,19 @@ impl<S: Storage> Blockchain<S> {
 
     /// The genesis state, validator set, scorer, block and beacon.
     fn genesis_parts(config: &ChainConfig, genesis: GenesisConfig) -> Result<GenesisParts, String> {
-        let state = WorldState::with_genesis_accounts(
-            genesis
-                .accounts
-                .iter()
-                .map(|account| (account.address, account.balance))
-                .collect(),
-        );
+        // As `WorldState::with_genesis_accounts` would hold them: a later
+        // entry for an address replaces an earlier one, and empty accounts
+        // are not kept.
+        let mut balances = std::collections::BTreeMap::new();
+        for account in &genesis.accounts {
+            balances.insert(account.address, account.balance);
+        }
+        let accounts: Vec<(Address, Account)> = balances
+            .into_iter()
+            .filter(|(_, balance)| *balance > 0)
+            .map(|(address, balance)| (address, Account::new(balance)))
+            .collect();
+        let state_root = crate::state::disk::root_of(accounts.iter().map(|(a, acc)| (a, acc)));
 
         let mut validators = ValidatorSet::new();
         for validator in genesis.validators {
@@ -354,11 +437,11 @@ impl<S: Storage> Blockchain<S> {
         let scorer = ActivityScorer::new(config.clone(), &active_clusters);
         let proof = ActivityProof::new(0, scorer.scores().to_vec(), Hash::ZERO);
         let mut genesis_block = Block::genesis(&genesis.chain_id, genesis.timestamp, proof);
-        genesis_block.header.state_root = state.state_root();
+        genesis_block.header.state_root = state_root;
         genesis_block.header.base_fee = config.min_base_fee;
         let beacon = RandomnessBeacon::new(&genesis_block.hash());
         Ok(GenesisParts {
-            state,
+            accounts,
             validators,
             scorer,
             block: genesis_block,
@@ -2220,6 +2303,139 @@ mod tests {
         let reopened =
             Blockchain::open(restored.config.clone(), restored.storage().clone()).unwrap();
         assert_eq!(reopened.tip().hash(), net.chain.tip().hash());
+    }
+
+    /// A net with transfers between two clusters, past an epoch.
+    fn busy_net() -> Net {
+        let mut net = Net::new(&[ClusterId::AFRICA, ClusterId::EUROPE]);
+        let per_epoch = net.chain.config.slots_per_epoch;
+        for (nonce, slot) in (1..=per_epoch + 3).enumerate() {
+            let to = addr_of(&key(200 + nonce as u8));
+            net.transfer(nonce as u64, ClusterId::AFRICA, to, 1);
+            net.advance(slot);
+        }
+        net
+    }
+
+    #[test]
+    fn test_streamed_restore_matches_and_follows() {
+        use crate::storage::RedbStorage;
+        let mut net = busy_net();
+        let snapshot = net.chain.snapshot();
+        let trusted = net.chain.tip().hash();
+        let bytes = snapshot.encode();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+
+        let mut restored = Blockchain::restore_encoded(
+            net.chain.config.clone(),
+            net.genesis.clone(),
+            RedbStorage::open(&path).unwrap(),
+            &bytes,
+            trusted,
+        )
+        .unwrap();
+        assert!(restored.state.as_disk().is_some());
+        assert_eq!(restored.height(), net.chain.height());
+        assert_eq!(restored.state.accounts(), net.chain.state.accounts());
+        assert_eq!(restored.total_burned(), net.chain.total_burned());
+        assert_eq!(
+            restored.tip_voters().to_vec(),
+            net.chain.tip_voters().to_vec()
+        );
+        assert_eq!(restored.slot_seed(1_000), net.chain.slot_seed(1_000));
+
+        let per_epoch = net.chain.config.slots_per_epoch;
+        for slot in per_epoch + 4..per_epoch * 2 + 2 {
+            let block = net.advance(slot);
+            restored.apply_block(block).unwrap();
+        }
+        assert_eq!(restored.state.state_root(), net.chain.state.state_root());
+        drop(restored);
+        let reopened =
+            Blockchain::open(net.chain.config.clone(), RedbStorage::open(&path).unwrap()).unwrap();
+        assert_eq!(reopened.tip().hash(), net.chain.tip().hash());
+    }
+
+    /// An encoded snapshot assembled by hand, accounts in the order given.
+    fn encode_parts(snapshot: &Snapshot, accounts: &[(Address, Account)]) -> Vec<u8> {
+        use bincode::Options;
+        let parts = (
+            &snapshot.block,
+            accounts,
+            &snapshot.validators,
+            &snapshot.scorer,
+            &snapshot.beacon,
+            snapshot.total_burned,
+            &snapshot.voters,
+        );
+        let mut bytes = b"NXS4".to_vec();
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize_into(&mut bytes, &parts)
+            .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn test_streamed_restore_rejects_bad_snapshots_and_leaves_nothing() {
+        use crate::storage::RedbStorage;
+        let net = busy_net();
+        let snapshot = net.chain.snapshot();
+        let trusted = net.chain.tip().hash();
+        let accounts = snapshot.state.accounts();
+        assert_eq!(encode_parts(&snapshot, &accounts), snapshot.encode());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.redb");
+        let restore = |bytes: &[u8], trusted: Hash| {
+            let result = Blockchain::restore_encoded(
+                net.chain.config.clone(),
+                net.genesis.clone(),
+                RedbStorage::open(&path).unwrap(),
+                bytes,
+                trusted,
+            )
+            .map(|_| ());
+            let store = RedbStorage::open(&path).unwrap();
+            assert!(!store.is_initialized());
+            assert_eq!(store.load_state().unwrap().account_count(), 0);
+            result.unwrap_err()
+        };
+
+        let good = snapshot.encode();
+        assert!(restore(&good, Hash::compute(b"other")).contains("trusted hash"));
+
+        let mut extra = accounts.clone();
+        extra.push((Address([0xff; 20]), Account::new(5)));
+        assert!(restore(&encode_parts(&snapshot, &extra), trusted).contains("state_root"));
+
+        let mut changed = accounts.clone();
+        changed[0].1.balance += 1;
+        assert!(restore(&encode_parts(&snapshot, &changed), trusted).contains("state_root"));
+
+        let mut reordered = accounts.clone();
+        reordered.swap(0, 1);
+        assert!(restore(&encode_parts(&snapshot, &reordered), trusted).contains("order"));
+
+        let mut forged = snapshot.clone();
+        forged.total_burned += 1;
+        assert!(restore(&forged.encode(), trusted).contains("consensus"));
+
+        assert!(restore(&good[..good.len() - 3], trusted).contains("decode"));
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(restore(&trailing, trusted).contains("trailing"));
+
+        // After all that, the same store takes the good snapshot.
+        Blockchain::restore_encoded(
+            net.chain.config.clone(),
+            net.genesis.clone(),
+            RedbStorage::open(&path).unwrap(),
+            &good,
+            trusted,
+        )
+        .unwrap();
     }
 
     #[test]

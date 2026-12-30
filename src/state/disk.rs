@@ -21,7 +21,7 @@
 //! alive. A view reads the store, then the records: a value a newer commit
 //! wrote is replaced by what was there before it.
 
-use super::{account_leaf_hash, WorldState};
+use super::{account_leaf_hash, state_key, WorldState};
 use crate::crypto::{Address, Hash};
 use crate::smt::{self, Smt, SmtProof};
 use crate::storage::StorageResult;
@@ -269,6 +269,109 @@ impl Plan {
                 result
             }
         }
+    }
+}
+
+/// Bucket summaries from leaves (state key, leaf node hash) sorted by key.
+fn summaries_of(leaves: &[(Hash, Hash)]) -> Vec<(u16, Summary)> {
+    leaves
+        .chunk_by(|a, b| bucket_of(&a.0) == bucket_of(&b.0))
+        .map(|bucket| {
+            (
+                bucket_of(&bucket[0].0),
+                Summary {
+                    hash: subtree_hash(bucket, BUCKET_BITS),
+                    count: bucket.len() as u64,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The state root of `accounts`, which must be distinct and non-empty,
+/// without building the tree: 64 bytes per account.
+pub fn root_of<'a>(accounts: impl Iterator<Item = (&'a Address, &'a Account)>) -> Hash {
+    let mut leaves: Vec<(Hash, Hash)> = accounts
+        .map(|(address, account)| {
+            let key = state_key(address);
+            (
+                key,
+                smt::leaf_hash(&key, &account_leaf_hash(address, account)),
+            )
+        })
+        .collect();
+    leaves.sort_unstable_by_key(|(key, _)| *key);
+    subtree_hash(&leaves, 0)
+}
+
+/// Accounts written per batch by an [`Importer`].
+const IMPORT_BATCH: usize = if cfg!(test) { 7 } else { 50_000 };
+
+/// Writes a whole state into a store in batches, as the accounts arrive,
+/// keeping only a leaf hash per account in memory. Accounts must be
+/// non-empty and come in strictly increasing address order. Until the last
+/// batch is committed the store's state is incomplete, so only a store no
+/// chain is running on may import.
+pub struct Importer {
+    started: bool,
+    batch: Vec<(Hash, Option<Entry>)>,
+    leaves: Vec<(Hash, Hash)>,
+    last: Option<Address>,
+}
+
+impl Importer {
+    pub fn new() -> Self {
+        Importer {
+            started: false,
+            batch: Vec::new(),
+            leaves: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Add an account; returns a batch to commit when one is full.
+    pub fn add(&mut self, address: Address, account: Account) -> Result<Option<Plan>, String> {
+        if account.is_empty() {
+            return Err("an imported account is empty".to_string());
+        }
+        if self.last.is_some_and(|last| last >= address) {
+            return Err("imported accounts are not in increasing address order".to_string());
+        }
+        self.last = Some(address);
+        let key = state_key(&address);
+        let leaf = smt::leaf_hash(&key, &account_leaf_hash(&address, &account));
+        self.leaves.push((key, leaf));
+        self.batch.push((key, Some((address, account))));
+        Ok((self.batch.len() >= IMPORT_BATCH).then(|| self.take(Vec::new(), None)))
+    }
+
+    fn take(&mut self, summaries: Vec<(u16, Option<Summary>)>, top: TopLink) -> Plan {
+        let plan = Plan {
+            // The first batch replaces whatever the store held.
+            clear: !self.started,
+            writes: Writes::Changes(std::mem::take(&mut self.batch)),
+            summaries,
+            top,
+        };
+        self.started = true;
+        plan
+    }
+
+    /// The last batch, with every bucket summary.
+    pub fn finish(mut self) -> Plan {
+        let mut leaves = std::mem::take(&mut self.leaves);
+        leaves.sort_unstable_by_key(|(key, _)| *key);
+        let summaries = summaries_of(&leaves);
+        drop(leaves);
+        let top = update_top(&None, 0, &summaries);
+        let summaries = summaries.into_iter().map(|(b, s)| (b, Some(s))).collect();
+        self.take(summaries, top)
+    }
+}
+
+impl Default for Importer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -881,6 +984,73 @@ pub(crate) mod tests {
 
         drop(old);
         assert_eq!(store.held(), 0);
+    }
+
+    fn import(
+        store: &Arc<StateStore>,
+        source: &MemorySource,
+        accounts: &[Entry],
+    ) -> Result<(), String> {
+        let write = |plan: Plan| {
+            store
+                .commit(plan, |plan| {
+                    source.write(plan);
+                    Ok(())
+                })
+                .unwrap()
+        };
+        let mut import = Importer::new();
+        for (address, account) in accounts {
+            if let Some(batch) = import.add(*address, account.clone())? {
+                write(batch);
+            }
+        }
+        write(import.finish());
+        Ok(())
+    }
+
+    #[test]
+    fn an_import_in_batches_equals_the_tree() {
+        let source = MemorySource::default();
+        let store = StateStore::open(source.clone()).unwrap();
+        // Something to replace.
+        let mut old = WorldState::new();
+        old.set_account(address(5_000), Account::new(1));
+        commit(&store, &source, &old);
+
+        let mut accounts: Vec<Entry> = (0..60)
+            .map(|i| (address(i), Account::new(i as u128 + 1)))
+            .collect();
+        accounts.sort_by_key(|(a, _)| *a);
+        import(&store, &source, &accounts).unwrap();
+        let expected = WorldState::from_accounts(accounts.clone());
+        let probes: Vec<Address> = (0..62).map(address).chain([address(5_000)]).collect();
+        assert_same(&store.view(), &expected, &probes);
+        assert_eq!(
+            root_of(accounts.iter().map(|(a, acc)| (a, acc))),
+            expected.state_root()
+        );
+        assert_same(
+            &StateStore::open(source.clone()).unwrap().view(),
+            &expected,
+            &probes,
+        );
+
+        let mut shuffled = accounts.clone();
+        shuffled.swap(10, 11);
+        assert!(import(&store, &source, &shuffled)
+            .unwrap_err()
+            .contains("order"));
+        let mut repeated = accounts.clone();
+        repeated[11] = repeated[10].clone();
+        assert!(import(&store, &source, &repeated)
+            .unwrap_err()
+            .contains("order"));
+        let mut empty = accounts;
+        empty[3].1 = Account::empty();
+        assert!(import(&store, &source, &empty)
+            .unwrap_err()
+            .contains("empty"));
     }
 
     #[test]

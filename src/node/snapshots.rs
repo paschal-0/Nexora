@@ -12,7 +12,7 @@
 use super::client::RpcClient;
 use super::SharedChain;
 use crate::crypto::Hash;
-use crate::snapshot::{EncodedSnapshot, Snapshot, MAX_SNAPSHOT_BYTES};
+use crate::snapshot::{EncodedSnapshot, Snapshot, SnapshotStream, MAX_SNAPSHOT_BYTES};
 use crate::storage::Storage;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -131,6 +131,22 @@ pub async fn fetch(
     height: u64,
     trusted: Hash,
 ) -> Result<Snapshot, String> {
+    let bytes = fetch_bytes(client, chain_id, height, trusted).await?;
+    let snapshot = Snapshot::decode(&bytes)?;
+    snapshot.verify(chain_id, trusted)?;
+    Ok(snapshot)
+}
+
+/// Download the snapshot at `height` from `client`, undecoded, for
+/// [`crate::chain::Blockchain::restore_encoded`]. The transfer is checked
+/// against the peer's digest, and the snapshot's block against `trusted`;
+/// the accounts are checked as the restore reads them.
+pub async fn fetch_bytes(
+    client: &RpcClient,
+    chain_id: &str,
+    height: u64,
+    trusted: Hash,
+) -> Result<Vec<u8>, String> {
     let offered = client.snapshots().await?;
     let Some(info) = offered.iter().find(|s| s.height == height) else {
         let heights: Vec<String> = offered.iter().map(|s| s.height.to_string()).collect();
@@ -163,12 +179,11 @@ pub async fn fetch(
     if bytes.len() as u64 != info.size || Hash::compute(&bytes) != digest {
         return Err("snapshot transfer is corrupted (digest mismatch)".to_string());
     }
-    let snapshot = Snapshot::decode(&bytes)?;
-    if snapshot.height() != height {
+    let block = &SnapshotStream::open(&bytes, chain_id, trusted)?.block;
+    if block.header.height != height {
         return Err("snapshot is not at the requested height".to_string());
     }
-    snapshot.verify(chain_id, trusted)?;
-    Ok(snapshot)
+    Ok(bytes)
 }
 
 /// Parse `height:0xhash`.

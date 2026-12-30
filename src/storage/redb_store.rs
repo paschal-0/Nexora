@@ -30,7 +30,7 @@ use crate::consensus::ActivityScorer;
 use crate::crypto::Address;
 use crate::crypto::Hash;
 use crate::execution::TransactionReceipt;
-use crate::state::disk::{bucket_range, AccountSource, Entry, Plan, StateStore, Summary};
+use crate::state::disk::{bucket_range, AccountSource, Entry, Importer, Plan, StateStore, Summary};
 use crate::state::WorldState;
 use crate::types::account::Account;
 use crate::types::block::Block;
@@ -182,6 +182,15 @@ impl RedbStorage {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Commit a state plan on its own.
+    fn commit_state(&self, plan: Plan) -> StorageResult<()> {
+        self.state.commit(plan, |plan| {
+            let txn = self.db.begin_write().map_err(db_err)?;
+            Self::write_state(&txn, plan)?;
+            txn.commit().map_err(db_err)
+        })
     }
 
     /// Move accounts kept by address (stores from before state keys) into
@@ -590,11 +599,23 @@ impl Storage for RedbStorage {
 
     fn save_state(&mut self, state: WorldState) -> StorageResult<()> {
         let plan = self.state.plan(&state)?;
-        self.state.commit(plan, |plan| {
-            let txn = self.db.begin_write().map_err(db_err)?;
-            Self::write_state(&txn, plan)?;
-            txn.commit().map_err(db_err)
-        })
+        self.commit_state(plan)
+    }
+
+    fn import_state(
+        &mut self,
+        accounts: &mut dyn Iterator<Item = Result<(Address, Account), String>>,
+    ) -> Result<WorldState, String> {
+        let mut import = Importer::new();
+        for account in accounts {
+            let (address, account) = account?;
+            if let Some(batch) = import.add(address, account)? {
+                self.commit_state(batch).map_err(|e| e.to_string())?;
+            }
+        }
+        self.commit_state(import.finish())
+            .map_err(|e| e.to_string())?;
+        Ok(self.state.view())
     }
 
     fn load_state(&self) -> StorageResult<WorldState> {
@@ -723,6 +744,12 @@ mod tests {
     fn test_redb_rejects_inconsistent_snapshot() {
         let (_dir, path) = fresh();
         conformance::rejects_inconsistent_snapshot(RedbStorage::open(&path).unwrap());
+    }
+
+    #[test]
+    fn test_redb_imports_a_state() {
+        let (_dir, path) = fresh();
+        conformance::imports_a_state(RedbStorage::open(&path).unwrap());
     }
 
     #[test]

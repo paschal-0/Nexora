@@ -1983,11 +1983,11 @@ async fn snapshot_sync_at_scale() {
 
     // ── The fresh node ──────────────────────────────────────────────────
     let started = Instant::now();
-    let fetched = snapshots::fetch(&client, &config.chain_id, height, trusted)
+    let fetched = snapshots::fetch_bytes(&client, &config.chain_id, height, trusted)
         .await
         .unwrap();
     let fetch = report(
-        "fresh: download, decode, verify",
+        "fresh: download, check the block",
         started,
         "over HTTP on loopback".to_string(),
     );
@@ -1995,16 +1995,20 @@ async fn snapshot_sync_at_scale() {
 
     let observer_path = dir.path().join("observer.redb");
     let started = Instant::now();
-    let restored = Blockchain::restore(
+    let restored = Blockchain::restore_encoded(
         config.clone(),
         genesis,
         RedbStorage::open(&observer_path).unwrap(),
-        fetched,
+        &fetched,
         trusted,
     )
     .unwrap();
-    let restore = report("fresh: restore into redb", started, String::new());
-    drop(restored);
+    let restore = report(
+        "fresh: decode, verify, restore into redb",
+        started,
+        "streamed".to_string(),
+    );
+    drop((restored, fetched));
 
     let started = Instant::now();
     let reopened = Blockchain::open(config, RedbStorage::open(&observer_path).unwrap()).unwrap();

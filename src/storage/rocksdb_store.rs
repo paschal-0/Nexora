@@ -14,7 +14,7 @@ use super::{
 use crate::consensus::ActivityScorer;
 use crate::crypto::{Address, Hash};
 use crate::execution::TransactionReceipt;
-use crate::state::disk::{bucket_range, AccountSource, Entry, Plan, StateStore, Summary};
+use crate::state::disk::{bucket_range, AccountSource, Entry, Importer, Plan, StateStore, Summary};
 use crate::state::WorldState;
 use crate::types::account::Account;
 use crate::types::block::Block;
@@ -192,6 +192,15 @@ impl RocksDbStorage {
     fn deserialize<T: for<'de> Deserialize<'de>>(bytes: &[u8], label: &str) -> StorageResult<T> {
         bincode::deserialize(bytes)
             .map_err(|err| StorageError::Corrupt(format!("failed to decode {label}: {err}")))
+    }
+
+    /// Commit a state plan on its own.
+    fn commit_state(&self, plan: Plan) -> StorageResult<()> {
+        self.state.commit(plan, |plan| {
+            let mut batch = WriteBatch::default();
+            self.write_state(&mut batch, plan)?;
+            Ok(self.db.write(batch)?)
+        })
     }
 
     /// Move accounts kept by address (stores from before state keys) into
@@ -581,11 +590,23 @@ impl Storage for RocksDbStorage {
 
     fn save_state(&mut self, state: WorldState) -> StorageResult<()> {
         let plan = self.state.plan(&state)?;
-        self.state.commit(plan, |plan| {
-            let mut batch = WriteBatch::default();
-            self.write_state(&mut batch, plan)?;
-            Ok(self.db.write(batch)?)
-        })
+        self.commit_state(plan)
+    }
+
+    fn import_state(
+        &mut self,
+        accounts: &mut dyn Iterator<Item = Result<(Address, Account), String>>,
+    ) -> Result<WorldState, String> {
+        let mut import = Importer::new();
+        for account in accounts {
+            let (address, account) = account?;
+            if let Some(batch) = import.add(address, account)? {
+                self.commit_state(batch).map_err(|e| e.to_string())?;
+            }
+        }
+        self.commit_state(import.finish())
+            .map_err(|e| e.to_string())?;
+        Ok(self.state.view())
     }
 
     fn load_state(&self) -> StorageResult<WorldState> {
@@ -759,6 +780,12 @@ mod tests {
     fn test_rocksdb_writes_account_diffs_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         conformance::account_diffs_survive_reopen(|| RocksDbStorage::open(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn test_rocksdb_imports_a_state() {
+        let dir = tempfile::tempdir().unwrap();
+        conformance::imports_a_state(RocksDbStorage::open(dir.path()).unwrap());
     }
 
     #[test]

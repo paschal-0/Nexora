@@ -22,6 +22,7 @@ use crate::consensus::{ActivityScorer, RandomnessBeacon};
 use crate::crypto::{Address, Hash};
 use crate::execution::TransactionReceipt;
 use crate::state::WorldState;
+use crate::types::account::Account;
 use crate::types::block::{Block, CommitInfo};
 use crate::validators::ValidatorSet;
 use serde::{Deserialize, Serialize};
@@ -246,6 +247,34 @@ pub trait Storage: Clone {
     /// The committed state. A state a durable store hands out reads its
     /// accounts from disk, so it keeps the store open while it lives.
     fn load_state(&self) -> StorageResult<WorldState>;
+
+    /// Replace the stored state with `accounts`, which must be non-empty and
+    /// in strictly increasing address order. Durable stores write them in
+    /// batches as they arrive instead of holding them in memory. Only for a
+    /// store no chain is running on (a bootstrap or a restore): until it
+    /// returns the stored state is incomplete. Returns the state as stored.
+    fn import_state(
+        &mut self,
+        accounts: &mut dyn Iterator<Item = Result<(Address, Account), String>>,
+    ) -> Result<WorldState, String> {
+        let mut all = Vec::new();
+        for account in accounts {
+            let (address, account) = account?;
+            let in_order = all
+                .last()
+                .is_none_or(|(last, _): &(Address, Account)| *last < address);
+            if account.is_empty() || !in_order {
+                return Err(
+                    "imported accounts must be non-empty and in increasing address order"
+                        .to_string(),
+                );
+            }
+            all.push((address, account));
+        }
+        let state = WorldState::from_accounts(all);
+        self.save_state(state.clone()).map_err(|e| e.to_string())?;
+        Ok(state)
+    }
 
     /// The state to carry on from once `committed` is stored. Stores that
     /// keep the state on disk hand back a view of what they wrote, so memory
@@ -834,6 +863,38 @@ pub(crate) mod conformance {
         assert_eq!(last.account_count(), 48);
     }
 
+    pub fn imports_a_state<S: Storage>(mut storage: S) {
+        let mut old = WorldState::new();
+        old.set_account(Address([0xee; 20]), Account::new(9));
+        storage.save_state(old).unwrap();
+
+        let accounts: Vec<(Address, Account)> = (1..=30u8)
+            .map(|i| (Address([i; 20]), Account::new(u128::from(i))))
+            .collect();
+        let imported = storage
+            .import_state(&mut accounts.clone().into_iter().map(Ok))
+            .unwrap();
+        let expected = WorldState::from_accounts(accounts.clone());
+        assert_eq!(imported.state_root(), expected.state_root());
+        assert_eq!(
+            storage.load_state().unwrap().accounts(),
+            expected.accounts()
+        );
+        drop(imported);
+
+        let mut reversed = accounts;
+        reversed.reverse();
+        assert!(storage
+            .import_state(&mut reversed.into_iter().map(Ok))
+            .unwrap_err()
+            .contains("order"));
+        let failing = vec![Err("the source failed".to_string())];
+        assert_eq!(
+            storage.import_state(&mut failing.into_iter()).unwrap_err(),
+            "the source failed"
+        );
+    }
+
     pub fn rejects_inconsistent_snapshot<S: Storage>(mut storage: S) {
         let (block, state, validators, scorer, mut metadata) = snapshot_parts();
         metadata.state_root = Hash::compute(b"wrong");
@@ -910,6 +971,11 @@ mod tests {
         }
         let err = Backend::choose(path, Some(Backend::Redb)).unwrap_err();
         assert!(err.contains("holds a rocksdb chain"), "{err}");
+    }
+
+    #[test]
+    fn test_memory_imports_a_state() {
+        conformance::imports_a_state(InMemoryStorage::new());
     }
 
     #[test]

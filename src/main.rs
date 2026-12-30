@@ -979,9 +979,10 @@ async fn run_on<S: Storage + Send + 'static>(
                 let (height, trusted) = snapshots::parse_checkpoint(checkpoint)?;
                 log::info!("fetching the snapshot at height {height} from {url}");
                 let client = RpcClient::new(url)?;
-                let snapshot = snapshots::fetch(&client, &config.chain_id, height, trusted).await?;
+                let bytes =
+                    snapshots::fetch_bytes(&client, &config.chain_id, height, trusted).await?;
                 let chain =
-                    Blockchain::restore(config, genesis_config, storage, snapshot, trusted)?;
+                    Blockchain::restore_encoded(config, genesis_config, storage, &bytes, trusted)?;
                 log::info!(
                     "restored chain '{}' at height {} from a snapshot",
                     chain.config.chain_id,
