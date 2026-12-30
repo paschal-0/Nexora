@@ -100,6 +100,11 @@ struct RunArgs {
     #[arg(long, value_parser = parse_backend)]
     storage: Option<Backend>,
 
+    /// Memory for the database's cache, in MiB: redb's page cache, or
+    /// RocksDB's block cache. The world state adds a fixed ~10 MB on top.
+    #[arg(long, default_value_t = nexora::storage::DEFAULT_CACHE_BYTES >> 20)]
+    db_cache_mb: usize,
+
     /// File holding this node's validator key (32-byte hex seed).
     #[arg(long)]
     validator_key: Option<PathBuf>,
@@ -899,12 +904,22 @@ async fn run_node(args: RunArgs) -> Result<(), String> {
         .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
     let path = backend.path(&data_dir);
     let opened = |e: nexora::storage::StorageError| format!("{}: {e}", path.display());
-    log::info!("storage: {} at {}", backend.name(), path.display());
+    let cache = args.db_cache_mb.max(1) << 20;
+    log::info!(
+        "storage: {} at {} ({} MiB cache)",
+        backend.name(),
+        path.display(),
+        cache >> 20
+    );
     match backend {
-        Backend::Redb => run_on(args, data_dir, RedbStorage::open(&path).map_err(opened)?).await,
+        Backend::Redb => {
+            let storage = RedbStorage::open_with_cache(&path, cache).map_err(opened)?;
+            run_on(args, data_dir, storage).await
+        }
         #[cfg(feature = "rocksdb-storage")]
         Backend::RocksDb => {
-            let storage = nexora::storage::RocksDbStorage::open(&path).map_err(opened)?;
+            let storage =
+                nexora::storage::RocksDbStorage::open_with_cache(&path, cache).map_err(opened)?;
             run_on(args, data_dir, storage).await
         }
         #[cfg(not(feature = "rocksdb-storage"))]

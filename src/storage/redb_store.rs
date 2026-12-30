@@ -152,13 +152,23 @@ impl fmt::Debug for RedbStorage {
 
 impl RedbStorage {
     /// Open the database at `path`, creating it (and its parent directory)
-    /// if missing.
+    /// if missing, with a [`super::DEFAULT_CACHE_BYTES`] cache.
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
+        Self::open_with_cache(path, super::DEFAULT_CACHE_BYTES)
+    }
+
+    /// [`Self::open`] with a cache of `cache_bytes`: the most memory redb
+    /// spends on pages, its read cache and write buffer together (redb's
+    /// own default is 1 GiB).
+    pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: usize) -> StorageResult<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(db_err)?;
         }
-        let db = Database::create(&path).map_err(db_err)?;
+        let db = redb::Builder::new()
+            .set_cache_size(cache_bytes)
+            .create(&path)
+            .map_err(db_err)?;
 
         // Create every table up front so read transactions never fail on a
         // missing table.

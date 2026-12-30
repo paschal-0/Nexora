@@ -143,10 +143,26 @@ impl fmt::Debug for RocksDbStorage {
 }
 
 impl RocksDbStorage {
+    /// Open the database at `path`, creating it if missing, with a
+    /// [`super::DEFAULT_CACHE_BYTES`] block cache.
     pub fn open(path: impl AsRef<Path>) -> StorageResult<Self> {
+        Self::open_with_cache(path, super::DEFAULT_CACHE_BYTES)
+    }
+
+    /// [`Self::open`] with one block cache of `cache_bytes` shared by every
+    /// column family. RocksDB's memtables (write buffers) come on top.
+    pub fn open_with_cache(path: impl AsRef<Path>, cache_bytes: usize) -> StorageResult<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
         options.create_missing_column_families(true);
+        let cache = rocksdb::Cache::new_lru_cache(cache_bytes);
+        let mut table = rocksdb::BlockBasedOptions::default();
+        table.set_block_cache(&cache);
+        let cf_options = || {
+            let mut cf = Options::default();
+            cf.set_block_based_table_factory(&table);
+            cf
+        };
 
         let cfs = [
             CF_BLOCKS,
@@ -162,7 +178,7 @@ impl RocksDbStorage {
             CF_ADDRESS_TXS,
         ]
         .into_iter()
-        .map(|name| ColumnFamilyDescriptor::new(name, Options::default()));
+        .map(|name| ColumnFamilyDescriptor::new(name, cf_options()));
 
         let db = Arc::new(DB::open_cf_descriptors(&options, path.as_ref(), cfs)?);
         let state = StateStore::open(RocksAccounts { db: db.clone() })?;

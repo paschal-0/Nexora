@@ -1892,7 +1892,7 @@ fn genesis_holder(i: u64) -> Address {
 ///
 /// ```text
 /// NEXORA_SYNC_ACCOUNTS=1000000 NEXORA_SYNC_BLOCKS=1000 NEXORA_SYNC_TXS=50 \
-///   cargo test --release --test node -- --ignored --nocapture snapshot_sync_at_scale
+/// NEXORA_SYNC_CACHE_MB=64 cargo test --release --test node -- --ignored --nocapture snapshot_sync_at_scale
 /// ```
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
@@ -1910,6 +1910,11 @@ async fn snapshot_sync_at_scale() {
     let accounts = setting("NEXORA_SYNC_ACCOUNTS", 100_000);
     let blocks = setting("NEXORA_SYNC_BLOCKS", 1_000);
     let per_block = setting("NEXORA_SYNC_TXS", 50) as usize;
+    let cache_mb = setting(
+        "NEXORA_SYNC_CACHE_MB",
+        (nexora::storage::DEFAULT_CACHE_BYTES >> 20) as u64,
+    );
+    let open = |path: &Path| RedbStorage::open_with_cache(path, (cache_mb as usize) << 20).unwrap();
     let report = |label: &str, started: Instant, detail: String| {
         let seconds = started.elapsed().as_secs_f64();
         println!("{label:<40} {seconds:>9.2} s  {detail}");
@@ -1917,7 +1922,7 @@ async fn snapshot_sync_at_scale() {
     };
     println!(
         "\nsnapshot sync: {accounts} accounts, {blocks} blocks to catch up, \
-         up to {per_block} transfers per block\n"
+         up to {per_block} transfers per block, {cache_mb} MiB redb cache\n"
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -1931,7 +1936,7 @@ async fn snapshot_sync_at_scale() {
 
     // The serving node (not part of the measurement).
     let started = Instant::now();
-    let storage = RedbStorage::open(dir.path().join("source.redb")).unwrap();
+    let storage = open(&dir.path().join("source.redb"));
     let chain = Blockchain::bootstrap(config.clone(), genesis.clone(), storage).unwrap();
     report("setup: genesis", started, format!("{accounts} accounts"));
     let mut net = LocalNet::new(vec![driver(shared(chain), Some(dev::validator_key()))]);
@@ -1998,7 +2003,7 @@ async fn snapshot_sync_at_scale() {
     let restored = Blockchain::restore_encoded(
         config.clone(),
         genesis,
-        RedbStorage::open(&observer_path).unwrap(),
+        open(&observer_path),
         &fetched,
         trusted,
     )
@@ -2011,7 +2016,7 @@ async fn snapshot_sync_at_scale() {
     drop((restored, fetched));
 
     let started = Instant::now();
-    let reopened = Blockchain::open(config, RedbStorage::open(&observer_path).unwrap()).unwrap();
+    let reopened = Blockchain::open(config, open(&observer_path)).unwrap();
     let reopen = report(
         "fresh: restart on the restored store",
         started,

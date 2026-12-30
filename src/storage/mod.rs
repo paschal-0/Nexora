@@ -148,6 +148,12 @@ impl Error for StorageError {}
 
 pub type StorageResult<T> = Result<T, StorageError>;
 
+/// Memory a durable store spends on caching database pages, unless told
+/// otherwise (`--db-cache-mb`). The world state's own memory is apart from
+/// this and fixed (see [`crate::state::disk`]), so the two bound a node's
+/// storage memory.
+pub const DEFAULT_CACHE_BYTES: usize = 64 << 20;
+
 /// Reject a snapshot whose metadata disagrees with the block and state it is
 /// stored with. Shared by every backend.
 pub(crate) fn check_snapshot(

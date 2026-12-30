@@ -287,6 +287,14 @@ pruned past its height logs that it cannot sync. Restore it from a snapshot
 (`--snapshot-from` with `--trusted-block`) or add an archive node with
 `--peer`.
 
+**Memory:** account state stays on disk. The node keeps a fixed slice of
+the state tree in memory (about 10 MB, whatever the number of accounts)
+plus a database cache of `--db-cache-mb` (default 64 MiB). That is redb's
+page cache, or RocksDB's block cache, whose write buffers add more on
+top. A bigger cache makes a first restore from a snapshot faster: with a
+million accounts, a restore took 55 s at 64 MiB and 41 s at 1 GiB. Syncing
+blocks was about the same speed either way.
+
 **Monitoring:** the node serves Prometheus metrics on `127.0.0.1:9615`. The
 devnet dashboard and alert rules in `deploy/monitoring/` work for a single
 node too.
