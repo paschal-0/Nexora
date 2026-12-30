@@ -304,6 +304,14 @@ top. A bigger cache makes a first restore from a snapshot faster: with a
 million accounts, a restore took 55 s at 64 MiB and 41 s at 1 GiB. Syncing
 blocks was about the same speed either way.
 
+The node also keeps the state of the last `--state-history` finalized
+blocks (default 64, about a minute), so wallets can prove a balance at a
+recent height. It holds only what later blocks changed, about 2 KB for
+each account a block changes: some 20 MB at 150 changed accounts a block.
+These states are lost on
+restart and fill again as blocks arrive. `--state-history 0` proves the
+tip only.
+
 **Monitoring:** the node serves Prometheus metrics on `127.0.0.1:9615`. The
 devnet dashboard and alert rules in `deploy/monitoring/` work for a single
 node too.

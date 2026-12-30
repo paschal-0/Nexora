@@ -105,6 +105,13 @@ struct RunArgs {
     #[arg(long, default_value_t = nexora::storage::DEFAULT_CACHE_BYTES >> 20)]
     db_cache_mb: usize,
 
+    /// Keep the state of this many finalized blocks below the tip, so
+    /// `nexora_getAccountProof` can prove accounts at those heights. Held
+    /// in memory (what later blocks changed) and lost on restart; 0 proves
+    /// the tip only.
+    #[arg(long, default_value_t = nexora::chain::DEFAULT_STATE_HISTORY)]
+    state_history: usize,
+
     /// File holding this node's validator key (32-byte hex seed).
     #[arg(long)]
     validator_key: Option<PathBuf>,
@@ -261,6 +268,10 @@ enum Command {
         /// With --trust: the trusting period, in hours.
         #[arg(long, default_value_t = DEFAULT_TRUSTING_PERIOD_HOURS)]
         trusting_period_hours: u64,
+        /// Read the account as of this finalized block instead of the tip
+        /// (the node must still keep its state: `--state-history`).
+        #[arg(long)]
+        height: Option<u64>,
     },
     /// Follow the chain as a light client: keep one finalized block you
     /// trust in a file, and move it to the tip, checking each step against
@@ -698,13 +709,27 @@ fn main() -> ExitCode {
                 trusted_rpc,
                 trust,
                 trusting_period_hours,
+                height,
             }) => match trust {
                 Some(trust) => {
-                    prove_account_trusted(&address, &rpc, &trust, hours_ms(trusting_period_hours))
-                        .await
+                    prove_account_trusted(
+                        &address,
+                        &rpc,
+                        &trust,
+                        hours_ms(trusting_period_hours),
+                        height,
+                    )
+                    .await
                 }
                 None => {
-                    prove_account(&address, &rpc, voters.as_deref(), trusted_rpc.as_deref()).await
+                    prove_account(
+                        &address,
+                        &rpc,
+                        voters.as_deref(),
+                        trusted_rpc.as_deref(),
+                        height,
+                    )
+                    .await
                 }
             },
             Some(Command::Light {
@@ -1031,6 +1056,8 @@ async fn run_on<S: Storage + Send + 'static>(
         genesis.save(&genesis_copy)?;
         chain
     };
+    let mut chain = chain;
+    chain.set_state_history(args.state_history);
     report_protocol(&chain.config, chain.height());
 
     let key = match (&args.validator_key, args.dev) {
@@ -1326,15 +1353,25 @@ fn local_signer(
     Ok(Arc::new(LocalSigner::new(key, chain_id, guard)))
 }
 
+/// `nexora_getAccountProof`'s parameters: the address, then the height if
+/// one is asked for.
+fn proof_params(address: &str, height: Option<u64>) -> jsonrpsee::core::params::ArrayParams {
+    match height {
+        Some(height) => rpc_params![address, height],
+        None => rpc_params![address],
+    }
+}
+
 async fn prove_account(
     address: &str,
     url: &str,
     voters: Option<&str>,
     trusted_rpc: Option<&str>,
+    height: Option<u64>,
 ) -> Result<(), String> {
     use nexora::node::rpc::AccountProofJson;
     let answer: AccountProofJson = client(url)?
-        .request("nexora_getAccountProof", rpc_params![address])
+        .request("nexora_getAccountProof", proof_params(address, height))
         .await
         .map_err(|e| format!("RPC {url}: {e}"))?;
     let proof = answer.decode()?;
@@ -1503,13 +1540,14 @@ async fn prove_account_trusted(
     url: &str,
     trust: &Path,
     trusting_period_ms: u64,
+    height: Option<u64>,
 ) -> Result<(), String> {
     use nexora::node::rpc::AccountProofJson;
     // The tip can move between the two reads; its validators rarely do.
     for attempt in 0..3 {
         let state = light_step(url, trust, None, None, trusting_period_ms).await?;
         let answer: AccountProofJson = client(url)?
-            .request("nexora_getAccountProof", rpc_params![address])
+            .request("nexora_getAccountProof", proof_params(address, height))
             .await
             .map_err(|e| format!("RPC {url}: {e}"))?;
         let proof = answer.decode()?;

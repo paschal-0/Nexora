@@ -158,7 +158,8 @@ comes from the proxy's address, so rate-limit at the proxy and pass
 
 Wallets need not trust a public endpoint for balances.
 `nexora_getAccountProof` returns the account with a proof against the
-finalized tip. `nexora prove-account <address> --rpc <endpoint>
+finalized tip, or against a recent finalized block when given its height
+(`--height` on the command line; nodes keep 64 by default). `nexora prove-account <address> --rpc <endpoint>
 --voters <hash>` checks it, where the hash is the `validators` line of
 `nexora status` on a node you trust (or use `--trusted-rpc <another
 node>`). It changes only when the validator set or a stake changes, so

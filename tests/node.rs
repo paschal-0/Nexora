@@ -1885,6 +1885,28 @@ async fn an_account_read_over_rpc_is_verified_against_trusted_validators() {
     lie.account.as_mut().unwrap().balance *= 2;
     assert!(lie.verify(&chain_id, &trusted).is_err());
 
+    // A recent height is proven from the state kept for it; one that was
+    // never finalized here is refused.
+    let past = proof.header.height - 1;
+    let answer: AccountProofJson = client
+        .request("nexora_getAccountProof", rpc_params![faucet.to_hex(), past])
+        .await
+        .unwrap();
+    let old = answer.decode().unwrap();
+    assert_eq!(old.header.height, past);
+    assert_eq!(
+        old.verify(&chain_id, &trusted).unwrap().balance,
+        Account::nxr_to_base(1_000)
+    );
+    let refused = client
+        .request::<AccountProofJson, _>(
+            "nexora_getAccountProof",
+            rpc_params![faucet.to_hex(), 1_000_000u64],
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("not kept"), "{refused}");
+
     handle.stop().unwrap();
 }
 

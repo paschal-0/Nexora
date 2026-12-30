@@ -1005,9 +1005,14 @@ where
 
     module
         .register_method("nexora_getAccountProof", |params, chain, _| {
-            let address: String = params.one()?;
+            let mut params = params.sequence();
+            let address: String = params.next()?;
             let address = parse_address(&address).map_err(invalid_params)?;
-            let proof = lock(chain).account_proof(address).map_err(chain_error)?;
+            // Absent: the finalized tip.
+            let height: Option<u64> = params.optional_next()?;
+            let proof = lock(chain)
+                .account_proof_at(address, height)
+                .map_err(chain_error)?;
             Ok::<_, ErrorObjectOwned>(AccountProofJson::new(&proof))
         })
         .expect("unique method name");

@@ -146,6 +146,24 @@ pub struct Blockchain<S: Storage = InMemoryStorage> {
     tip_voters: ValidatorSet,
     /// Misbehaviour evidence waiting to be included in a block we produce.
     evidence_pool: Vec<Evidence>,
+    /// Recent finalized states, oldest first, for proofs below the tip.
+    history: std::collections::VecDeque<FinalizedState>,
+    /// How many finalized states below the tip `history` keeps.
+    state_history: usize,
+}
+
+/// Finalized states kept below the tip by default, for account proofs at
+/// recent heights. About a minute of blocks.
+pub const DEFAULT_STATE_HISTORY: usize = 64;
+
+/// A finalized block's state, as an account proof at its height needs it.
+/// The state is a view: for a durable store it holds only what later
+/// blocks overwrote, in memory, until it is dropped.
+struct FinalizedState {
+    header: BlockHeader,
+    commit: CommitInfo,
+    voters: Vec<crate::light::Voter>,
+    state: WorldState,
 }
 
 impl Blockchain<InMemoryStorage> {
@@ -221,6 +239,8 @@ impl<S: Storage> Blockchain<S> {
             finalized_height: 0,
             tip_commit: None,
             evidence_pool: Vec::new(),
+            history: std::collections::VecDeque::new(),
+            state_history: DEFAULT_STATE_HISTORY,
         })
     }
 
@@ -373,6 +393,8 @@ impl<S: Storage> Blockchain<S> {
             tip_commit: None,
             tip_voters: voters,
             evidence_pool: Vec::new(),
+            history: std::collections::VecDeque::new(),
+            state_history: DEFAULT_STATE_HISTORY,
         })
     }
 
@@ -508,6 +530,8 @@ impl<S: Storage> Blockchain<S> {
             tip_commit: metadata.tip_commit,
             tip_voters: metadata.tip_voters,
             evidence_pool: Vec::new(),
+            history: std::collections::VecDeque::new(),
+            state_history: DEFAULT_STATE_HISTORY,
         })
     }
 
@@ -908,6 +932,7 @@ impl<S: Storage> Blockchain<S> {
 
         self.finalized_height = self.height();
         self.tip_commit = Some(commit);
+        self.remember_tip();
         Ok(())
     }
 
@@ -964,12 +989,111 @@ impl<S: Storage> Blockchain<S> {
             .save_metadata(metadata)
             .map_err(|err| err.to_string())?;
         self.tip_commit = Some(commit);
+        self.remember_tip();
         Ok(true)
     }
 
+    /// Keep up to `blocks` finalized states below the tip for
+    /// [`Self::account_proof_at`]; 0 keeps none. Each costs, for a durable
+    /// store, what later blocks overwrote, held in memory until it drops
+    /// out, and every block written while any is kept reads the values it
+    /// overwrites first. States are not kept across restarts.
+    pub fn set_state_history(&mut self, blocks: usize) {
+        self.state_history = blocks;
+        self.trim_history();
+    }
+
+    /// The heights [`Self::account_proof_at`] can prove now, lowest first.
+    pub fn provable_heights(&self) -> Option<(u64, u64)> {
+        let tip = self.tip_commit.as_ref().map(|_| self.height());
+        let low = self.history.front().map(|f| f.header.height).or(tip)?;
+        Some((
+            low,
+            tip.unwrap_or_else(|| self.history.back().expect("non-empty").header.height),
+        ))
+    }
+
+    /// Keep the tip's state, now that it has a commit (or a larger one).
+    fn remember_tip(&mut self) {
+        // The tip may have moved since the last state was kept.
+        self.trim_history();
+        let Some(commit) = self.tip_commit.clone() else {
+            return;
+        };
+        let tip = FinalizedState {
+            header: self.tip().header.clone(),
+            commit,
+            voters: crate::light::voters_of(&self.tip_voters),
+            state: self.state.clone(),
+        };
+        self.remember(tip);
+    }
+
+    fn remember(&mut self, finalized: FinalizedState) {
+        if self.state_history == 0 {
+            return;
+        }
+        match self.history.back_mut() {
+            Some(last) if last.header.height == finalized.header.height => {
+                // A commit with more signatures for the same block.
+                if last.commit.signatures.len() < finalized.commit.signatures.len() {
+                    last.commit = finalized.commit;
+                }
+            }
+            Some(last) if last.header.height > finalized.header.height => {}
+            _ => self.history.push_back(finalized),
+        }
+        self.trim_history();
+    }
+
+    /// Drop states more than `state_history` blocks below the tip.
+    fn trim_history(&mut self) {
+        let tip = self.height();
+        while self.history.front().is_some_and(|oldest| {
+            self.state_history == 0 || oldest.header.height + (self.state_history as u64) < tip
+        }) {
+            self.history.pop_front();
+        }
+    }
+
+    /// A proof of `address`'s account at `height` (the finalized tip when
+    /// `None`), for a client that does not follow the chain (see
+    /// [`crate::light`]). Heights below the tip can be proven while their
+    /// state is kept (see [`Self::set_state_history`]).
+    pub fn account_proof_at(
+        &self,
+        address: Address,
+        height: Option<u64>,
+    ) -> Result<crate::light::AccountProof, String> {
+        match height {
+            None => return self.account_proof(address),
+            Some(h) if h == self.height() && self.tip_commit.is_some() => {
+                return self.account_proof(address)
+            }
+            _ => {}
+        }
+        let height = height.expect("handled above");
+        let Some(finalized) = self.history.iter().find(|f| f.header.height == height) else {
+            return Err(match self.provable_heights() {
+                Some((low, high)) => format!(
+                    "the state at height {height} is not kept; this node proves heights {low} to {high}"
+                ),
+                None => format!("the state at height {height} is not kept"),
+            });
+        };
+        let state = &finalized.state;
+        Ok(crate::light::AccountProof {
+            header: finalized.header.clone(),
+            commit: finalized.commit.clone(),
+            voters: finalized.voters.clone(),
+            address,
+            account: state.exists(&address).then(|| state.get_account(&address)),
+            proof: state.proof(&address),
+        })
+    }
+
     /// A proof of `address`'s account at the finalized tip, for a client
-    /// that does not follow the chain (see [`crate::light`]). Only the tip
-    /// can be proven: past states are not kept.
+    /// that does not follow the chain (see [`crate::light`]).
     pub fn account_proof(&self, address: Address) -> Result<crate::light::AccountProof, String> {
         let commit = self
             .tip_commit
@@ -1246,6 +1370,17 @@ impl<S: Storage> Blockchain<S> {
             )
             .map_err(|err| err.to_string())?;
 
+        // The block's last commit finalizes the parent: keep the parent's
+        // state for proofs, unless its own commit already put it there.
+        if let Some(last) = &block.last_commit {
+            let parent = FinalizedState {
+                header: self.tip().header.clone(),
+                commit: last.clone(),
+                voters: crate::light::voters_of(&self.tip_voters),
+                state: self.state.clone(),
+            };
+            self.remember(parent);
+        }
         self.state = self.storage.committed_state(execution.state);
         self.scorer = execution.scorer;
         self.validators = execution.validators;
@@ -1262,6 +1397,7 @@ impl<S: Storage> Blockchain<S> {
         self.evidence_pool
             .retain(|e| !validators.is_punished(&e.offence_key()));
         self.tip_block = block;
+        self.remember_tip();
         Ok(())
     }
 
@@ -3498,6 +3634,91 @@ mod tests {
         stranger.voters[0].stake += 1;
         assert!(refused(&stranger).contains("not the ones you trust"));
         assert!(proof.verify("another-chain", &trusted).is_err());
+    }
+
+    /// A chain of blocks 1..=8, each paying `recipient` one more NXR from
+    /// block 2 on, keeping three states below the tip; the tip finalized.
+    fn chain_with_history(recipient: Address) -> Net {
+        let mut net = Net::new(&[ClusterId::AFRICA; 4]);
+        net.chain.set_state_history(3);
+        net.advance(1);
+        for slot in 2..=8 {
+            net.transfer(slot - 2, ClusterId::AFRICA, recipient, 1);
+            net.advance(slot);
+        }
+        net.finalize_tip();
+        net
+    }
+
+    #[test]
+    fn account_proofs_at_kept_heights_verify() {
+        use crate::light::{voters_commitment, voters_of};
+        let recipient = addr_of(&key(9));
+        let mut net = chain_with_history(recipient);
+        let chain_id = net.chain.config.chain_id.clone();
+        let trusted = voters_commitment(&voters_of(net.chain.tip_voters()));
+        assert_eq!(net.chain.provable_heights(), Some((5, 8)));
+        for height in 5..=8 {
+            let proof = net.chain.account_proof_at(recipient, Some(height)).unwrap();
+            assert_eq!(proof.header.height, height);
+            let account = proof.verify(&chain_id, &trusted).unwrap();
+            // Block h holds the (h - 1)th payment.
+            assert_eq!(account.balance, Account::nxr_to_base(height - 1));
+        }
+        assert_eq!(
+            net.chain.account_proof_at(recipient, None).unwrap(),
+            net.chain.account_proof(recipient).unwrap()
+        );
+
+        // A past account under the tip's header does not verify.
+        let mut moved = net.chain.account_proof_at(recipient, Some(6)).unwrap();
+        let tip = net.chain.account_proof(recipient).unwrap();
+        moved.header = tip.header;
+        moved.commit = tip.commit;
+        assert!(moved
+            .verify(&chain_id, &trusted)
+            .unwrap_err()
+            .contains("state root"));
+
+        let err = net.chain.account_proof_at(recipient, Some(4)).unwrap_err();
+        assert!(err.contains("proves heights 5 to 8"), "{err}");
+        assert!(net.chain.account_proof_at(recipient, Some(9)).is_err());
+
+        net.chain.set_state_history(0);
+        assert_eq!(net.chain.provable_heights(), Some((8, 8)));
+        assert!(net.chain.account_proof_at(recipient, Some(7)).is_err());
+        assert!(net.chain.account_proof_at(recipient, Some(8)).is_ok());
+    }
+
+    /// A node that syncs the blocks, learning each commit from the next
+    /// block, proves the same past states from a durable store.
+    #[test]
+    fn account_proofs_at_kept_heights_from_a_durable_store() {
+        let recipient = addr_of(&key(9));
+        let net = chain_with_history(recipient);
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::RedbStorage::open(dir.path().join("chain.redb")).unwrap();
+        let mut synced =
+            Blockchain::bootstrap(net.chain.config.clone(), net.genesis.clone(), storage).unwrap();
+        synced.set_state_history(3);
+        for height in 1..=net.chain.height() {
+            let block = net.chain.block_by_height(height).unwrap().unwrap();
+            synced.apply_block(block).unwrap();
+        }
+        assert_eq!(synced.provable_heights(), Some((5, 7)), "tip not final yet");
+        synced
+            .record_commit(net.chain.tip_commit().unwrap().clone())
+            .unwrap();
+        assert_eq!(synced.provable_heights(), Some((5, 8)));
+        for height in 5..=8 {
+            for address in [recipient, addr_of(&key(77))] {
+                let ours = synced.account_proof_at(address, Some(height)).unwrap();
+                let theirs = net.chain.account_proof_at(address, Some(height)).unwrap();
+                assert_eq!(ours.account, theirs.account, "height {height}");
+                assert_eq!(ours.proof, theirs.proof, "height {height}");
+                assert_eq!(ours.header.hash(), theirs.header.hash());
+            }
+        }
     }
 
     #[test]

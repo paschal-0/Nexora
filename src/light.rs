@@ -1,7 +1,8 @@
 //! Verifiable account reads, for clients that do not follow the chain.
 //!
-//! A node answers `nexora_getAccountProof` with an [`AccountProof`]: the
-//! finalized tip's header, the commit that finalized it, the keys and
+//! A node answers `nexora_getAccountProof` with an [`AccountProof`]: a
+//! finalized block's header (the tip's, or a recent one's while the node
+//! keeps its state), the commit that finalized it, the keys and
 //! stakes of the validators who voted on it, the account, and its path in
 //! the state tree. [`AccountProof::verify`] checks that:
 //!
@@ -34,8 +35,8 @@
 //!   bonded and slashable, so a trusted state expires after a trusting
 //!   period shorter than the unbonding period; after that, anchor anew.
 //!
-//! Only the tip is served (past states are not kept), so a client keeps up
-//! by updating at least once per trusting period, and more often while the
+//! Light blocks are served for the tip only, so a client keeps up by
+//! updating at least once per trusting period, and more often while the
 //! set changes quickly.
 
 use crate::consensus::finality::{signed_power, verify_commit_with};
