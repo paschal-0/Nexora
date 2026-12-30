@@ -98,6 +98,31 @@ impl RpcClient {
         super::format::parse_hex_bytes(&hex)
     }
 
+    /// The blocks the peer holds in `from..=to`, with their receipts, in
+    /// height order; the highest first if they do not all fit one response.
+    /// Undecodable entries are an error; nothing else is checked here.
+    pub async fn raw_blocks(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> Result<
+        Vec<(
+            crate::types::block::Block,
+            Vec<crate::execution::TransactionReceipt>,
+        )>,
+        String,
+    > {
+        let entries: Vec<String> = self
+            .inner
+            .request("nexora_getRawBlocks", rpc_params![from, to])
+            .await
+            .map_err(|e| self.err(e))?;
+        entries
+            .iter()
+            .map(|hex| super::backfill::decode_block(&super::format::parse_hex_bytes(hex)?))
+            .collect()
+    }
+
     /// Submit an already signed transaction; returns its hash.
     pub async fn send(
         &self,

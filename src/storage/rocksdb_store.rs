@@ -378,6 +378,30 @@ impl Storage for RocksDbStorage {
         !matches!(self.canonical_tip(), Ok(None))
     }
 
+    fn put_history(&mut self, blocks: Vec<(Block, Vec<TransactionReceipt>)>) -> StorageResult<()> {
+        let height_cf = self.cf(CF_BLOCK_HEIGHTS)?;
+        let block_cf = self.cf(CF_BLOCKS)?;
+        let receipts_cf = self.cf(CF_RECEIPTS)?;
+        let mut batch = WriteBatch::default();
+        for (block, receipts) in &blocks {
+            let height = block.header.height;
+            let hash = block.hash();
+            if let Some(existing) = self.db.get_cf(&height_cf, Self::height_key(height))? {
+                if existing.as_slice() != hash.as_bytes() {
+                    return Err(StorageError::Conflict(format!(
+                        "height {height} already stores a different block"
+                    )));
+                }
+            }
+            batch.put_cf(&height_cf, Self::height_key(height), hash.as_bytes());
+            batch.put_cf(&block_cf, hash.as_bytes(), Self::serialize(block)?);
+            batch.put_cf(&receipts_cf, hash.as_bytes(), Self::serialize(receipts)?);
+            self.index_transactions(&mut batch, block, hash)?;
+        }
+        self.db.write(batch)?;
+        Ok(())
+    }
+
     fn put_block(&mut self, block: Block) -> StorageResult<()> {
         let height = block.header.height;
         let hash = block.hash();

@@ -89,6 +89,7 @@ struct Inner {
     late_precommits: u64,
     signing_paused: bool,
     blocks_pruned: u64,
+    blocks_backfilled: u64,
 }
 
 /// A finalized block, as the metrics see it.
@@ -164,6 +165,7 @@ impl Metrics {
                 late_precommits: 0,
                 signing_paused: false,
                 blocks_pruned: 0,
+                blocks_backfilled: 0,
             }),
         }
     }
@@ -255,6 +257,15 @@ impl Metrics {
 
     pub fn blocks_pruned(&self, count: u64) {
         self.with(|m| m.blocks_pruned += count);
+    }
+
+    pub fn blocks_backfilled(&self, count: u64) {
+        self.with(|m| m.blocks_backfilled += count);
+    }
+
+    /// Blocks history backfill has stored since this process started.
+    pub fn backfilled(&self) -> u64 {
+        self.with(|m| m.blocks_backfilled)
     }
 
     /// Blocks finalized per producer cluster since this process started.
@@ -573,6 +584,12 @@ impl Metrics {
             "nexora_blocks_pruned_total",
             "Old blocks deleted by --prune-blocks.",
             m.blocks_pruned,
+        );
+        counter(
+            &mut out,
+            "nexora_blocks_backfilled_total",
+            "Blocks below a restored snapshot fetched by history backfill.",
+            m.blocks_backfilled,
         );
         out
     }

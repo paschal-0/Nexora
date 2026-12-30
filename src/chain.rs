@@ -619,9 +619,107 @@ impl<S: Storage> Blockchain<S> {
         self.storage.earliest_block().map_err(|err| err.to_string())
     }
 
+    /// The heights history backfill should fetch next, `(from, to)`
+    /// inclusive and at most `max` of them: just below the earliest block
+    /// held, down to genesis or, when pruning keeps `keep` blocks (0: all),
+    /// down to where the pruner would delete. `None` once nothing is missing.
+    pub fn history_gap(&self, keep: u64, max: u64) -> Result<Option<(u64, u64)>, String> {
+        let Some(earliest) = self.earliest_block()? else {
+            return Ok(None);
+        };
+        let floor = if keep == 0 {
+            1
+        } else {
+            (self.finalized_height() + 1).saturating_sub(keep).max(1)
+        };
+        if earliest <= floor {
+            return Ok(None);
+        }
+        let to = earliest - 1;
+        let from = to.saturating_sub(max.max(1) - 1).max(floor);
+        Ok(Some((from, to)))
+    }
+
+    /// Verify blocks fetched for the gap below the earliest block held
+    /// ([`Self::history_gap`]) and store them with their receipts. They come
+    /// in height order and must end just below the earliest block held.
+    /// Each must hash to the parent hash of the block above it, so trust
+    /// runs down from blocks this node already holds, and bodies and
+    /// receipts are checked against the headers. No header commits to a
+    /// receipt's error message, so those are dropped. Returns how many
+    /// blocks were stored.
+    pub fn backfill(
+        &mut self,
+        blocks: Vec<(Block, Vec<TransactionReceipt>)>,
+    ) -> Result<usize, String> {
+        if blocks.is_empty() {
+            return Ok(0);
+        }
+        let stored = |height: u64| -> Result<Block, String> {
+            self.storage
+                .get_block_by_height(height)
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| format!("block {height} is missing"))
+        };
+        let earliest = self
+            .earliest_block()?
+            .ok_or_else(|| "no block above genesis to backfill below".to_string())?;
+        let mut expected = stored(earliest)?.header.parent_hash;
+        let mut height = earliest;
+        let mut checked = Vec::with_capacity(blocks.len());
+        for (block, receipts) in blocks.into_iter().rev() {
+            height -= 1;
+            if height == 0 {
+                return Err("backfill reached genesis".to_string());
+            }
+            if block.header.height != height {
+                return Err(format!(
+                    "expected block {height}, got block {}",
+                    block.header.height
+                ));
+            }
+            if block.hash() != expected {
+                return Err(format!(
+                    "block {height} does not link to the block above it"
+                ));
+            }
+            if !block.verify_tx_root() || !block.verify_evidence_root() {
+                return Err(format!("block {height}'s body does not match its header"));
+            }
+            let receipts_match = receipts.len() == block.transactions.len()
+                && receipts
+                    .iter()
+                    .zip(&block.transactions)
+                    .all(|(receipt, tx)| receipt.tx_hash == tx.hash())
+                && ExecutionEngine::receipts_root(&receipts) == block.header.receipts_root;
+            if !receipts_match {
+                return Err(format!("block {height}'s receipts do not match its header"));
+            }
+            expected = block.header.parent_hash;
+            let receipts = receipts
+                .into_iter()
+                .map(|receipt| TransactionReceipt {
+                    error: None,
+                    ..receipt
+                })
+                .collect();
+            checked.push((block, receipts));
+        }
+        if height == 1 && expected != stored(0)?.hash() {
+            return Err("block 1 does not link to genesis".to_string());
+        }
+        checked.reverse();
+        let count = checked.len();
+        self.storage
+            .put_history(checked)
+            .map_err(|err| err.to_string())?;
+        Ok(count)
+    }
+
     /// Included transactions sent from or to `address`, newest first: at
     /// most `limit`, strictly before `before` (height, index) when given.
-    /// Nodes restored from a snapshot know only what came after it.
+    /// A node restored from a snapshot knows what came before it once
+    /// history backfill has fetched it.
     pub fn address_history(
         &self,
         address: Address,
@@ -2355,6 +2453,177 @@ mod tests {
         let reopened =
             Blockchain::open(net.chain.config.clone(), RedbStorage::open(&path).unwrap()).unwrap();
         assert_eq!(reopened.tip().hash(), net.chain.tip().hash());
+    }
+
+    /// Blocks and receipts of `from..=to` as `source` holds them.
+    fn history_of<S: Storage>(
+        source: &Blockchain<S>,
+        from: u64,
+        to: u64,
+    ) -> Vec<(Block, Vec<TransactionReceipt>)> {
+        (from..=to)
+            .map(|height| {
+                let block = source.block_by_height(height).unwrap().unwrap();
+                let receipts = source
+                    .receipts_by_block_hash(block.hash())
+                    .unwrap()
+                    .unwrap();
+                (block, receipts)
+            })
+            .collect()
+    }
+
+    /// Restore `net`'s tip into `storage`, backfill everything from `net` in
+    /// batches of 4, and check the history matches.
+    fn restore_and_backfill<S: Storage>(net: &Net, storage: S) {
+        let trusted = net.chain.tip().hash();
+        let mut restored = Blockchain::restore(
+            net.chain.config.clone(),
+            net.genesis.clone(),
+            storage,
+            net.chain.snapshot(),
+            trusted,
+        )
+        .unwrap();
+        let sender = addr_of(&net.sender);
+        let height = restored.height();
+        // Only the snapshot block's own transactions, to start with.
+        let before = restored.address_history(sender, None, 100).unwrap();
+        assert!(before
+            .iter()
+            .all(|(block, _, _)| block.header.height == height));
+        assert_eq!(
+            restored.history_gap(0, 4).unwrap(),
+            Some((height - 4, height - 1))
+        );
+
+        let mut batches = 0;
+        while let Some((from, to)) = restored.history_gap(0, 4).unwrap() {
+            let stored = restored.backfill(history_of(&net.chain, from, to)).unwrap();
+            assert_eq!(stored as u64, to - from + 1);
+            batches += 1;
+        }
+        assert_eq!(batches, (height - 1).div_ceil(4));
+        assert_eq!(restored.earliest_block().unwrap(), Some(1));
+
+        let hashes = |chain: &Blockchain<S>| -> Vec<(u64, Hash)> {
+            chain
+                .address_history(sender, None, 100)
+                .unwrap()
+                .iter()
+                .map(|(block, index, _)| (block.header.height, block.transactions[*index].hash()))
+                .collect()
+        };
+        let expected: Vec<(u64, Hash)> = net
+            .chain
+            .address_history(sender, None, 100)
+            .unwrap()
+            .iter()
+            .map(|(block, index, _)| (block.header.height, block.transactions[*index].hash()))
+            .collect();
+        assert!(expected.len() as u64 > height / 2);
+        assert_eq!(hashes(&restored), expected);
+        let tx = expected.last().unwrap().1;
+        let (_, _, receipt) = restored.transaction_by_hash(tx).unwrap().unwrap();
+        assert!(receipt.unwrap().success);
+    }
+
+    #[test]
+    fn test_backfill_restores_history_below_a_snapshot() {
+        let net = busy_net();
+        restore_and_backfill(&net, InMemoryStorage::new());
+        let dir = tempfile::tempdir().unwrap();
+        restore_and_backfill(
+            &net,
+            crate::storage::RedbStorage::open(dir.path().join("chain.redb")).unwrap(),
+        );
+    }
+
+    #[cfg(feature = "rocksdb-storage")]
+    #[test]
+    fn test_backfill_restores_history_below_a_snapshot_on_rocksdb() {
+        let dir = tempfile::tempdir().unwrap();
+        restore_and_backfill(
+            &busy_net(),
+            crate::storage::RocksDbStorage::open(dir.path()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_backfill_refuses_what_does_not_link() {
+        let net = busy_net();
+        let trusted = net.chain.tip().hash();
+        let mut restored = Blockchain::restore(
+            net.chain.config.clone(),
+            net.genesis.clone(),
+            InMemoryStorage::new(),
+            net.chain.snapshot(),
+            trusted,
+        )
+        .unwrap();
+        let h = restored.height();
+        let refused = |restored: &mut Blockchain, batch| {
+            let err = restored.backfill(batch).unwrap_err();
+            assert_eq!(
+                restored.earliest_block().unwrap(),
+                Some(h),
+                "nothing stored"
+            );
+            err
+        };
+
+        // Not next to the earliest block held.
+        let err = refused(&mut restored, history_of(&net.chain, h - 4, h - 2));
+        assert!(err.contains("expected block"), "{err}");
+        // A gap inside the batch.
+        let mut gapped = history_of(&net.chain, h - 4, h - 1);
+        gapped.remove(1);
+        assert!(refused(&mut restored, gapped).contains("expected block"));
+        // A block from another chain at the right height.
+        let other = busy_net_with_offset(1);
+        let mut foreign = history_of(&net.chain, h - 2, h - 1);
+        foreign[0] = history_of(&other.chain, h - 2, h - 2).remove(0);
+        assert!(refused(&mut restored, foreign).contains("does not link"));
+        // Receipts that do not match the header.
+        let mut lying = history_of(&net.chain, h - 2, h - 1);
+        let (block, receipts) = &mut lying[1];
+        assert!(!block.transactions.is_empty());
+        receipts[0].gas_used += 1;
+        assert!(refused(&mut restored, lying).contains("receipts"));
+        let mut short = history_of(&net.chain, h - 2, h - 1);
+        short[1].1.clear();
+        assert!(refused(&mut restored, short).contains("receipts"));
+
+        // Error text is not committed to, so it is not kept.
+        let mut worded = history_of(&net.chain, h - 2, h - 1);
+        worded[1].1[0].error = Some("made up".to_string());
+        restored.backfill(worded).unwrap();
+        let block = restored.block_by_height(h - 1).unwrap().unwrap();
+        let receipts = restored
+            .receipts_by_block_hash(block.hash())
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipts[0].error, None);
+
+        // With pruning, only down to what the pruner keeps.
+        let keep = 5;
+        let floor = restored.finalized_height() + 1 - keep;
+        assert_eq!(
+            restored.history_gap(keep, 64).unwrap(),
+            Some((floor, h - 3))
+        );
+    }
+
+    /// Like [`busy_net`], with different transfers, so its blocks differ.
+    fn busy_net_with_offset(offset: u8) -> Net {
+        let mut net = Net::new(&[ClusterId::AFRICA, ClusterId::EUROPE]);
+        let per_epoch = net.chain.config.slots_per_epoch;
+        for (nonce, slot) in (1..=per_epoch + 3).enumerate() {
+            let to = addr_of(&key(100 + offset + nonce as u8));
+            net.transfer(nonce as u64, ClusterId::AFRICA, to, 2);
+            net.advance(slot);
+        }
+        net
     }
 
     /// An encoded snapshot assembled by hand, accounts in the order given.

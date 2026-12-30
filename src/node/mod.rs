@@ -7,6 +7,7 @@
 
 pub mod anchor;
 pub mod attest;
+pub mod backfill;
 pub mod client;
 pub mod consensus;
 pub mod dev;

@@ -209,6 +209,18 @@ struct RunArgs {
     /// (see `nexora snapshots`). The snapshot is verified against it.
     #[arg(long, requires = "snapshot_from")]
     trusted_block: Option<String>,
+
+    /// Fetch the blocks below the earliest one this node holds (a node
+    /// restored from a snapshot holds none before it) from this node's RPC,
+    /// so transaction lookups and address history reach back past the
+    /// snapshot. Every block is verified; the peer need not be trusted.
+    /// Defaults to --snapshot-from.
+    #[arg(long, conflicts_with = "no_backfill")]
+    backfill_from: Option<String>,
+
+    /// Do not fetch the history below a restored snapshot.
+    #[arg(long)]
+    no_backfill: bool,
 }
 
 #[derive(Subcommand)]
@@ -1148,6 +1160,16 @@ async fn run_on<S: Storage + Send + 'static>(
     if args.prune_blocks > 0 {
         tokio::spawn(nexora::node::pruner::run_pruner(
             service.chain(),
+            args.prune_blocks,
+            service.metrics(),
+        ));
+    }
+    let backfill_from = args.backfill_from.clone().or(args.snapshot_from.clone());
+    if let Some(url) = backfill_from.filter(|_| !args.no_backfill) {
+        let client = RpcClient::new(&url)?;
+        tokio::spawn(nexora::node::backfill::run_backfiller(
+            service.chain(),
+            client,
             args.prune_blocks,
             service.metrics(),
         ));

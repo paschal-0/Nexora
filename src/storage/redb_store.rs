@@ -410,6 +410,35 @@ impl Storage for RedbStorage {
         txn.commit().map_err(db_err)
     }
 
+    fn put_history(&mut self, blocks: Vec<(Block, Vec<TransactionReceipt>)>) -> StorageResult<()> {
+        let mut encoded = Vec::with_capacity(blocks.len());
+        for (block, receipts) in &blocks {
+            let hash = block.hash();
+            self.ensure_height_free(block.header.height, hash)?;
+            encoded.push((hash, Self::encode(block)?, Self::encode(receipts)?));
+        }
+        let txn = self.db.begin_write().map_err(db_err)?;
+        for ((block, _), (hash, block_bytes, receipts_bytes)) in blocks.iter().zip(&encoded) {
+            let key = hash.as_bytes().as_slice();
+            {
+                txn.open_table(HEIGHTS)
+                    .map_err(db_err)?
+                    .insert(block.header.height, key)
+                    .map_err(db_err)?;
+                txn.open_table(BLOCKS)
+                    .map_err(db_err)?
+                    .insert(key, block_bytes.as_slice())
+                    .map_err(db_err)?;
+                txn.open_table(RECEIPTS)
+                    .map_err(db_err)?
+                    .insert(key, receipts_bytes.as_slice())
+                    .map_err(db_err)?;
+            }
+            Self::index_transactions(&txn, block, *hash)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
     fn get_tx_location(&self, tx_hash: Hash) -> StorageResult<Option<TxLocation>> {
         let txn = self.db.begin_read().map_err(db_err)?;
         let table = txn.open_table(TX_INDEX).map_err(db_err)?;

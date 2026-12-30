@@ -1445,6 +1445,107 @@ async fn fresh_node_syncs_from_a_snapshot_and_follows() {
     assert!(chain.lock().unwrap().block_by_height(1).unwrap().is_none());
 }
 
+/// A node restored from a snapshot fetches the history below it from a
+/// peer's RPC, verifying every block, until its address history matches
+/// the peer's. Pointed at a peer that holds no older blocks, it gives up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_node_backfills_its_history_over_rpc() {
+    use nexora::node::backfill::run_backfiller;
+    use nexora::node::metrics::Metrics;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = shared(dev_chain_on(
+        RedbStorage::open(dir.path().join("source.redb")).unwrap(),
+    ));
+    let mut net = LocalNet::new(vec![driver(chain, Some(dev::validator_key()))]);
+    let mut load = TransferLoad {
+        faucet: dev::faucet_key(),
+        nonce: 0,
+        next: 0,
+        accounts: 50,
+        per_block: 3,
+    };
+    load.grow_to(&mut net, 150);
+    let server = net.chain(0);
+    let (height, trusted, snapshot) = {
+        let chain = server.lock().unwrap();
+        (chain.height(), chain.tip().hash(), chain.snapshot())
+    };
+    let (config, genesis) = dev::genesis(GENESIS_MS).into_parts().unwrap();
+    let cache = SnapshotCache::new();
+    cache.insert(nexora::snapshot::EncodedSnapshot::new(&snapshot));
+    let (handle, addr) = rpc::start("127.0.0.1:0".parse().unwrap(), server.clone(), None, cache)
+        .await
+        .unwrap();
+    let client = RpcClient::new(&format!("http://{addr}")).unwrap();
+    let bytes = snapshots::fetch_bytes(&client, &config.chain_id, height, trusted)
+        .await
+        .unwrap();
+    let restore = |name: &str| {
+        let storage = RedbStorage::open(dir.path().join(name)).unwrap();
+        shared(
+            Blockchain::restore_encoded(config.clone(), genesis.clone(), storage, &bytes, trusted)
+                .unwrap(),
+        )
+    };
+
+    let restored = restore("restored.redb");
+    let faucet = Address::from_public_key(&dev::faucet_key().public_key());
+    let history = |chain: &SharedChain<RedbStorage>| -> Vec<Hash> {
+        chain
+            .lock()
+            .unwrap()
+            .address_history(faucet, None, 1_000)
+            .unwrap()
+            .iter()
+            .map(|(block, index, _)| block.transactions[*index].hash())
+            .collect()
+    };
+    assert!(history(&restored).len() < 10);
+
+    let metrics = Arc::new(Metrics::new());
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        run_backfiller(restored.clone(), client, 0, metrics.clone()),
+    )
+    .await
+    .expect("backfill finishes");
+    handle.stop().unwrap();
+    let expected = history(&server);
+    assert!(expected.len() > 300, "{}", expected.len());
+    assert_eq!(history(&restored), expected);
+    assert_eq!(restored.lock().unwrap().earliest_block().unwrap(), Some(1));
+    assert_eq!(metrics.backfilled(), height - 1);
+
+    // A peer restored from the same snapshot holds nothing below it.
+    let bare = restore("bare.redb");
+    let (handle, addr) = rpc::start(
+        "127.0.0.1:0".parse().unwrap(),
+        bare.clone(),
+        None,
+        SnapshotCache::new(),
+    )
+    .await
+    .unwrap();
+    let other = restore("other.redb");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_backfiller(
+            other.clone(),
+            RpcClient::new(&format!("http://{addr}")).unwrap(),
+            0,
+            Arc::new(Metrics::new()),
+        ),
+    )
+    .await
+    .expect("a backfill with nothing to fetch gives up");
+    handle.stop().unwrap();
+    assert_eq!(
+        other.lock().unwrap().earliest_block().unwrap(),
+        Some(height)
+    );
+}
+
 /// New blocks and heads arrive over WebSocket as the chain grows.
 #[tokio::test]
 async fn websocket_subscriptions_stream_new_blocks() {

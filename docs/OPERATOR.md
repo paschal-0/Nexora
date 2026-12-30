@@ -132,6 +132,15 @@ votes.
    … --snapshot-from http://<rpc of a trusted node>:8545 --trusted-block 120000:0x…
    ```
 
+   The node starts at the snapshot block. In the background, it then
+   fetches the older blocks from the same node, so transaction lookups
+   and address history reach back to genesis. Every block is checked
+   against the one above it, down from the trusted block, so the peer
+   doesn't need to be trusted. If that node has pruned old blocks, name
+   an archive node with `--backfill-from <rpc url>`. To skip this, pass
+   `--no-backfill`. Under `--prune-blocks`, the node fetches only what it
+   would keep. `nexora_blocks_backfilled_total` counts the blocks fetched.
+
 2. Once the node has caught up, fund your operator account: use the faucet
    for fees, and the coordinator provides stake for incentivized
    participants. Then register from the machine holding the operator key:

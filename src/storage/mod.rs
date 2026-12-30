@@ -235,6 +235,20 @@ pub trait Storage: Clone {
     }
 
     fn put_block(&mut self, block: Block) -> StorageResult<()>;
+
+    /// Store blocks with their receipts, indexing their transactions, and
+    /// touch nothing else (not the tip, not the state): history a node
+    /// restored from a snapshot fetches for the heights below it. Durable
+    /// stores write a batch atomically, so no block lands without its
+    /// receipts.
+    fn put_history(&mut self, blocks: Vec<(Block, Vec<TransactionReceipt>)>) -> StorageResult<()> {
+        for (block, receipts) in blocks {
+            let hash = block.hash();
+            self.put_block(block)?;
+            self.put_receipts(hash, receipts)?;
+        }
+        Ok(())
+    }
     fn get_block_by_height(&self, height: u64) -> StorageResult<Option<Block>>;
     fn get_block_by_hash(&self, hash: Hash) -> StorageResult<Option<Block>>;
     fn put_receipts(

@@ -16,6 +16,7 @@
 //! | `nexora_suggestFee`        | none                    | [`FeeSuggestionJson`] |
 //! | `nexora_getSnapshots`      | none                    | `[SnapshotInfoJson]` |
 //! | `nexora_getSnapshotChunk`  | `[height, index]`       | chunk `"0x…"`      |
+//! | `nexora_getRawBlocks`      | `[from, to]` (≤ 64)     | `["0x…"]`, block and receipts each (see [`super::backfill`]) |
 //!
 //! Subscriptions, over WebSocket on the same port:
 //!
@@ -917,6 +918,40 @@ where
                 .and_then(|i| snapshot.chunk(i))
                 .ok_or_else(|| invalid_params("chunk index out of range"))?;
             Ok::<_, ErrorObjectOwned>(hex0x(chunk))
+        })
+        .expect("unique method name");
+
+    module
+        .register_method("nexora_getRawBlocks", |params, chain, _| {
+            use super::backfill::{encode_block, MAX_BLOCKS_PER_REQUEST, MAX_RESPONSE_BYTES};
+            let (from, to): (u64, u64) = params.parse()?;
+            if to < from || to - from >= MAX_BLOCKS_PER_REQUEST {
+                return Err(invalid_params(format!(
+                    "ask for 1 to {MAX_BLOCKS_PER_REQUEST} blocks, from <= to"
+                )));
+            }
+            // Highest first, so a response cut short by size still ends at
+            // `to`, next to the blocks the asker holds.
+            let chain = lock(chain);
+            let mut entries = Vec::new();
+            let mut bytes = 0;
+            for height in (from..=to).rev() {
+                let Some(block) = chain.block_by_height(height).map_err(chain_error)? else {
+                    break;
+                };
+                let receipts = chain
+                    .receipts_by_block_hash(block.hash())
+                    .map_err(chain_error)?
+                    .unwrap_or_default();
+                let encoded = encode_block(&block, &receipts);
+                bytes += encoded.len();
+                if bytes > MAX_RESPONSE_BYTES && !entries.is_empty() {
+                    break;
+                }
+                entries.push(hex0x(&encoded));
+            }
+            entries.reverse();
+            Ok::<_, ErrorObjectOwned>(entries)
         })
         .expect("unique method name");
 
