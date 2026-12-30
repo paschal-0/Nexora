@@ -2,6 +2,13 @@
 //! thousands of mutations of the valid inputs. Deterministic and quick, so
 //! it runs on every CI build; the open-ended runs are `fuzz/` with
 //! cargo-fuzz.
+//!
+//! `soak` (ignored) is the long run for machines without cargo-fuzz: the
+//! same mutations, stacked, round-robin over every target until a deadline,
+//! saving any input that panics. It is not coverage-guided, so it is weaker
+//! than libFuzzer per hour. Run it optimized but with overflow checks on:
+//! `CARGO_PROFILE_DEV_OPT_LEVEL=3 NEXORA_FUZZ_SECONDS=86400 cargo test
+//! --test fuzz_smoke soak -- --ignored --nocapture`.
 
 use nexora::chain::Blockchain;
 use nexora::crypto::{Address, PrivateKey};
@@ -112,8 +119,7 @@ fn dev_chain_with_block() -> (Blockchain, nexora::types::block::Block) {
     (chain, block)
 }
 
-#[test]
-fn wire_messages() {
+fn wire_seeds() -> Vec<Vec<u8>> {
     let (_, block) = dev_chain_with_block();
     let seeds = vec![
         serde_json::to_vec(&WireRequest::Gossip(Box::new(NetMessage::Status {
@@ -127,11 +133,15 @@ fn wire_messages() {
         .unwrap(),
         serde_json::to_vec(&WireResponse::Ack).unwrap(),
     ];
-    run("wire", fuzzing::wire_message, &seeds, 3_000);
+    seeds
 }
 
 #[test]
-fn gossip_messages() {
+fn wire_messages() {
+    run("wire", fuzzing::wire_message, &wire_seeds(), 3_000);
+}
+
+fn gossip_seeds() -> Vec<Vec<u8>> {
     let (chain, block) = dev_chain_with_block();
     let tx = block.transactions[0].clone();
     let key = dev::validator_key();
@@ -156,11 +166,15 @@ fn gossip_messages() {
             prevotes: vec![vote],
         }),
     ];
-    run("gossip", fuzzing::gossip_message, &seeds, 3_000);
+    seeds
 }
 
 #[test]
-fn blocks() {
+fn gossip_messages() {
+    run("gossip", fuzzing::gossip_message, &gossip_seeds(), 3_000);
+}
+
+fn block_seeds() -> Vec<Vec<u8>> {
     let (_, block) = dev_chain_with_block();
     let mut seeds = vec![serde_json::to_vec(&block).unwrap()];
     // Structurally valid variants reach deeper checks than byte noise.
@@ -174,19 +188,27 @@ fn blocks() {
     for variant in [wrong_height, no_txs, far_slot] {
         seeds.push(serde_json::to_vec(&variant).unwrap());
     }
-    run("block", fuzzing::block, &seeds, 2_000);
+    seeds
+}
+
+#[test]
+fn blocks() {
+    run("block", fuzzing::block, &block_seeds(), 2_000);
+}
+
+fn snapshot_seeds() -> Vec<Vec<u8>> {
+    let (mut chain, block) = dev_chain_with_block();
+    chain.apply_block(block).unwrap();
+    let seeds = vec![chain.snapshot().encode()];
+    seeds
 }
 
 #[test]
 fn snapshots() {
-    let (mut chain, block) = dev_chain_with_block();
-    chain.apply_block(block).unwrap();
-    let seeds = vec![chain.snapshot().encode()];
-    run("snapshot", fuzzing::snapshot, &seeds, 3_000);
+    run("snapshot", fuzzing::snapshot, &snapshot_seeds(), 3_000);
 }
 
-#[test]
-fn staking_calls() {
+fn staking_seeds() -> Vec<Vec<u8>> {
     let id = ValidatorId(Address([3; 20]));
     let key = PrivateKey::from_bytes(&[4; 32]);
     let seeds = vec![
@@ -230,11 +252,15 @@ fn staking_calls() {
         }
         .encode(),
     ];
-    run("staking", fuzzing::staking_call, &seeds, 5_000);
+    seeds
 }
 
 #[test]
-fn attest_packets() {
+fn staking_calls() {
+    run("staking", fuzzing::staking_call, &staking_seeds(), 5_000);
+}
+
+fn attest_seeds() -> Vec<Vec<u8>> {
     let key = PrivateKey::from_bytes(&[5; 32]);
     let seeds = vec![
         Challenge {
@@ -252,11 +278,15 @@ fn attest_packets() {
         .encode()
         .to_vec(),
     ];
-    run("attest", fuzzing::attest_packet, &seeds, 5_000);
+    seeds
 }
 
 #[test]
-fn transaction_json() {
+fn attest_packets() {
+    run("attest", fuzzing::attest_packet, &attest_seeds(), 5_000);
+}
+
+fn tx_seeds() -> Vec<Vec<u8>> {
     let tx = TransactionBuilder::new(3, ClusterId::ASIA)
         .chain_id("nexora-dev")
         .to(Address([8; 20]))
@@ -264,11 +294,15 @@ fn transaction_json() {
         .data(vec![1, 2, 3])
         .sign(&PrivateKey::from_bytes(&[6; 32]));
     let seeds = vec![serde_json::to_vec(&TransactionJson::from(&tx)).unwrap()];
-    run("tx", fuzzing::transaction_json, &seeds, 5_000);
+    seeds
 }
 
 #[test]
-fn light_blocks() {
+fn transaction_json() {
+    run("tx", fuzzing::transaction_json, &tx_seeds(), 5_000);
+}
+
+fn light_seeds() -> Vec<Vec<u8>> {
     let (mut chain, block) = dev_chain_with_block();
     chain.apply_block(block).unwrap();
     let tip = chain.tip().clone();
@@ -286,5 +320,113 @@ fn light_blocks() {
         beacon: nexora::crypto::Hash::ZERO,
         total_burned: chain.total_burned(),
     };
-    run("light", fuzzing::light_block, &[seed.encode()], 3_000);
+    vec![seed.encode()]
+}
+
+#[test]
+fn light_blocks() {
+    run("light", fuzzing::light_block, &light_seeds(), 3_000);
+}
+
+/// Runs every target until `NEXORA_FUZZ_SECONDS` (default 60) pass. Inputs
+/// that panic go to `NEXORA_FUZZ_OUT` (default `fuzz-crashes`), named by
+/// target and hash; the run fails at the end if there were any. Seeded by
+/// `NEXORA_FUZZ_SEED`, else the clock, and the seed is printed so a run can
+/// be repeated.
+#[test]
+#[ignore]
+fn soak() {
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    let env = |name: &str| std::env::var(name).ok();
+    let seconds: u64 = env("NEXORA_FUZZ_SECONDS").map_or(60, |s| s.parse().unwrap());
+    let out = std::path::PathBuf::from(env("NEXORA_FUZZ_OUT").unwrap_or("fuzz-crashes".into()));
+    let seed: u64 = env("NEXORA_FUZZ_SEED").map_or_else(
+        || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        },
+        |s| s.parse().unwrap(),
+    );
+    println!(
+        "soak: seed {seed}, {seconds} s, crashes to {}",
+        out.display()
+    );
+
+    type Target = (&'static str, fn(&[u8]), Vec<Vec<u8>>);
+    let targets: Vec<Target> = vec![
+        ("wire", fuzzing::wire_message, wire_seeds()),
+        ("gossip", fuzzing::gossip_message, gossip_seeds()),
+        ("block", fuzzing::block, block_seeds()),
+        ("snapshot", fuzzing::snapshot, snapshot_seeds()),
+        ("staking", fuzzing::staking_call, staking_seeds()),
+        ("attest", fuzzing::attest_packet, attest_seeds()),
+        ("tx", fuzzing::transaction_json, tx_seeds()),
+        ("light", fuzzing::light_block, light_seeds()),
+    ];
+
+    // Panics are recorded, not printed: one bug would otherwise flood the log.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+
+    let mut rng = Lcg(seed | 1);
+    let mut runs = vec![0u64; targets.len()];
+    let mut crashes = 0u64;
+    // Recent mutants per target, so edits stack deeper than one round.
+    let mut recent: Vec<Vec<Vec<u8>>> = vec![Vec::new(); targets.len()];
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(seconds);
+    let mut report = start + Duration::from_secs(600);
+    while Instant::now() < deadline {
+        for (i, (name, target, seeds)) in targets.iter().enumerate() {
+            for _ in 0..200 {
+                let input = match rng.below(8) {
+                    0 => {
+                        let len = rng.below(2_000);
+                        rng.bytes(len)
+                    }
+                    1 | 2 if !recent[i].is_empty() => {
+                        let base = recent[i][rng.below(recent[i].len())].clone();
+                        rng.mutate(&base)
+                    }
+                    _ => {
+                        let pick = rng.below(seeds.len());
+                        rng.mutate(&seeds[pick])
+                    }
+                };
+                let call = std::panic::AssertUnwindSafe(|| target(&input));
+                if std::panic::catch_unwind(call).is_err() {
+                    crashes += 1;
+                    std::fs::create_dir_all(&out).unwrap();
+                    let hash = nexora::crypto::Hash::compute(&input);
+                    let path = out.join(format!("{name}-{}", &hash.to_hex()[..16]));
+                    std::fs::write(&path, &input).unwrap();
+                    println!("soak: {name} panicked, input saved to {}", path.display());
+                }
+                runs[i] += 1;
+                if recent[i].len() < 64 {
+                    recent[i].push(input);
+                } else {
+                    let slot = rng.below(64);
+                    recent[i][slot] = input;
+                }
+            }
+        }
+        if Instant::now() >= report {
+            report += Duration::from_secs(600);
+            let total: u64 = runs.iter().sum();
+            println!(
+                "soak: {} min, {total} inputs, {crashes} crashes",
+                start.elapsed().as_secs() / 60
+            );
+        }
+    }
+    std::panic::set_hook(hook);
+
+    for ((name, _, _), n) in targets.iter().zip(&runs) {
+        println!("soak: {name}: {n} inputs");
+    }
+    assert_eq!(crashes, 0, "inputs that panic are in {}", out.display());
 }

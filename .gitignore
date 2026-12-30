@@ -13,3 +13,4 @@
 *.tfstate.*
 terraform.tfvars
 /deploy/.build
+/fuzz-crashes/
